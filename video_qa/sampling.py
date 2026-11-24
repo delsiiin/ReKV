@@ -2,6 +2,11 @@
 import argparse
 import json
 import math
+import shutil
+import tempfile
+import zipfile
+from contextlib import contextmanager
+from pathlib import Path
 
 
 def nonnegative_int(value):
@@ -34,7 +39,30 @@ def split_samples(samples, num_chunks):
     return chunks
 
 
-def sampled_frames(path, fps=1.):
+def stream_prefix_length(sample, scaled_end_time):
+    # Early StreamingBench MC questions can precede the second sample. The
+    # frame at time zero is already visible and gives retrieval a visual block.
+    minimum = 1 if 'choices' in sample and scaled_end_time > 0 else 0
+    return max(minimum, int(scaled_end_time))
+
+
+@contextmanager
+def local_video_path(sample):
+    """Use an unpacked video when available, otherwise stage one ZIP member per worker."""
+    path = sample['video_path']
+    if 'video_archive' not in sample or Path(path).exists():
+        yield path
+        return
+    member = sample['video_member']
+    with tempfile.TemporaryDirectory() as directory:
+        local_path = Path(directory) / Path(member).name
+        with zipfile.ZipFile(sample['video_archive']) as archive, archive.open(member) as source:
+            with local_path.open('wb') as output:
+                shutil.copyfileobj(source, output, length=1024 * 1024)
+        yield str(local_path)
+
+
+def sampled_frames(path, fps=1., *, start_index=0, stop_index=None):
     """Yield timestamped frames selected by the original ReKV sampling rules.
 
     NPY inputs are 1-FPS arrays sampled with linspace. Other videos use
@@ -50,7 +78,7 @@ def sampled_frames(path, fps=1.):
             raise ValueError('Pre-sampled NPY videos support at most 1 FPS')
         video = np.load(path, mmap_mode='r')
         indices = np.linspace(0, len(video) - 1, int(len(video) * fps), dtype=int)
-        for index in indices:
+        for index in indices[start_index:stop_index]:
             yield float(index), np.asarray(video[index]).copy()
     else:
         from decord import VideoReader, cpu
@@ -62,5 +90,5 @@ def sampled_frames(path, fps=1.):
         stride = int(round(native_fps) / fps)
         if stride < 1:
             raise ValueError('Sample FPS produces a zero frame stride')
-        for index in range(0, len(video), stride):
+        for index in range(0, len(video), stride)[start_index:stop_index]:
             yield index/native_fps, video[index].asnumpy()

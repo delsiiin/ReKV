@@ -1,6 +1,8 @@
 import os
 import pandas as pd
 import argparse
+import shutil
+import subprocess
 import matplotlib.pyplot as plt
 import seaborn as sns
 
@@ -38,7 +40,8 @@ def calc_average_metric(results, save_dir, metric, vmin=None, vmax=None):
 
         print(f'#Samples: {len(results[list(results.keys())[0]])}')
         print(average_recall)
-        os.system(f"imgcat {os.path.join(save_dir, f'{metric}.png')}")
+        if shutil.which('imgcat'):
+            subprocess.run(['imgcat', os.path.join(save_dir, f'{metric}.png')], check=False)
     else:
         raise ValueError(f"Invalid record type: {type(results)}")
 
@@ -79,7 +82,7 @@ for metric in metrics:
 if 'pred_choice' in df.columns:
     n_errors = 0
     for _, row in df.iterrows():
-        if row['pred_answer'][0] not in ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H']:
+        if not str(row['pred_answer']).startswith(tuple('ABCDEFGH')):
             n_errors += 1
             if args.debug:
                 print(f'Video: {row["video_id"]}, Question: {row["question"]}, GT: {row["correct_choice"]}, Pred: {row["pred_answer"]}')

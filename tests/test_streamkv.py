@@ -131,9 +131,11 @@ class SourceParityTests(unittest.TestCase):
                 self.assertEqual(value,1)
             else:
                 self.assertEqual(str(value) if isinstance(value,bool) else value, defaults[name])
-        shell = (ROOT/'run_streamkv.sh').read_text().replace('\\\n',' ')
-        command = next(line for line in shell.splitlines() if line.startswith('python '))
-        args = run_eval.build_parser().parse_args(shlex.split(command)[3:-1])
+        preview = subprocess.check_output([
+            'bash', str(ROOT/'run_methods.sh'), '--dry-run', 'streamkv', '--',
+            '--dataset', 'streamingbench_omni'], text=True)
+        command = next(line.strip() for line in preview.splitlines() if line.strip().startswith('python '))
+        args = run_eval.build_parser().parse_args(shlex.split(command)[3:])
         source_values = {}
         for line in (SOURCE/'run_eval.sh').read_text().splitlines():
             line = line.split('#')[0].strip()
@@ -141,9 +143,8 @@ class SourceParityTests(unittest.TestCase):
                 key,value = line.split('=',1)
                 source_values[key] = value.strip()
         for name, value in source_values.items():
-            if name == 'dataset':
-                self.assertEqual(args.dataset, 'rvs_movie')
-                self.assertIn(args.dataset, run_eval.DATASETS)
+            if name == 'num_chunks':
+                self.assertEqual(args.num_chunks, 1)  # Local one-GPU experiment profile.
                 continue
             actual = getattr(args,name)
             self.assertEqual(actual if isinstance(actual,(int,float)) and not isinstance(actual,bool) else str(actual),
@@ -400,12 +401,11 @@ class EvaluationTests(unittest.TestCase):
     def test_only_shared_datasets_are_exposed(self):
         parser=run_eval.build_parser()
         self.assertEqual(set(parser._option_string_actions['--dataset'].choices),
-                         {'mlvu','qaego4d','egoschema','activitynet_qa','cgbench','rvs_ego','rvs_movie'})
-        for dataset in ('streamingbench_omni','streamingbench_real','streamingbench_sqa',
-                        'streamingbench_proactive','videomme'):
-            with self.subTest(dataset=dataset), patch('sys.stderr',new=io.StringIO()), self.assertRaises(SystemExit) as raised:
-                parser.parse_args(['--method','streamkv','--dataset',dataset])
-            self.assertEqual(raised.exception.code,2)
+                         {'mlvu','qaego4d','egoschema','activitynet_qa','cgbench','rvs_ego','rvs_movie',
+                          'streamingbench_omni','streamingbench_real','streamingbench_sqa','streamingbench_proactive'})
+        with patch('sys.stderr',new=io.StringIO()), self.assertRaises(SystemExit) as raised:
+            parser.parse_args(['--method','streamkv','--dataset','videomme'])
+        self.assertEqual(raised.exception.code,2)
         self.assertNotIn('--data_root',parser._option_string_actions)
         self.assertNotIn('--data_root',base.build_parser('streamkv')._option_string_actions)
 

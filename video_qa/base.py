@@ -11,7 +11,7 @@ from transformers import logging
 import logzero
 from logzero import logger
 
-from video_qa.sampling import load_samples, nonnegative_int, sampled_frames, split_samples
+from video_qa.sampling import load_samples, local_video_path, nonnegative_int, sampled_frames, split_samples
 from video_qa.model_paths import MODEL_PATHS
 from video_qa.methods import get_method, validate_arguments
 
@@ -101,7 +101,8 @@ class BaseVQA:
             # Existing benchmark convention when the ground truth is private.
             if answer is None:
                 answer = choices[0]
-            correct = self.choice_letters[choices.index(answer)]
+            # Some StreamingBench options repeat the same text under different letters.
+            correct = sample.get('correct_choice') or self.choice_letters[choices.index(answer)]
             result = self.video_close_qa(question, choices, correct)
             record.update(choices=choices, answer=answer, correct_choice=correct,
                           pred_answer=result['pred_answer'], pred_choice=result['pred_choice'],
@@ -120,7 +121,8 @@ class BaseVQA:
         video_annos = self.anno[:1] if debug else self.anno
         for video_sample in tqdm(video_annos):
             logger.debug(f'video_id: {video_sample["video_id"]}')
-            self.analyze_a_video(video_sample)
+            with local_video_path(video_sample) as path:
+                self.analyze_a_video(dict(video_sample, video_path=path))
 
         final_df = pd.DataFrame(self.records)
         for name, value in self.record_metadata.items():

@@ -2,6 +2,7 @@
 import torch
 
 from video_qa.base import BaseVQA, work
+from video_qa.sampling import stream_prefix_length
 from video_qa.streamkv_sampling import StreamKVVideoSource
 
 
@@ -16,7 +17,7 @@ class StreamKVStreamVQA(StreamKVVideoSource, BaseVQA):
                 # Compare actual slices: distinct timestamps can select the same
                 # prefix after rounding or clamping to the loaded video length.
                 windows = torch.tensor([sample.get('start_time', 0), sample['end_time']]) * self.sample_fps
-                prefix = video[:int(windows.tolist()[-1])]
+                prefix = video[:stream_prefix_length(sample, windows.tolist()[-1])]
                 if encoded_frames != len(prefix):
                     self.qa_model.clear_cache()
                     self.qa_model.encode_init_prompt()

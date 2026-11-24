@@ -40,8 +40,8 @@ Every listed model supports `native`, `rekv`, and `suprkv` on
 both offline and streaming routes. Architecture resolution is shared across
 methods; there are no separate method-specific model lists.
 
-`streamkv` supports the same seven datasets as the existing methods, using
-the LLaVA-OneVision presets on both routes. Its segmentation, budget
+`streamkv` supports the shared evaluation datasets, including StreamingBench,
+using the LLaVA-OneVision presets. Its segmentation, budget
 allocation, attention, generation and CUDA cache manager follow the supplied
 `StreamKV/` source. Streaming questions sharing the same sampled prefix reuse
 the video archive and retrieve independently; a changed prefix is re-encoded.
@@ -50,11 +50,11 @@ See [StreamKV source adaptation](model/streamkv/README.md) for the Python CLI
 defaults, the separate reference experiment profile, and differential tests.
 
 ```bash
-bash run_streamkv.sh --num_chunks 1 --max_samples 5
+bash run_methods.sh streamkv -- --dataset streamingbench_omni --num_chunks 1 --max_samples 5
 python -m video_qa.run_eval --method streamkv --model llava_ov_7b --dataset mlvu --max_samples 5
 ```
 
-`infinipot` adapts the supplied InfiniPot-V implementation to all seven dataset
+`infinipot` adapts the supplied InfiniPot-V implementation to the shared dataset
 routes using Qwen2.5-VL and LLaVA-OneVision presets. The Python CLI defaults use
 32 temporal units per block and retain 24: Qwen units are temporal grids,
 whereas OneVision units are sampled frames (normally 196 tokens each). Both
@@ -93,6 +93,7 @@ Our setup: Ubuntu 22.04, CUDA 12.6, 8x Nvidia H800 (80GB)
   - [ActivityNet-QA](https://huggingface.co/datasets/lmms-lab/ActivityNetQA)
   - [RVS](https://huggingface.co/datasets/Becomebright/RVS)
   - [CGBench](https://huggingface.co/datasets/CG-Bench/CG-Bench)
+  - [StreamingBench videos](https://huggingface.co/datasets/mjuicem/StreamingBench)
   - The `data/` folder should be arranged as:
     ```
     data
@@ -122,6 +123,42 @@ Our setup: Ubuntu 22.04, CUDA 12.6, 8x Nvidia H800 (80GB)
 - Increases the memory map limit for processes (needed for offloading KV-Caches): `sudo sysctl -w vm.max_map_count=262144`
 
 ## Evaluation
+
+### StreamingBench
+
+The four annotation files under `data/streamingbench/` contain the StreamKV
+reference questions, grouped by video and ordered by time. Place the original
+dataset ZIPs beside these annotations in `data/streamingbench/`. Each worker extracts its current video
+to a temporary directory and releases it after use. If the MP4 already exists
+at the annotation's `video_path`, the worker reads it directly.
+
+| Dataset | Videos | Questions | Evaluation |
+| --- | ---: | ---: | --- |
+| `streamingbench_omni` | 300 | 1,500 | Multiple-choice accuracy |
+| `streamingbench_real` | 498 | 2,495 | Multiple-choice accuracy |
+| `streamingbench_sqa` | 50 | 250 | Multiple-choice accuracy |
+| `streamingbench_proactive` | 50 | 250 | Trigger-time and answer accuracy |
+
+All five methods use their existing model presets. The inputs are visual frames
+and question text, including for Omni questions that refer to audio. Each
+multiple-choice question uses the video prefix available at its timestamp.
+When a positive cutoff rounds down to zero sampled frames, the first frame is
+already visible. Proactive polls each sampled frame in the annotated window.
+The first affirmative trigger starts a fresh content query on the same clip.
+A trigger within ±2 seconds of the target counts as on time. Answer accuracy
+also requires the prediction to contain the target text. Both use all questions
+as the denominator.
+
+```bash
+# One video with StreamKV's reference sampling and compression settings
+bash run_methods.sh streamkv -- --dataset streamingbench_real --gpus 0 --max_samples 1
+
+# Proactive Output, then rescore its saved predictions
+python -m video_qa.run_eval --method streamkv --dataset streamingbench_proactive --sample_fps 0.5 --gpus 0 --max_samples 1
+python -m video_qa.run_eval --method streamkv --dataset streamingbench_proactive --sample_fps 0.5 --max_samples 1 --only_eval
+```
+
+### Method launcher
 
 Run multiple methods sequentially with the unified launcher:
 
@@ -181,6 +218,7 @@ gpus=0,1,2,3,4,5,6,7
 model=llava_ov_0.5b
 
 # Supported dataset: qaego4d egoschema cgbench mlvu activitynet_qa rvs_ego rvs_movie
+#                    streamingbench_omni streamingbench_real streamingbench_sqa streamingbench_proactive
 # MLVU has an extremely long video (~9hr). Remove it in the annotation file if your system doesn't have enough RAM.
 dataset=qaego4d
 

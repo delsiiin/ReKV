@@ -52,7 +52,7 @@
 ## 参数
 
 Python CLI 默认值与参考 `video_qa/run_eval.py` / `video_qa/base.py` 一致；
-`run_streamkv.sh` 则显式设置参考 `run_eval.sh` 的算法参数，数据集选用当前仓库的 `rvs_movie`：
+`run_methods.sh` 的 `streamkv_args` 显式设置参考 `run_eval.sh` 的算法参数，默认数据集为 `rvs_ego`。
 
 | 参数 | Python CLI 默认 | 启动脚本 |
 | --- | --- | --- |
@@ -69,8 +69,8 @@ Python CLI 默认值与参考 `video_qa/run_eval.py` / `video_qa/base.py` 一致
 | `use_segment_summary` / `retrieve_local` | True / True | True / True |
 | `retrieve_chunk_size` | 1 | 1 |
 | `sample_fps` | 1 | 0.5 |
-| `num_chunks` | 1 | 8 |
-| 数据集 | 显式指定 | `rvs_movie` |
+| `num_chunks` | 1 | 1 |
+| 数据集 | 显式指定 | `rvs_ego` |
 
 模型默认 `llava_ov_7b`，支持三个源代码 OneVision 预设。模型保持 FP16，通过共享加载器固定到进程内 `cuda:0`；eval 用 `--gpus` 或 `CUDA_VISIBLE_DEVICES` 为每个进程分配一张 GPU，72B 也使用同一规则。
 `n_init`、`n_encode` 来自原提示的 token 数；`block_size=exc_block_size=196`、
@@ -80,14 +80,14 @@ Python CLI 默认值与参考 `video_qa/run_eval.py` / `video_qa/base.py` 一致
 ## 运行
 
 ```bash
-# 原启动脚本的算法参数，评测 rvs_movie，默认 8 个 worker
-bash run_streamkv.sh
+# 使用脚本中的分段、压缩和检索参数
+bash run_methods.sh streamkv
 
-# 单 GPU，使用当前仓库的 RVS 标注路径
-bash run_streamkv.sh --num_chunks 1 --max_samples 5
+# 单 GPU 评测 StreamingBench 主动输出
+bash run_methods.sh streamkv -- --dataset streamingbench_proactive --gpus 0 --max_samples 1
 
 # 切换到离线问答，保留脚本的压缩和分段配置
-bash run_streamkv.sh --dataset mlvu --num_chunks 1 --max_samples 5
+bash run_methods.sh streamkv -- --dataset mlvu --num_chunks 1 --max_samples 5
 
 # 直接调用 CLI 使用原 CLI 默认值：uniform、无压缩
 python -m video_qa.run_eval --method streamkv --dataset mlvu --max_samples 5
@@ -98,7 +98,8 @@ python -m video_qa.run_eval --method streamkv --dataset mlvu --max_samples 5
 | 评测模式 | `--dataset` 可选值 |
 | --- | --- |
 | 离线问答 | `mlvu`、`qaego4d`、`egoschema`、`activitynet_qa`、`cgbench` |
-| 流式问答 | `rvs_ego`、`rvs_movie` |
+| 流式问答 | `rvs_ego`、`rvs_movie`、`streamingbench_omni`、`streamingbench_real`、`streamingbench_sqa` |
+| 窗口内逐帧触发与作答 | `streamingbench_proactive` |
 
 标注路径与已有方法一致，视频路径按标注本身解析。没有方法专属的数据集注册或 `--data_root` 参数。
 

@@ -67,6 +67,10 @@ DATASETS = {
     'rvs_ego': ('data/rvs/ego/ego4d_oe.json', 'stream', 'open_ended'),
     'rvs_movie': ('data/rvs/movie/movienet_oe.json', 'stream', 'open_ended'),
     'cgbench': ('data/cgbench/full_mc.json', 'offline', 'multiple_choice'),
+    **{f'streamingbench_{task}': (f'data/streamingbench/question_{task}_streamkv_online.json',
+                                  'stream', 'multiple_choice') for task in ('omni', 'real', 'sqa')},
+    'streamingbench_proactive': ('data/streamingbench/question_proactive_streamkv_online.json',
+                                 'proactive', 'proactive'),
 }
 
 
@@ -142,6 +146,22 @@ def eval_cgbench(args):
     return evaluate(args, 'cgbench')
 
 
+def eval_streamingbench_omni(args):
+    return evaluate(args, 'streamingbench_omni')
+
+
+def eval_streamingbench_real(args):
+    return evaluate(args, 'streamingbench_real')
+
+
+def eval_streamingbench_sqa(args):
+    return evaluate(args, 'streamingbench_sqa')
+
+
+def eval_streamingbench_proactive(args):
+    return evaluate(args, 'streamingbench_proactive')
+
+
 def build_parser():
     parser = argparse.ArgumentParser()
     parser.add_argument('--method', choices=METHODS, default='rekv')
@@ -177,13 +197,16 @@ def main(argv=None):
         'rvs_ego': eval_rvs_ego,
         'rvs_movie': eval_rvs_movie,
         'cgbench': eval_cgbench,
+        'streamingbench_omni': eval_streamingbench_omni,
+        'streamingbench_real': eval_streamingbench_real,
+        'streamingbench_sqa': eval_streamingbench_sqa,
+        'streamingbench_proactive': eval_streamingbench_proactive,
     }
-    if args.dataset in func_dic:
-        print(f'Execute {args.dataset} evaluation')
-        try:
-            func_dic[args.dataset](args)
-        except ValueError as error:
-            parser.error(str(error))
+    print(f'Execute {args.dataset} evaluation')
+    try:
+        func_dic[args.dataset](args)
+    except ValueError as error:
+        parser.error(str(error))
 
 
 if __name__ == "__main__":

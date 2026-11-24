@@ -111,7 +111,7 @@ Python CLI 默认采用发布的 `scripts/run_sample.sh` 与 README 的 InfiniPo
 
 ## LLaVA-OneVision 支持与预算
 
-支持 `llava_ov_0.5b`、`llava_ov_7b`、`llava_ov_72b`，可用于下列全部七个数据集。
+支持 `llava_ov_0.5b`、`llava_ov_7b`、`llava_ov_72b`，可用于下列数据集。
 模型适配针对仓库固定的 Transformers 5.5.4 接口：
 
 - 采用 checkpoint 的聊天模板、视频 processor、视觉塔和池化特征。逐块处理视觉输入，
@@ -158,7 +158,8 @@ Qwen 的 `64/48` 配置在 `P=128` 时对应 8192/6144，在 OneVision 的 `P=19
 | 路由 | 现有数据集 | 输入 |
 |---|---|---|
 | offline | mlvu、qaego4d、egoschema、activitynet_qa、cgbench | 完整视频，依次回答 conversations |
-| stream | rvs_ego、rvs_movie | 每个问题 `end_time` 前的视频前缀 |
+| stream | rvs_ego、rvs_movie、streamingbench_omni、streamingbench_real、streamingbench_sqa | 每个问题 `end_time` 前的视频前缀 |
+| proactive | streamingbench_proactive | 按采样帧轮询窗口内的可见前缀，触发后回答原问题 |
 
 沿用 `run_eval.DATASETS` 的标注路径、样本限制、分块调度、CSV 字段与评分器。
 选择题保留源 MLVU/EgoSchema 提示词，并扩展到 CGBench 的 A–H 选项；开放题直接使用原问题。

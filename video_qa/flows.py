@@ -9,7 +9,7 @@ from itertools import islice
 import torch
 
 from video_qa.base import BaseVQA
-from video_qa.sampling import sampled_frames
+from video_qa.sampling import sampled_frames, stream_prefix_length
 
 
 class VideoFlow(BaseVQA):
@@ -64,7 +64,7 @@ class StreamVQA(VideoFlow):
             count = 0
             for sample, cutoff in zip(questions, cutoffs):
                 # Preserve the benchmark's sampled-array slice convention.
-                end_index = int(cutoff * self.sample_fps)
+                end_index = stream_prefix_length(sample, cutoff * self.sample_fps)
                 for timestamp, frame in islice(frames, max(0, end_index - count)):
                     self.consume_frame(frame, timestamp)
                     count += 1

@@ -25,6 +25,9 @@ log*
 .vscode
 data/*
 !data/.gitkeep
+!data/streamingbench/
+data/streamingbench/*
+!data/streamingbench/question_*_streamkv_online.json
 model_zoo/*
 !model_zoo/.gitkeep
 results/*
