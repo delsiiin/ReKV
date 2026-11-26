@@ -1,6 +1,6 @@
 """Offline/streaming output and evaluation launcher failures without model weights."""
 import csv
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 import io
 import json
 import os
@@ -233,6 +233,8 @@ class SuPrKVEvalTests(unittest.TestCase):
         self.assertEqual(result['pred_choice'], '')
         self.assertEqual(result['acc'], 0.)
 
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
     def test_offline_launchers_forward_suprkv_config_and_use_dataset_scorers(self):
         for dataset, scorer in (
                 ('mlvu', 'eval_multiple_choice.py'), ('qaego4d', 'eval_multiple_choice.py'),
@@ -273,7 +275,9 @@ class SuPrKVEvalTests(unittest.TestCase):
             self.assertEqual(len(list(csv.DictReader(output))), 3)
         self.assertEqual(len((self.directory / '1_0.stats.jsonl').read_text().splitlines()), 1)
 
-    def test_launcher_forwards_parameters_and_uses_rekv_merge_commands(self):
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
+    def test_launcher_forwards_parameters_and_scores_live_csv(self):
         args = self.launcher_args('--max_samples', '2', '--num_chunks', '8',
                                   '--budget-tokens', '8192', '--packed-attention', '--sample_fps', '0.5',
                                   '--model-path', '/custom/model', '--recent-frames', '3',
@@ -304,13 +308,11 @@ class SuPrKVEvalTests(unittest.TestCase):
             self.assertEqual(suprkv_stream_vqa.config_overrides(worker_args),
                              suprkv_stream_vqa.config_overrides(args))
         commands = [call.args[0] for call in execute.call_args_list]
-        self.assertIn(f'rm -rf {directory}/tmp', commands)
-        self.assertIn(f'head -n 1 {directory}/2_0.csv > {directory}/results.csv', commands)
-        for index in range(2):
-            self.assertIn(f'tail -n +2 {directory}/2_{index}.csv >> {directory}/results.csv', commands)
-            self.assertIn(f'rm {directory}/2_{index}.csv', commands)
+        self.assertEqual(len(commands), 1)
         self.assertIn(f'--pred_path {directory}/results.csv', commands[-1])
 
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
     def test_worker_failure_never_merges_or_scores_partial_results(self):
         for dataset in ('rvs_ego', 'rvs_movie', 'mlvu', 'qaego4d', 'egoschema', 'activitynet_qa', 'cgbench'):
             with self.subTest(dataset=dataset), \
@@ -324,18 +326,19 @@ class SuPrKVEvalTests(unittest.TestCase):
     def test_merge_preserves_multiline_rows_and_clears_old_scores(self):
         for dataset in ('rvs_ego', 'rvs_movie'):
             with self.subTest(dataset=dataset):
-                for index in range(2):
-                    self.run_worker('--max_samples', '3', '--num_chunks', '2', '--chunk_idx', str(index))
                 cache = self.directory / 'tmp'
                 cache.mkdir()
                 (cache / 'old.json').write_text('{}')
-                original_exec = run_eval.exec
-                def execute(command):
-                    if not command.startswith('python '):
-                        original_exec(command)
-                with patch.object(run_eval, 'get_eval_settings', return_value=(2, str(self.directory))), \
-                        patch.object(run_eval.multiprocessing, 'Process', return_value=Mock(exitcode=0)), \
-                        patch.object(run_eval, 'exec', side_effect=execute) as commands:
+
+                def workers(command, devices, token):
+                    for index in reversed(range(len(devices))):
+                        self.run_worker('--max_samples', '3', '--num_chunks', '2', '--chunk_idx', str(index),
+                                        '--progress-token', token)
+
+                with patch.dict(run_eval.DATASETS, {dataset: (str(self.annotation), 'stream', 'open_ended')}), \
+                        patch.object(run_eval, 'get_eval_settings', return_value=(2, str(self.directory))), \
+                        patch.object(run_eval, 'run_workers', side_effect=workers), \
+                        patch.object(run_eval, 'exec') as commands:
                     getattr(run_eval, f'eval_{dataset}')(self.launcher_args('--dataset', dataset))
                 rows = self.read_results('results.csv')
                 self.assertEqual(len(rows), 9)
@@ -344,6 +347,35 @@ class SuPrKVEvalTests(unittest.TestCase):
                 self.assertFalse((self.directory / '2_0.csv').exists())
                 self.assertFalse((self.directory / '2_1.csv').exists())
                 self.assertIn('eval_open_ended.py', commands.call_args.args[0])
+
+    def test_resume_replays_suprkv_history_only_in_the_unfinished_video(self):
+        def workers(command, devices, token):
+            self.run_worker('--max_samples', '2', '--progress-token', token)
+
+        args = self.launcher_args('--max_samples', '2', '--sample_fps', '0.5')
+        ask = FakeRuntime.ask
+
+        def interrupt(runtime, question, *a, **kw):
+            if runtime.events.count(('reset',)) == 2 and question == 'same time':
+                raise KeyboardInterrupt
+            return ask(runtime, question, *a, **kw)
+
+        with patch.object(run_eval, 'get_eval_settings', return_value=(1, str(self.directory))), \
+                patch.object(run_eval, 'run_workers', side_effect=workers), patch.object(run_eval, 'exec'):
+            with patch.object(FakeRuntime, 'ask', interrupt), self.assertRaises(KeyboardInterrupt):
+                run_eval.eval_rvs_ego(args)
+            self.assertEqual(len(self.read_results('results.csv')), 4)
+            args.resume = True
+            run_eval.eval_rvs_ego(args)
+
+        events = FakeRuntime.instances[-1].events
+        self.assertEqual(events.count(('reset',)), 1)
+        self.assertEqual([e[1] for e in events if e[0] == 'ask'],
+                         [q['question'] for q in self.samples[1]['conversations']])
+        rows = self.read_results('results.csv')
+        self.assertEqual([row['video_id'] for row in rows], ['0'] * 3 + ['1'] * 3)
+        stats = [json.loads(line) for line in (self.directory / '1_0.stats.jsonl').read_text().splitlines()]
+        self.assertEqual([entry['video_id'] for entry in stats], ['0', '1'])
 
     def test_only_eval_uses_existing_results_and_correct_scorer(self):
         for dataset in ('rvs_ego', 'rvs_movie'):

@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 import tempfile
 from types import SimpleNamespace
+from contextlib import nullcontext
 import unittest
 from unittest.mock import Mock, patch
 
@@ -210,6 +211,8 @@ class RuntimeAndDatasetTests(unittest.TestCase):
             self.assertIsNone(load_video(path, end_time=0))
             self.assertEqual(len(load_video(path, end_time=1)), 2)
 
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
     def test_all_dataset_routes_and_argument_roundtrip(self):
         method = get_method('infinipot')
         for dataset, (_, mode, _) in run_eval.DATASETS.items():

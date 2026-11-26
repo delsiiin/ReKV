@@ -47,7 +47,7 @@ class OfflineVQA(VideoFlow):
             frames.close()
         for sample in video_sample['conversations']:
             self.record_answer(video_sample, sample)
-        self.finish_video(video_sample)
+        return self.finish_video(video_sample)
 
 
 class StreamVQA(VideoFlow):
@@ -73,4 +73,4 @@ class StreamVQA(VideoFlow):
             self.finish_encoding()
         finally:
             frames.close()
-        self.finish_video(video_sample)
+        return self.finish_video(video_sample)

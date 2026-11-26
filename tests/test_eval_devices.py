@@ -1,5 +1,5 @@
 """GPU assignment and loader contracts without downloading weights or using CUDA."""
-from contextlib import ExitStack
+from contextlib import nullcontext, ExitStack
 import os
 from types import SimpleNamespace
 import unittest
@@ -45,6 +45,8 @@ class EvalDeviceTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 run_eval.worker_gpus(SimpleNamespace(gpus=None), 1)
 
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
     def test_every_method_and_model_assigns_one_selected_gpu_per_worker(self):
         for method_name, method in METHODS.items():
             for model in MODEL_PATHS:
@@ -65,10 +67,10 @@ class EvalDeviceTests(unittest.TestCase):
 
     def test_subprocess_receives_one_gpu_without_changing_parent_environment(self):
         with patch.dict(os.environ, CUDA_VISIBLE_DEVICES='5,2', TEST_EVAL_ENV='kept'), \
-                patch.object(run_eval.subprocess, 'run') as execute:
+                patch.object(run_eval.os, 'execvpe') as execute:
             run_eval.exec(['python', '-m', 'worker'], sub=True, device='2')
-            self.assertEqual(execute.call_args.kwargs['env']['CUDA_VISIBLE_DEVICES'], '2')
-            self.assertEqual(execute.call_args.kwargs['env']['TEST_EVAL_ENV'], 'kept')
+            self.assertEqual(execute.call_args.args[2]['CUDA_VISIBLE_DEVICES'], '2')
+            self.assertEqual(execute.call_args.args[2]['TEST_EVAL_ENV'], 'kept')
             self.assertEqual(os.environ['CUDA_VISIBLE_DEVICES'], '5,2')
 
     def test_only_eval_requires_no_gpu_configuration(self):

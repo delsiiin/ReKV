@@ -56,5 +56,5 @@ class ProactiveVQA(VideoFlow):
             result = self.poll_question(video_sample['video_path'], sample)
             if 'task_type' in sample:
                 result['task'] = sample['task_type']
-            self.records.append(dict(video_id=video_sample['video_id'], **result))
-        self.finish_video(video_sample)
+            self.save_answer(dict(video_id=video_sample['video_id'], **result))
+        return self.finish_video(video_sample)

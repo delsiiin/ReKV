@@ -47,6 +47,10 @@ class ReKVLifecycle(RetrievalMetadata):
 
 
 class SuPrKVLifecycle(RetrievalMetadata):
+    # Retrieved-frame hits influence subsequent cache eviction and video statistics.
+    replay_answer_prefix = True
+    save_video_stats = True
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.video_stats = []
@@ -61,12 +65,16 @@ class SuPrKVLifecycle(RetrievalMetadata):
         self.qa_model.close_segment()
 
     def finish_video(self, video_sample):
-        self.video_stats.append(dict(video_id=video_sample['video_id'],
-                                     config=self.qa_model.config.__dict__,
-                                     memory=self.qa_model.memory_stats()))
+        stats = dict(video_id=video_sample['video_id'], config=self.qa_model.config.__dict__,
+                     memory=self.qa_model.memory_stats())
+        if self.progress is None:
+            self.video_stats.append(stats)
+        return stats
 
     def analyze(self, debug=False):
         super().analyze(debug)
+        if self.progress is not None:
+            return
         path = f'{self.save_dir}/{self.num_chunks}_{self.chunk_idx}.stats.jsonl'
         with open(path, 'w', encoding='utf-8') as output:
             for stats in self.video_stats:

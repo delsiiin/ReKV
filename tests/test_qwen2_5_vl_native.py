@@ -3,6 +3,7 @@ import copy
 import subprocess
 import sys
 import tempfile
+from contextlib import nullcontext
 import unittest
 from unittest.mock import Mock, patch
 
@@ -131,6 +132,8 @@ class NativeQwenTests(unittest.TestCase):
         runtime.close()
         self.assertFalse(runtime.frames or runtime.timestamps)
 
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
     def test_native_loader_presets_and_all_evaluation_routes(self):
         for name in (name for name in MODEL_PATHS if model_family(name) == 'qwen2_5_vl'):
             with patch.object(Qwen2_5_VLForConditionalGeneration, 'from_pretrained',

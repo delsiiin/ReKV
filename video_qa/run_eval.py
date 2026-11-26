@@ -6,6 +6,7 @@ import multiprocessing
 import shlex
 import re
 
+from video_qa.eval_progress import prediction_run, require_complete, result_directory
 from video_qa.sampling import load_samples, nonnegative_int
 from video_qa.model_paths import MODEL_PATHS
 from video_qa.methods import METHODS, get_method, validate_arguments
@@ -20,7 +21,8 @@ def exec(cmd, sub=False, device=None):
     else:
         my_env = os.environ.copy()
         my_env["CUDA_VISIBLE_DEVICES"] = device
-        subprocess.run(cmd, env=my_env, check=True)
+        # Replace the multiprocessing child so terminating it also stops inference.
+        os.execvpe(cmd[0], cmd, my_env)
 
 
 def get_eval_settings(args, dataset, anno_path):
@@ -74,42 +76,55 @@ DATASETS = {
 }
 
 
+def run_workers(command, devices, token):
+    processes = []
+    try:
+        for index, device in enumerate(devices):
+            print(f'Worker {index}: GPU {device} -> cuda:0')
+            worker = [*command, '--chunk_idx', str(index), '--progress-token', token]
+            process = multiprocessing.Process(target=exec, args=(worker, True, device))
+            process.start()
+            processes.append(process)
+        for process in processes:
+            process.join()
+        if any(process.exitcode != 0 for process in processes):
+            raise RuntimeError('Evaluation workers failed. Run with --resume to continue.')
+    finally:
+        for process in processes:
+            if process.exitcode is None:
+                process.terminate()
+                process.join()
+
+
 def evaluate(args, dataset):
     anno_path, mode, scorer = DATASETS[dataset]
     method = get_method(getattr(args, 'method', 'rekv'))
     if args.sample_fps is None:
         args.sample_fps = method.default_sample_fps
     num_chunks, save_dir = get_eval_settings(args, dataset, anno_path)
-    if not args.only_eval:
-        devices = worker_gpus(args, num_chunks)
-        processes = []
-        for index in range(num_chunks):
-            print(f'Worker {index}: GPU {devices[index]} -> cuda:0')
+    resume = getattr(args, 'resume', False)
+    # Validate a fresh launch before replacing any existing outputs. Completed
+    # resumes can go straight to the scorer, including on a machine without GPUs.
+    devices = None if args.only_eval or resume else worker_gpus(args, num_chunks)
+    with result_directory(save_dir) as directory:
+        if args.only_eval:
+            require_complete(directory)
+        else:
             command = ['python', '-m', method.solver(mode),
                        '--model', args.model,
                        '--sample_fps', str(args.sample_fps),
                        '--save_dir', save_dir, '--anno_path', anno_path,
                        '--debug', str(args.debug), '--max_samples', str(args.max_samples),
-                       '--num_chunks', str(num_chunks), '--chunk_idx', str(index)]
-            command.extend(method.worker_arguments(args))
-            process = multiprocessing.Process(target=exec,
-                args=(command, True, devices[index]))
-            processes.append(process)
-            process.start()
-        for process in processes:
-            process.join()
-        if any(process.exitcode != 0 for process in processes):
-            raise RuntimeError(f'{method.name} workers failed; results were not merged or scored')
-        directory = shlex.quote(save_dir)
-        exec(f'> {directory}/results.csv')
-        if scorer == 'open_ended':
-            exec(f'rm -rf {directory}/tmp')
-        for index in range(num_chunks):
-            part = f'{directory}/{num_chunks}_{index}.csv'
-            if index == 0:
-                exec(f'head -n 1 {part} > {directory}/results.csv')
-            exec(f'tail -n +2 {part} >> {directory}/results.csv')
-            exec(f'rm {part}')
+                       '--num_chunks', str(num_chunks), *method.worker_arguments(args)]
+            with prediction_run(directory, anno_path, command, num_chunks, resume,
+                                open_ended=scorer == 'open_ended') as token:
+                if token is not None:
+                    print(f'Writing predictions to {save_dir}/results.csv', flush=True)
+                    run_workers(command, devices or worker_gpus(args, num_chunks), token)
+        score_results(save_dir, scorer)
+
+
+def score_results(save_dir, scorer):
     directory = shlex.quote(save_dir)
     if scorer == 'open_ended':
         exec(f'python video_qa/eval/eval_open_ended.py --pred_path {directory}/results.csv '
@@ -173,7 +188,10 @@ def build_parser():
                              'Defaults to CUDA_VISIBLE_DEVICES, otherwise 0,1,...')
     parser.add_argument("--max_samples", '--max-samples', type=nonnegative_int, default=0,
                         help="Maximum video samples across all chunks; 0 uses the full dataset.")
-    parser.add_argument("--only_eval", '--only-eval', action="store_true")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--resume", action="store_true",
+                        help="Continue inference from saved answers in the same result directory.")
+    action.add_argument("--only_eval", '--only-eval', action="store_true")
     parser.add_argument("--sample_fps", '--sample-fps', type=float, default=None,
                         help='Sampling FPS: default 2 for infinipot, 1 for other methods.')
     parser.add_argument("--debug", type=str, default='false')

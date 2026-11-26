@@ -1,6 +1,7 @@
 """Real tiny OneVision/processor tests; no downloaded checkpoints or CUDA."""
 from pathlib import Path
 import tempfile
+from contextlib import nullcontext
 import unittest
 from unittest.mock import Mock, patch
 
@@ -312,6 +313,8 @@ class OneVisionInfiniPotTests(unittest.TestCase):
             self.assertEqual(prefix[:, 0, 0, 0].tolist(), [0, 1, 2])
             self.assertIsNone(load_video(path, end_time=0, **options))
 
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
     def test_onevision_presets_all_dataset_routes(self):
         method = get_method('infinipot')
         for model in ('llava_ov_0.5b', 'llava_ov_7b', 'llava_ov_72b'):

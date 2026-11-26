@@ -409,6 +409,8 @@ class EvaluationTests(unittest.TestCase):
         self.assertNotIn('--data_root',parser._option_string_actions)
         self.assertNotIn('--data_root',base.build_parser('streamkv')._option_string_actions)
 
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
     def test_shared_datasets_route_and_preserve_explicit_false(self):
         method=get_method('streamkv')
         for dataset,(path,mode,scorer) in run_eval.DATASETS.items():

@@ -112,8 +112,10 @@ def annotate(prediction_set, caption_files, output_dir):
             result_qa_pair = [response_dict, qa_set]
 
             # Save the question-answer pairs to a json file.
-            with open(f"{output_dir}/{key}.json", "w") as f:
+            path = os.path.join(output_dir, file)
+            with open(path + '.tmp', 'w') as f:
                 json.dump(result_qa_pair, f)
+            os.replace(path + '.tmp', path)
 
         except Exception as e:
             print(f"Error processing file '{key}': {e}")

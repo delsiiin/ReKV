@@ -12,11 +12,15 @@ import logzero
 from logzero import logger
 
 from video_qa.sampling import load_samples, local_video_path, nonnegative_int, sampled_frames, split_samples
+from video_qa.eval_progress import chunk_writer, pending_samples
 from video_qa.model_paths import MODEL_PATHS
 from video_qa.methods import get_method, validate_arguments
 
 
 class BaseVQA:
+    replay_answer_prefix = False
+    save_video_stats = False
+
     def __init__(self, anno, save_dir, sample_fps,
                  qa_model, qa_processor=None,
                  num_chunks=None, chunk_idx=None,
@@ -35,6 +39,8 @@ class BaseVQA:
         self.anno = anno
         self.eval_grounding = 'temporal_windows' in anno[0]['conversations'][0]
 
+        self.progress = None
+        self._replay_count = 0
         self.save_dir = save_dir
         self.choice_letters = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H']
         self.record = {tuple(self.record_metadata.values()): []}
@@ -112,7 +118,22 @@ class BaseVQA:
             record.update(answer=answer, pred_answer=result['pred_answer'])
         if 'question_type' in sample:
             record['task'] = sample['question_type']
-        self.records.append(record)
+        self.save_answer(record)
+
+    def save_answer(self, record):
+        if self.progress is None:
+            self.records.append(record)
+            return
+        self._questions_left -= 1
+        if self._replay_count:
+            self._replay_count -= 1
+            return
+        row = {**record, **self.record_metadata}
+        if self._questions_left or not self.save_video_stats:
+            self.progress.append(row)
+        else:
+            # Commit the last answer and any end-of-video statistics together.
+            self._last_answer = row
 
     def analyze_a_video(self, video_sample):
         raise NotImplementedError
@@ -122,7 +143,17 @@ class BaseVQA:
         for video_sample in tqdm(video_annos):
             logger.debug(f'video_id: {video_sample["video_id"]}')
             with local_video_path(video_sample) as path:
-                self.analyze_a_video(dict(video_sample, video_path=path))
+                self._last_answer = None
+                self._questions_left = len(video_sample['conversations'])
+                stats = self.analyze_a_video(dict(video_sample, video_path=path))
+                if self.progress is not None:
+                    if self._questions_left:
+                        raise RuntimeError('Worker did not produce one answer per question')
+                    if self._last_answer is not None:
+                        self.progress.append(self._last_answer, stats)
+
+        if self.progress is not None:
+            return
 
         final_df = pd.DataFrame(self.records)
         for name, value in self.record_metadata.items():
@@ -150,6 +181,7 @@ def build_parser(method='rekv'):
     parser.add_argument("--chunk_idx", '--chunk-idx', type=int, default=0)
     parser.add_argument("--save_dir", '--save-dir', type=str, required=True)
     parser.add_argument("--anno_path", '--anno-path', type=str, required=True)
+    parser.add_argument("--progress-token", help=argparse.SUPPRESS)
     parser.add_argument("--model", choices=MODEL_PATHS, default="llava_ov_7b")
     parser.add_argument("--debug", type=str2bool, nargs='?', const=True, default=False)
     get_method(method).add_arguments(parser)
@@ -183,20 +215,31 @@ def work(QA_CLASS, method='rekv', argv=None):
     if not 0 <= args.chunk_idx < args.num_chunks:
         parser.error("chunk_idx must be between 0 and num_chunks - 1")
 
-    videoqa_model, videoqa_processor = implementation.load(args)
+    with chunk_writer(args.save_dir, args.chunk_idx, args.progress_token) as progress:
+        if progress is not None:
+            chunk = split_samples(anno, args.num_chunks)[args.chunk_idx]
+            pending, replay_count = pending_samples(chunk[:1] if args.debug else chunk, progress.position,
+                                                   replay_prefix=QA_CLASS.replay_answer_prefix)
+            logger.info(f'Chunk {args.chunk_idx}: {progress.position} saved answers, {len(pending)} videos pending')
+            if not pending:
+                return
 
-    try:
-        analyzer = QA_CLASS(
-            anno=anno,
-            sample_fps=args.sample_fps,
-            qa_model=videoqa_model,
-            qa_processor=videoqa_processor,
-            num_chunks=args.num_chunks,
-            chunk_idx=args.chunk_idx,
-            save_dir=args.save_dir,
-            **implementation.analyzer_kwargs(args),
-        )
-
-        analyzer.analyze(debug=args.debug)
-    finally:
-        implementation.close(videoqa_model)
+        videoqa_model, videoqa_processor = implementation.load(args)
+        try:
+            analyzer = QA_CLASS(
+                anno=anno,
+                sample_fps=args.sample_fps,
+                qa_model=videoqa_model,
+                qa_processor=videoqa_processor,
+                num_chunks=args.num_chunks,
+                chunk_idx=args.chunk_idx,
+                save_dir=args.save_dir,
+                **implementation.analyzer_kwargs(args),
+            )
+            if progress is not None:
+                analyzer.anno = pending
+                analyzer.progress = progress
+                analyzer._replay_count = replay_count
+            analyzer.analyze(debug=args.debug)
+        finally:
+            implementation.close(videoqa_model)

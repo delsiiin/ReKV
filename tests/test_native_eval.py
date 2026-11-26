@@ -1,5 +1,5 @@
 """Native full-context inference and method-neutral scheduling, without downloads."""
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 import csv
 import io
 import json
@@ -211,6 +211,8 @@ class NativeEvaluationTests(unittest.TestCase):
         self.assertTrue(runtime.closed)
         self.assertFalse(runtime.questions)
 
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
     def test_launcher_native_routing_and_foreign_options(self):
         for dataset in run_eval.DATASETS:
             args = run_eval.build_parser().parse_args([
@@ -244,6 +246,8 @@ class NativeEvaluationTests(unittest.TestCase):
                 paths.append(run_eval.get_eval_settings(args, 'mlvu', 'missing')[1])
         self.assertEqual(len(set(paths)), 3)
 
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
     def test_new_method_registers_without_changes_to_shared_runner_or_worker(self):
         runtime = RecordingRuntime()
 

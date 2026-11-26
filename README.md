@@ -232,6 +232,27 @@ python -m video_qa.run_eval \
     --retrieve_size 64
 ```
 
+Each completed prediction is flushed to `results.csv` in the run's result directory.
+With multiple GPUs, live rows arrive in completion order. The launcher restores
+annotation order before scoring.
+
+To continue an interrupted run, repeat its command with `--resume` and keep
+`progress.sqlite3` alongside the CSV. Use the same annotations, inference
+options, and chunk count.
+
+```bash
+python -m video_qa.run_eval --method rekv --dataset streamingbench_real --sample_fps 0.5 --resume
+# With the shell launcher, forward the flag after "--".
+bash run_methods.sh rekv -- --resume
+```
+
+Resume skips completed videos and restores the video context for pending
+questions. SuPrKV also replays earlier questions in a partially completed
+offline or streaming video to restore retrieval history. Their saved answers
+appear only once. If inference already finished, `--resume` goes straight to
+scoring. Omit the flag for a fresh run. Existing CSVs from earlier versions
+can still be scored with `--only_eval`.
+
 Every eval worker loads its complete model on its local `cuda:0` using the shared
 single-device loader. `--num_chunks` controls the process count (capped by the
 number of selected videos); `--gpus` lists GPU IDs in worker order. For example:

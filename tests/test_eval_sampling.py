@@ -2,6 +2,7 @@
 import argparse
 import json
 import tempfile
+from contextlib import nullcontext
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -69,7 +70,9 @@ class EvalSamplingTests(unittest.TestCase):
             _, directory = run_eval.get_eval_settings(args, 'qaego4d', self.path)
         self.assertTrue(directory.endswith('/samples_2'))
 
-    def test_offline_routes_forward_global_limit_and_merge_actual_chunks(self):
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
+    def test_offline_routes_forward_global_limit_and_score_actual_chunks(self):
         args = SimpleNamespace(model='llava_ov_7b', retrieve_size=64, sample_fps=1,
                                n_local=15000, debug='false', max_samples=2,
                                num_chunks=8, only_eval=False)
@@ -89,11 +92,11 @@ class EvalSamplingTests(unittest.TestCase):
                     self.assertEqual(device, str(index))
                     self.assertTrue(command[command.index('--save_dir') + 1].endswith('/samples_2'))
                 commands = [call.args[0] for call in execute.call_args_list]
-                merge_commands = [command for command in commands if command.startswith('tail ')]
-                self.assertEqual(len(merge_commands), 2)
-                self.assertIn('/2_0.csv', merge_commands[0])
-                self.assertIn('/2_1.csv', merge_commands[1])
+                self.assertEqual(len(commands), 1)
+                self.assertIn('video_qa/eval/eval_', commands[0])
 
+    @patch.multiple(run_eval, result_directory=nullcontext,
+                    prediction_run=lambda *a, **kw: nullcontext('test-worker'))
     def test_stream_routes_forward_parameters_and_use_one_gpu_per_worker(self):
         for method, model, devices in (('rekv', 'llava_ov_7b', ['0', '1']),
                                         ('suprkv', 'llava_ov_7b', ['0', '1']),
@@ -122,7 +125,7 @@ class EvalSamplingTests(unittest.TestCase):
                     self.assertEqual(device, devices[index])
                     self.assertEqual('--n_local' in command, method == 'rekv')
                 commands = [call.args[0] for call in execute.call_args_list]
-                self.assertEqual(sum(command.startswith('tail ') for command in commands), 2)
+                self.assertEqual(len(commands), 1)
                 self.assertIn('eval_open_ended.py', commands[-1])
 
 

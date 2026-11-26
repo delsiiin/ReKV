@@ -275,9 +275,9 @@ SuPr-KV 支持 `rvs_ego`、`rvs_movie` 两个流式开放问答数据集，使�
 
 `--n_local` 是 ReKV 的局部注意力窗口，不能作为 SuPr-KV 预算使用；SuPr-KV 模式会明确拒绝该参数。使用 `--budget_tokens` 设置压缩缓存预算、`--recent_frames` 设置保护的最近帧数。SuPr-KV 扩展参数同时接受下划线和连字符写法。
 
-默认结果目录为 `results/suprkv/<model>/<dataset>/<retrieve_size>-<sample_fps>/budget_<budget_tokens>/`，限量运行追加 `samples_<max_samples>/`。每个分片保存 `<num_chunks>_<chunk_idx>.csv` 和逐视频缓存统计 `.stats.jsonl`，成功完成全部分片后按原 ReKV 的 `head/tail/rm` 流程合并为 `results.csv`、删除分片 CSV，再调用原评分脚本；`.stats.jsonl` 保留。worker 失败时停止合并和评分。直接调用 worker 时，与 ReKV 一样通过必填的 `--anno_path` 和 `--save_dir` 指定标注文件和结果目录；数据集名称仅由 `run_eval` 使用。
+默认结果目录为 `results/suprkv/<model>/<dataset>/<retrieve_size>-<sample_fps>/budget_<budget_tokens>/`，限量运行追加 `samples_<max_samples>/`。运行时每道题完成后更新 `results.csv`，并在同一目录保存断点 `progress.sqlite3`。中断后使用原参数加 `--resume` 继续。所有分片完成后按标注顺序输出答案和各分片的逐视频统计 `.stats.jsonl`，再调用评分脚本。直接调用 worker 时，与 ReKV 一样通过必填的 `--anno_path` 和 `--save_dir` 指定标注文件和结果目录；数据集名称仅由 `run_eval` 使用。
 
-`run_eval` 的开放式问答评分沿用原项目的 GPT 评分配置，生成答案后自动评分；用相同参数加 `--only_eval` 可对已有结果单独评分。新预测合并后会清理该结果目录下旧的评分缓存 `tmp/`，避免复用旧答案的分数。
+`run_eval` 的开放式问答评分沿用原项目的 GPT 评分配置，生成答案后自动评分；用相同参数加 `--only_eval` 可对已有结果单独评分。从头启动预测时会清理该结果目录下旧的评分缓存 `tmp/`。使用 `--resume` 会保留当前运行已完成的评分。
 
 只生成流式预测、不合并或评分时，直接调用 worker：
 
