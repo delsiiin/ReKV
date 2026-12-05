@@ -227,11 +227,11 @@ class NativeEvaluationTests(unittest.TestCase):
                 mode = run_eval.DATASETS[dataset][1]
                 self.assertIn(f'video_qa.native_{mode}_vqa', command)
                 worker_args = base.build_parser('native').parse_args(command[3:])
-                self.assertEqual(worker_args.max_new_tokens, 32)
+                self.assertEqual(worker_args.max_new_tokens, 16 if dataset == 'odvbench' else 32)
                 self.assertEqual(worker_args.model_path, '/custom/weights')
                 self.assertEqual(device, '0')
                 self.assertNotIn('--retrieve_size', command)
-                self.assertIn(f'results/native/llava_ov_72b/{dataset}/fps_1', command)
+                self.assertIn(f'results/native/llava_ov_72b/{dataset}/fps_{args.sample_fps}', command)
         for option in ('--retrieve_size', '--n_local', '--retrieve_chunk_size', '--budget_tokens'):
             with self.subTest(option=option), redirect_stderr(io.StringIO()), \
                     patch.object(run_eval, 'eval_mlvu') as evaluate, self.assertRaises(SystemExit):

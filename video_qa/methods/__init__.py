@@ -15,10 +15,19 @@ def get_method(name):
         raise ValueError(f'Unknown inference method: {name}') from None
 
 
+def apply_eval_defaults(args, method, dataset):
+    odvbench = dataset == 'odvbench'
+    if getattr(args, 'sample_fps', None) is None:
+        args.sample_fps = 1.0 if odvbench else method.default_sample_fps
+    if odvbench and method.name in ('native', 'infinipot'):
+        # These runtimes take the generation limit from model configuration.
+        limit = getattr(args, 'max_new_tokens', None)
+        args.max_new_tokens = 16 if limit is None else min(limit, 16)
+
+
 def validate_arguments(args, method):
     """Reject explicitly supplied options belonging to other methods."""
-    if getattr(args, 'sample_fps', None) is None:
-        args.sample_fps = method.default_sample_fps
+    apply_eval_defaults(args, method, getattr(args, 'dataset', None))
     for candidate in METHODS.values():
         for name in set(candidate.options) - set(method.options):
             value = getattr(args, name, None)

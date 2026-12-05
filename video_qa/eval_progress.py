@@ -52,7 +52,7 @@ def export_stats(db, directory, num_chunks):
 
 
 @contextmanager
-def prediction_run(directory, anno_path, command, num_chunks, resume, *, open_ended):
+def prediction_run(directory, anno_path, command, num_chunks, resume, *, open_ended, report_file=None):
     signature = json.dumps([command, hashlib.sha256(Path(anno_path).read_bytes()).hexdigest()])
     path = directory / DATABASE
     if resume and not path.exists() and (directory / 'results.csv').exists():
@@ -75,6 +75,8 @@ def prediction_run(directory, anno_path, command, num_chunks, resume, *, open_en
                 fields, complete = [], False
                 if open_ended and (directory / 'tmp').exists():
                     shutil.rmtree(directory / 'tmp')
+                if report_file is not None:
+                    (directory / report_file).unlink(missing_ok=True)
                 db.execute('DELETE FROM answers')
                 db.execute('DELETE FROM run')
                 db.execute('INSERT INTO run VALUES (?, ?, ?, 0)', (signature, token, '[]'))

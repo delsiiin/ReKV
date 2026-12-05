@@ -219,7 +219,7 @@ class RuntimeAndDatasetTests(unittest.TestCase):
             args = run_eval.build_parser().parse_args([
                 '--method', 'infinipot', '--model', 'qwen2_5_vl_7b', '--dataset', dataset])
             validate_arguments(args, method)
-            self.assertEqual(args.sample_fps, 2.)
+            self.assertEqual(args.sample_fps, 1. if dataset == 'odvbench' else 2.)
             with patch.object(run_eval, 'load_samples', return_value=[{}]), \
                     patch.object(run_eval.multiprocessing, 'Process', return_value=Mock(exitcode=0)) as launch, \
                     patch.object(run_eval, 'exec'):

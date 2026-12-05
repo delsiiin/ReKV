@@ -57,6 +57,9 @@ class InfiniPotMethod(Method):
             from model.infinipot.runtime import InfiniPotRuntime as Runtime
         runtime = Runtime.load(args.model_path or MODEL_PATHS[args.model], self.config(args),
                                max_new_tokens=getattr(args, 'max_new_tokens', None))
+        if getattr(args, 'dataset', None) == 'odvbench':
+            runtime.model.generation_config.do_sample = False
+            runtime.model.generation_config.num_beams = 1
         return runtime, runtime.processor
 
     def analyzer_kwargs(self, args):

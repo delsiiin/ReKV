@@ -9,7 +9,7 @@ import re
 from video_qa.eval_progress import prediction_run, require_complete, result_directory
 from video_qa.sampling import load_samples, nonnegative_int
 from video_qa.model_paths import MODEL_PATHS
-from video_qa.methods import METHODS, get_method, validate_arguments
+from video_qa.methods import METHODS, apply_eval_defaults, get_method, validate_arguments
 
 
 def exec(cmd, sub=False, device=None):
@@ -34,7 +34,7 @@ def get_eval_settings(args, dataset, anno_path):
         return args.num_chunks, save_dir
     if args.num_chunks < 1:
         raise ValueError("num_chunks must be positive")
-    samples = load_samples(anno_path, args.max_samples)
+    samples = load_samples(anno_path, args.max_samples, dataset=dataset)
     if not samples:
         raise ValueError(f"No samples found in {anno_path}")
     num_chunks = min(args.num_chunks, len(samples))
@@ -69,6 +69,7 @@ DATASETS = {
     'rvs_ego': ('data/rvs/ego/ego4d_oe.json', 'stream', 'open_ended'),
     'rvs_movie': ('data/rvs/movie/movienet_oe.json', 'stream', 'open_ended'),
     'cgbench': ('data/cgbench/full_mc.json', 'offline', 'multiple_choice'),
+    'odvbench': ('data/odvbench/ODVbench.json', 'odvbench', 'odvbench'),
     **{f'streamingbench_{task}': (f'data/streamingbench/question_{task}_streamkv_online.json',
                                   'stream', 'multiple_choice') for task in ('omni', 'real', 'sqa')},
     'streamingbench_proactive': ('data/streamingbench/question_proactive_streamkv_online.json',
@@ -99,8 +100,7 @@ def run_workers(command, devices, token):
 def evaluate(args, dataset):
     anno_path, mode, scorer = DATASETS[dataset]
     method = get_method(getattr(args, 'method', 'rekv'))
-    if args.sample_fps is None:
-        args.sample_fps = method.default_sample_fps
+    apply_eval_defaults(args, method, dataset)
     num_chunks, save_dir = get_eval_settings(args, dataset, anno_path)
     resume = getattr(args, 'resume', False)
     # Validate a fresh launch before replacing any existing outputs. Completed
@@ -117,7 +117,8 @@ def evaluate(args, dataset):
                        '--debug', str(args.debug), '--max_samples', str(args.max_samples),
                        '--num_chunks', str(num_chunks), *method.worker_arguments(args)]
             with prediction_run(directory, anno_path, command, num_chunks, resume,
-                                open_ended=scorer == 'open_ended') as token:
+                                open_ended=scorer == 'open_ended',
+                                report_file='odvbench_metrics.json' if scorer == 'odvbench' else None) as token:
                 if token is not None:
                     print(f'Writing predictions to {save_dir}/results.csv', flush=True)
                     run_workers(command, devices or worker_gpus(args, num_chunks), token)
@@ -161,6 +162,10 @@ def eval_cgbench(args):
     return evaluate(args, 'cgbench')
 
 
+def eval_odvbench(args):
+    return evaluate(args, 'odvbench')
+
+
 def eval_streamingbench_omni(args):
     return evaluate(args, 'streamingbench_omni')
 
@@ -193,7 +198,7 @@ def build_parser():
                         help="Continue inference from saved answers in the same result directory.")
     action.add_argument("--only_eval", '--only-eval', action="store_true")
     parser.add_argument("--sample_fps", '--sample-fps', type=float, default=None,
-                        help='Sampling FPS: default 2 for infinipot, 1 for other methods.')
+                        help='Sampling FPS: default 1 on ODVBench, otherwise 2 for infinipot and 1 for other methods.')
     parser.add_argument("--debug", type=str, default='false')
     for method in METHODS.values():
         method.add_arguments(parser)
@@ -215,6 +220,7 @@ def main(argv=None):
         'rvs_ego': eval_rvs_ego,
         'rvs_movie': eval_rvs_movie,
         'cgbench': eval_cgbench,
+        'odvbench': eval_odvbench,
         'streamingbench_omni': eval_streamingbench_omni,
         'streamingbench_real': eval_streamingbench_real,
         'streamingbench_sqa': eval_streamingbench_sqa,

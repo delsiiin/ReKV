@@ -124,6 +124,39 @@ Our setup: Ubuntu 22.04, CUDA 12.6, 8x Nvidia H800 (80GB)
 
 ## Evaluation
 
+### ODVBench
+
+Use `--dataset odvbench` with `rekv`, `suprkv`, `streamkv`, `infinipot`, or
+`native`. Place `ODVbench.json`, `TS_Retrieval.zip`, `TOI_Recognition.zip`, and
+`TR_Analysis.zip` in `data/odvbench/`. Workers read extracted MP4s from their
+annotated paths when available, or stage the current video from its ZIP.
+The release contains 6,348 questions across 1,190 videos. `--max_samples`
+counts videos and includes every question for each selected video.
+
+Each question starts with its own annotated time window. The default 1 FPS
+setting reproduces StreamForest's `dynamic_fps1` midpoint sampling, including
+its four-frame minimum when enough frames are available and its 2,048-frame
+cap. The prompt includes the sampled time range, lettered choices and the
+reference answer instruction. Generation uses up to 16 tokens. InfiniPot
+also honors its configured frame budget. Use `--sample_fps 1` with
+`run_methods.sh` to override the script's per-method sampling rates.
+
+```bash
+# All four cache methods on one GPU, using their configured cache settings
+bash run_methods.sh -- --dataset odvbench --sample_fps 1 --gpus 1 --resume
+
+# Native baseline on one video, followed by scoring the saved predictions
+python -m video_qa.run_eval --dataset odvbench --method native --max_samples 1 --gpus 1
+python -m video_qa.run_eval --dataset odvbench --method native --max_samples 1 --only_eval
+```
+
+`results.csv` contains the source question index, window, task labels, ground
+truth, raw response and extracted choice. `odvbench_metrics.json` reports
+accuracy in percent for each task, subtask and available subsubtask. Within a
+task, empty responses are excluded from the denominator and unparseable nonempty
+responses count as incorrect. The overall `odvbench_accuracy` weights the three
+task accuracies by their question counts, following StreamForest's group scorer.
+
 ### StreamingBench
 
 The four annotation files under `data/streamingbench/` contain the StreamKV
@@ -217,7 +250,7 @@ gpus=0,1,2,3,4,5,6,7
 # Supported model: llava_ov_0.5b llava_ov_7b llava_ov_72b video_llava_7b qwen2_5_vl_3b qwen2_5_vl_7b qwen2_5_vl_72b
 model=llava_ov_0.5b
 
-# Supported dataset: qaego4d egoschema cgbench mlvu activitynet_qa rvs_ego rvs_movie
+# Supported dataset: qaego4d egoschema cgbench mlvu activitynet_qa rvs_ego rvs_movie odvbench
 #                    streamingbench_omni streamingbench_real streamingbench_sqa streamingbench_proactive
 # MLVU has an extremely long video (~9hr). Remove it in the annotation file if your system doesn't have enough RAM.
 dataset=qaego4d

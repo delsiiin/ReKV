@@ -16,12 +16,15 @@ def nonnegative_int(value):
     return number
 
 
-def load_samples(anno_path, max_samples=0):
+def load_samples(anno_path, max_samples=0, *, dataset=None):
     """Select the first max_samples video records; zero means all records."""
     if max_samples < 0:
         raise ValueError("max_samples must be nonnegative")
     with open(anno_path) as annotation_file:
         samples = json.load(annotation_file)
+    if dataset == 'odvbench':
+        from video_qa.odvbench import group_videos
+        samples = group_videos(samples, Path(anno_path).parent)
     return samples[:max_samples] if max_samples else samples
 
 

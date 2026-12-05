@@ -18,6 +18,7 @@ from video_qa.methods import get_method, validate_arguments
 
 
 class BaseVQA:
+    dataset = None
     replay_answer_prefix = False
     save_video_stats = False
 
@@ -191,6 +192,7 @@ def build_parser(method='rekv'):
 def work(QA_CLASS, method='rekv', argv=None):
     logging.set_verbosity_error()
     parser = build_parser(method)
+    parser.set_defaults(dataset=QA_CLASS.dataset, sample_fps=None)
     args = parser.parse_args(argv)
     implementation = get_method(method)
     try:
@@ -209,7 +211,7 @@ def work(QA_CLASS, method='rekv', argv=None):
     logger.info('seed: 2024')
 
     # Select globally before chunking, and validate before loading the model.
-    anno = load_samples(args.anno_path, args.max_samples)
+    anno = load_samples(args.anno_path, args.max_samples, dataset=args.dataset)
     if not 1 <= args.num_chunks <= len(anno):
         parser.error("num_chunks must be between 1 and the number of selected samples")
     if not 0 <= args.chunk_idx < args.num_chunks:
