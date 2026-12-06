@@ -23,6 +23,7 @@ Through comprehensive experimentation, we validate the efficacy and practicality
 │   ├── rekv    ReKV model adapters, attention, and retrieval cache
 │   ├── suprkv  SuPr-KV runtime, compression, and retrieval
 │   ├── streamkv semantic segments, guided compression, adaptive retrieval
+│   ├── livevlm  clip filtering, VSB cache compression and PaR retrieval
 │   ├── streamingtom causal temporal reduction and online quantized memory
 │   ├── infinipot Qwen block prefill and TaR + Value Norm KV compression
 │   └── native original model inference
@@ -54,6 +55,55 @@ defaults, the separate reference experiment profile, and differential tests.
 bash run_methods.sh streamkv -- --dataset streamingbench_omni --num_chunks 1 --max_samples 5
 python -m video_qa.run_eval --method streamkv --model llava_ov_7b --dataset mlvu --max_samples 5
 ```
+
+### LiveVLM
+
+Use `--method livevlm --model llava_ov_7b` with the repository's Hugging Face
+OneVision weights. The port follows the supplied LiveVLM checkout at
+`8b84be8` and runs in the ReKV environment.
+
+1. The MLVU profile samples at 0.5 FPS with an integer stride computed from
+   the rounded source FPS. Videos longer than 30 minutes use 0.2 FPS. In each
+   32-frame clip, SigLIP features are projected and pooled to 196 tokens per
+   frame. The first frame is retained, along with each frame whose mean
+   patch cosine similarity to its immediate predecessor is below 0.8.
+2. The system/user prefix enters the first clip prefill. Each decoder layer
+   appends raw keys and values, applies RoPE at contiguous cache positions,
+   and computes causal attention. Once the cache reaches `--cache_size`
+   (12,000 tokens), VSB scores history with the last 32 pre-RoPE queries.
+   Each KV head keeps ranked and scattered tokens in chronological order.
+   The prefix and the last `--recent_frames` (2 × 196 tokens) are protected.
+3. On question prefill, PaR averages the leading query states over the
+   tokenized length of `Question: <question>`. Per KV head it ranks complete
+   `--chunk_size` groups using their mean keys and retrieves
+   `floor(num_chunks * retr_ratio)` in chronological order. The prefix,
+   recent tokens and incomplete final chunk accompany them. Greedy decoding
+   uses this temporary cache. The next question or clip reuses the video KV.
+
+The reference defaults are `--scatter_ratio 0.5 --chunk_size 16 --retr_ratio 0.4`.
+MC questions use the upstream option formatting and an 8-token generation limit.
+`--max_new_tokens` sets a different limit. Streaming questions flush the pending
+partial clip at their visible prefix. ODVBench and proactive polling use their
+benchmark-specific windows and prompts. Results are written under
+`results/livevlm/<model>/<dataset>/`.
+
+```bash
+python -m video_qa.run_eval --method livevlm --dataset mlvu --gpus 0 --max_samples 1
+bash run_methods.sh livevlm -- --dataset egoschema --gpus 0 --max_samples 1
+python -m unittest tests.test_livevlm
+```
+
+The tensor differential test uses `LiveVLM/modules/cache_utils.py` when that
+checkout is present. It compares both keys and values with the original
+compression and retrieval functions for grouped-query attention, protected
+recent frames, incomplete chunks and the scatter and retrieval ratio endpoints.
+A GPU comparison used the same FP16 weights and EgoSchema video in both
+runtimes. The reference profile processed 90 frames in three clips, producing
+cache lengths of 4,718, 9,814 and 12,000. A second run used 18 frames in five
+clips with a 512-token budget to trigger eviction repeatedly. All 28 layers
+had bitwise-identical video keys and values after every clip in both runs.
+Two questions asked after the first and last clips produced identical greedy
+token IDs in all eight answers.
 
 ### StreamingTOM
 
@@ -185,7 +235,7 @@ Our setup: Ubuntu 22.04, CUDA 12.6, 8x Nvidia H800 (80GB)
 
 ### ODVBench
 
-Use `--dataset odvbench` with `rekv`, `suprkv`, `streamkv`, `streamingtom`, `infinipot`, or
+Use `--dataset odvbench` with `rekv`, `suprkv`, `streamkv`, `streamingtom`, `livevlm`, `infinipot`, or
 `native`. Place `ODVbench.json`, `TS_Retrieval.zip`, `TOI_Recognition.zip`, and
 `TR_Analysis.zip` in `data/odvbench/`. Workers read extracted MP4s from their
 annotated paths when available, or stage the current video from its ZIP.
@@ -255,7 +305,7 @@ python -m video_qa.run_eval --method streamkv --dataset streamingbench_proactive
 Run multiple methods sequentially with the unified launcher:
 
 ```bash
-# Default order: ReKV -> SuPr-KV -> StreamKV -> InfiniPot.
+# Default order: ReKV -> SuPr-KV -> StreamKV -> InfiniPot -> StreamingTOM -> LiveVLM.
 bash run_methods.sh
 # Select methods and their execution order.
 bash run_methods.sh suprkv rekv
@@ -267,7 +317,7 @@ bash run_methods.sh rekv streamkv -- --max_samples 5 --gpus 0
 
 Edit `default_methods` in [run_methods.sh](run_methods.sh) to change the default
 order. Configure each method independently in its `rekv_args`, `suprkv_args`,
-`streamkv_args`, `streamingtom_args`, or `infinipot_args` array, including GPU selection, model,
+`streamkv_args`, `streamingtom_args`, `livevlm_args`, or `infinipot_args` array, including GPU selection, model,
 dataset, sample limit, and method-specific parameters. Arguments after `--`
 override the configured values for all selected methods. Each evaluation
 (including merging and scoring) finishes before the next starts; a failure stops

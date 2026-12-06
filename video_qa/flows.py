@@ -51,6 +51,9 @@ class OfflineVQA(VideoFlow):
 
 
 class StreamVQA(VideoFlow):
+    def stream_source(self, video_sample):
+        return self.frame_source(video_sample), self.sample_fps
+
     @torch.inference_mode()
     def analyze_a_video(self, video_sample):
         questions = video_sample['conversations']
@@ -59,12 +62,12 @@ class StreamVQA(VideoFlow):
                 earlier > later for earlier, later in zip(cutoffs, cutoffs[1:])):
             raise ValueError(f"Question end_time must be finite, nonnegative and chronological: {video_sample['video_id']}")
         self.start_video()
-        frames = self.frame_source(video_sample)
+        frames, rate = self.stream_source(video_sample)
         try:
             count = 0
             for sample, cutoff in zip(questions, cutoffs):
                 # Preserve the benchmark's sampled-array slice convention.
-                end_index = stream_prefix_length(sample, cutoff * self.sample_fps)
+                end_index = stream_prefix_length(sample, cutoff * rate)
                 for timestamp, frame in islice(frames, max(0, end_index - count)):
                     self.consume_frame(frame, timestamp)
                     count += 1

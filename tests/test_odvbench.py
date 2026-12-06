@@ -11,6 +11,7 @@ import numpy as np
 from video_qa import base, run_eval
 from video_qa.eval.eval_odvbench import extract_choice, score
 from video_qa.infinipot_odvbench_vqa import InfiniPotODVBenchVQA
+from video_qa.livevlm_odvbench_vqa import LiveVLMODVBenchVQA
 from video_qa.methods import get_method, validate_arguments
 from video_qa.native_odvbench_vqa import NativeODVBenchVQA
 from video_qa.odvbench import clip_indices
@@ -44,7 +45,7 @@ class ODVBenchTests(unittest.TestCase):
             reader.__getitem__.side_effect = lambda i: Mock(asnumpy=lambda: pixels[i])
             reader.get_batch.side_effect = lambda ii: Mock(asnumpy=lambda: pixels[ii])
             for cls in (NativeODVBenchVQA, ReKVODVBenchVQA, SuPrKVODVBenchVQA,
-                        StreamKVODVBenchVQA, InfiniPotODVBenchVQA, StreamingTOMODVBenchVQA):
+                        StreamKVODVBenchVQA, InfiniPotODVBenchVQA, StreamingTOMODVBenchVQA, LiveVLMODVBenchVQA):
                 with self.subTest(worker=cls.__name__), patch('video_qa.odvbench_vqa.VideoReader',
                                                             return_value=reader):
                     runtime = Mock()
@@ -138,7 +139,7 @@ class ODVBenchTests(unittest.TestCase):
         self.assertEqual(score([])['odvbench_accuracy'], 0.)
 
     def test_defaults_and_score_only(self):
-        for method in ('native', 'rekv', 'suprkv', 'streamkv', 'infinipot', 'streamingtom'):
+        for method in ('native', 'rekv', 'suprkv', 'streamkv', 'infinipot', 'streamingtom', 'livevlm'):
             args = run_eval.build_parser().parse_args(['--method', method, '--dataset', 'odvbench'])
             validate_arguments(args, get_method(method))
             self.assertEqual(args.sample_fps, 1.)

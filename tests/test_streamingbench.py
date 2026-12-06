@@ -16,6 +16,7 @@ from video_qa.native_proactive_vqa import NativeProactiveVQA
 from video_qa.rekv_proactive_vqa import ReKVProactiveVQA
 from video_qa.sampling import load_samples, local_video_path
 from video_qa.streamkv_proactive_vqa import StreamKVProactiveVQA
+from video_qa.livevlm_proactive_vqa import LiveVLMProactiveVQA
 from video_qa.streamingtom_proactive_vqa import StreamingTOMProactiveVQA
 from video_qa.streamkv_stream_vqa import StreamKVStreamVQA
 from video_qa.suprkv_proactive_vqa import SuPrKVProactiveVQA
@@ -84,7 +85,7 @@ class StreamingBenchTests(unittest.TestCase):
         ]
         sample = dict(video_id='v', video_path=str(self.video), conversations=questions)
         for worker in (StreamKVProactiveVQA, ReKVProactiveVQA, NativeProactiveVQA,
-                       SuPrKVProactiveVQA, InfiniPotProactiveVQA, StreamingTOMProactiveVQA):
+                       SuPrKVProactiveVQA, InfiniPotProactiveVQA, StreamingTOMProactiveVQA, LiveVLMProactiveVQA):
             with self.subTest(worker=worker):
                 runtime = Mock()
                 runtime.config = SimpleNamespace(max_frames_num=32)
