@@ -1,4 +1,13 @@
 """Lightweight method configuration; model dependencies are loaded in workers only."""
+import argparse
+
+
+def boolean(value):
+    if value.lower() in ('true', '1', 'yes'):
+        return True
+    if value.lower() in ('false', '0', 'no'):
+        return False
+    raise argparse.ArgumentTypeError('Expected true or false')
 
 
 def add_option(parser, *flags, **kwargs):
@@ -21,6 +30,9 @@ class Method:
     default_sample_fps = 1
     options = ()
     defaults = {}
+
+    def default_fps_for(self, dataset):
+        return self.default_sample_fps
 
     def add_arguments(self, parser):
         """Register options with None/False defaults to detect explicit CLI input."""

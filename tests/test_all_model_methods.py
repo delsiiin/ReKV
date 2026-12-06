@@ -45,7 +45,7 @@ class AllModelMethodsTests(unittest.TestCase):
                     worker = base.build_parser(method_name).parse_args([
                         '--model', name, '--anno_path', 'unused', '--save_dir', 'unused'])
                     allowed = {'streamkv': ('onevision',), 'infinipot': ('qwen2_5_vl', 'onevision')}.get(method_name)
-                    if allowed and model_family(name) not in allowed:
+                    if (allowed and model_family(name) not in allowed) or (method_name == 'streamingtom' and name != 'llava_ov_7b'):
                         for parsed in (args, worker):
                             with self.assertRaises(ValueError):
                                 validate_arguments(parsed, method)

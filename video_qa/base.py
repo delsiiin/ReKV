@@ -11,7 +11,7 @@ from transformers import logging
 import logzero
 from logzero import logger
 
-from video_qa.sampling import load_samples, local_video_path, nonnegative_int, sampled_frames, split_samples
+from video_qa.sampling import sampling_rate, load_samples, local_video_path, nonnegative_int, sampled_frames, split_samples
 from video_qa.eval_progress import chunk_writer, pending_samples
 from video_qa.model_paths import MODEL_PATHS
 from video_qa.methods import get_method, validate_arguments
@@ -174,7 +174,7 @@ def str2bool(value):
 
 def build_parser(method='rekv'):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--sample_fps", '--sample-fps', type=float,
+    parser.add_argument("--sample_fps", '--sample-fps', type=sampling_rate,
                         default=get_method(method).default_sample_fps)
     parser.add_argument("--num_chunks", '--num-chunks', type=int, default=1)
     parser.add_argument("--max_samples", '--max-samples', type=nonnegative_int, default=0,

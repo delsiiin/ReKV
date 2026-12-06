@@ -6,8 +6,9 @@ import multiprocessing
 import shlex
 import re
 
+from video_qa.datasets import DATASETS
 from video_qa.eval_progress import prediction_run, require_complete, result_directory
-from video_qa.sampling import load_samples, nonnegative_int
+from video_qa.sampling import sampling_rate, load_samples, nonnegative_int
 from video_qa.model_paths import MODEL_PATHS
 from video_qa.methods import METHODS, apply_eval_defaults, get_method, validate_arguments
 
@@ -59,22 +60,6 @@ def worker_gpus(args, num_workers):
         raise ValueError(f'{num_workers} workers require at least {num_workers} GPU entries; '
                          f'got {len(devices)}. Set --gpus or CUDA_VISIBLE_DEVICES, or reduce --num_chunks')
     return devices[:num_workers]
-
-
-DATASETS = {
-    'mlvu': ('data/mlvu/dev_debug_mc.json', 'offline', 'multiple_choice'),
-    'qaego4d': ('data/qaego4d/test_mc.json', 'offline', 'multiple_choice'),
-    'egoschema': ('data/egoschema/full.json', 'offline', 'egoschema'),
-    'activitynet_qa': ('data/activitynet_qa/test.json', 'offline', 'open_ended'),
-    'rvs_ego': ('data/rvs/ego/ego4d_oe.json', 'stream', 'open_ended'),
-    'rvs_movie': ('data/rvs/movie/movienet_oe.json', 'stream', 'open_ended'),
-    'cgbench': ('data/cgbench/full_mc.json', 'offline', 'multiple_choice'),
-    'odvbench': ('data/odvbench/ODVbench.json', 'odvbench', 'odvbench'),
-    **{f'streamingbench_{task}': (f'data/streamingbench/question_{task}_streamkv_online.json',
-                                  'stream', 'multiple_choice') for task in ('omni', 'real', 'sqa')},
-    'streamingbench_proactive': ('data/streamingbench/question_proactive_streamkv_online.json',
-                                 'proactive', 'proactive'),
-}
 
 
 def run_workers(command, devices, token):
@@ -197,8 +182,8 @@ def build_parser():
     action.add_argument("--resume", action="store_true",
                         help="Continue inference from saved answers in the same result directory.")
     action.add_argument("--only_eval", '--only-eval', action="store_true")
-    parser.add_argument("--sample_fps", '--sample-fps', type=float, default=None,
-                        help='Sampling FPS: default 1 on ODVBench, otherwise 2 for infinipot and 1 for other methods.')
+    parser.add_argument("--sample_fps", '--sample-fps', type=sampling_rate, default=None,
+                        help='Sampling FPS. Offline StreamingTOM also accepts auto (its default).')
     parser.add_argument("--debug", type=str, default='false')
     for method in METHODS.values():
         method.add_arguments(parser)

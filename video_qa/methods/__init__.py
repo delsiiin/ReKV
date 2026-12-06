@@ -3,9 +3,12 @@ from .native import NativeMethod
 from .rekv import ReKVMethod
 from .suprkv import SuPrKVMethod
 from .streamkv import StreamKVMethod
+from .streamingtom import StreamingTOMMethod
 from .infinipot import InfiniPotMethod
 
-METHODS = {method.name: method for method in (ReKVMethod(), SuPrKVMethod(), NativeMethod(), StreamKVMethod(), InfiniPotMethod())}
+METHODS = {method.name: method for method in (
+    ReKVMethod(), SuPrKVMethod(), NativeMethod(), StreamKVMethod(), InfiniPotMethod(), StreamingTOMMethod(),
+)}
 
 
 def get_method(name):
@@ -18,7 +21,7 @@ def get_method(name):
 def apply_eval_defaults(args, method, dataset):
     odvbench = dataset == 'odvbench'
     if getattr(args, 'sample_fps', None) is None:
-        args.sample_fps = 1.0 if odvbench else method.default_sample_fps
+        args.sample_fps = 1.0 if odvbench else method.default_fps_for(dataset)
     if odvbench and method.name in ('native', 'infinipot'):
         # These runtimes take the generation limit from model configuration.
         limit = getattr(args, 'max_new_tokens', None)
@@ -28,6 +31,8 @@ def apply_eval_defaults(args, method, dataset):
 def validate_arguments(args, method):
     """Reject explicitly supplied options belonging to other methods."""
     apply_eval_defaults(args, method, getattr(args, 'dataset', None))
+    if args.sample_fps == 'auto' and method.default_fps_for(getattr(args, 'dataset', None)) != 'auto':
+        raise ValueError('Automatic FPS is supported by offline StreamingTOM evaluation')
     for candidate in METHODS.values():
         for name in set(candidate.options) - set(method.options):
             value = getattr(args, name, None)

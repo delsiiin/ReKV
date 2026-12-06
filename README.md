@@ -23,6 +23,7 @@ Through comprehensive experimentation, we validate the efficacy and practicality
 │   ├── rekv    ReKV model adapters, attention, and retrieval cache
 │   ├── suprkv  SuPr-KV runtime, compression, and retrieval
 │   ├── streamkv semantic segments, guided compression, adaptive retrieval
+│   ├── streamingtom causal temporal reduction and online quantized memory
 │   ├── infinipot Qwen block prefill and TaR + Value Norm KV compression
 │   └── native original model inference
 ├── model_zoo   optional local Video-LLM checkpoints
@@ -53,6 +54,64 @@ defaults, the separate reference experiment profile, and differential tests.
 bash run_methods.sh streamkv -- --dataset streamingbench_omni --num_chunks 1 --max_samples 5
 python -m video_qa.run_eval --method streamkv --model llava_ov_7b --dataset mlvu --max_samples 5
 ```
+
+### StreamingTOM
+
+Use `--method streamingtom --model llava_ov_7b` with the repository's Hugging Face
+OneVision checkpoint. The implementation follows the supplied StreamingTOM source
+at commit `6c66b05` and runs in the existing ReKV environment.
+
+1. The last retained SigLIP layer computes incoming attention averaged over heads
+   and queries. Bilinear pooling maps projected patch features and attention
+   scores to the same 196 positions per frame.
+2. CTR compares each patch with the same position in the preceding frame,
+   including across encoder batches. Static patches undergo density-peaks
+   clustering and merging. Dynamic patches are selected by attention. The
+   retained tokens return to spatial order before language-model prefill.
+3. OQM keeps the 14-token system/user prefix unquantized. Each decoder layer
+   stores one mean pre-RoPE key per frame for retrieval, and quantizes the
+   post-RoPE visual KV per channel across that frame's tokens. Encoding uses
+   the prefix and the most recent window. Disabling quantization reproduces
+   the source ablation, which uses the entire history during encoding.
+4. A question-only pass selects frame groups independently in every layer by
+   cosine similarity. The budget rounds up to whole groups and selected groups
+   return to chronological order. The retrieval pass applies RoPE to the
+   concatenated historical and question keys as in the source. Generation
+   starts a fresh cache from the selected stored KV and appends the question
+   and assistant-turn suffix. Later questions reuse the video memory.
+
+The reference defaults retain 50 tokens per frame, encode 32 frames per batch,
+use 4-bit KV, keep a 4,800-token encode window and retrieve up to
+`ceil(12544 / 50)` frame groups per layer. Method options use the lowercase
+names of the source settings. Keep `--ctr_retain_tokens` and `--oqm_group_size`
+equal. For 2-bit packing choose a group size divisible by four and a window
+that is a multiple of that size.
+
+Offline evaluation defaults to the source's `--sample_fps auto`. It samples
+uniformly at 0.5 FPS for videos up to 30 minutes and at 0.2 FPS for longer
+videos. A numeric FPS overrides the rate. Streaming benchmarks use the
+repository's prefix or polling rules at 0.5 FPS by default, and ODVBench
+uses its 1 FPS question-window sampler. At each question boundary, pending
+frames are encoded even when they form a partial batch. A cutoff with zero
+sampled frames uses the system/user prefix for text-only generation.
+
+```bash
+bash run_methods.sh streamingtom -- --dataset egoschema --gpus 0 --max_samples 1
+python -m video_qa.run_eval --method streamingtom --dataset streamingbench_real \
+    --gpus 0 --max_samples 1 --oqm_retrieval_max_tokens 500
+python -m unittest tests.test_streamingtom
+```
+
+The tests compare CTR and both OQM storage modes against the local upstream
+checkout when present. A GPU comparison used the same FP16 checkpoint and six
+EgoSchema frames, with two frames per batch, a 100-token encode window and an
+80-token retrieval budget. Both runtimes selected the same two frames in all
+28 decoder layers and generated the same token IDs. The relative L2 difference
+in the reconstructed window keys was 0.0054 across the two Transformers
+environments. Evaluation predictions are saved under
+`results/streamingtom/<model>/<dataset>/`.
+
+### InfiniPot
 
 `infinipot` adapts the supplied InfiniPot-V implementation to the shared dataset
 routes using Qwen2.5-VL and LLaVA-OneVision presets. The Python CLI defaults use
@@ -126,7 +185,7 @@ Our setup: Ubuntu 22.04, CUDA 12.6, 8x Nvidia H800 (80GB)
 
 ### ODVBench
 
-Use `--dataset odvbench` with `rekv`, `suprkv`, `streamkv`, `infinipot`, or
+Use `--dataset odvbench` with `rekv`, `suprkv`, `streamkv`, `streamingtom`, `infinipot`, or
 `native`. Place `ODVbench.json`, `TS_Retrieval.zip`, `TOI_Recognition.zip`, and
 `TR_Analysis.zip` in `data/odvbench/`. Workers read extracted MP4s from their
 annotated paths when available, or stage the current video from its ZIP.
@@ -172,7 +231,7 @@ at the annotation's `video_path`, the worker reads it directly.
 | `streamingbench_sqa` | 50 | 250 | Multiple-choice accuracy |
 | `streamingbench_proactive` | 50 | 250 | Trigger-time and answer accuracy |
 
-All five methods use their existing model presets. The inputs are visual frames
+Each method uses its supported model presets. The inputs are visual frames
 and question text, including for Omni questions that refer to audio. Each
 multiple-choice question uses the video prefix available at its timestamp.
 When a positive cutoff rounds down to zero sampled frames, the first frame is
@@ -208,7 +267,7 @@ bash run_methods.sh rekv streamkv -- --max_samples 5 --gpus 0
 
 Edit `default_methods` in [run_methods.sh](run_methods.sh) to change the default
 order. Configure each method independently in its `rekv_args`, `suprkv_args`,
-`streamkv_args`, or `infinipot_args` array, including GPU selection, model,
+`streamkv_args`, `streamingtom_args`, or `infinipot_args` array, including GPU selection, model,
 dataset, sample limit, and method-specific parameters. Arguments after `--`
 override the configured values for all selected methods. Each evaluation
 (including merging and scoring) finishes before the next starts; a failure stops

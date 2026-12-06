@@ -9,6 +9,10 @@ from contextlib import contextmanager
 from pathlib import Path
 
 
+def sampling_rate(value):
+    return 'auto' if value == 'auto' else float(value)
+
+
 def nonnegative_int(value):
     number = int(value)
     if number < 0:

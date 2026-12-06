@@ -87,3 +87,8 @@ class NativeLifecycle:
 
     def consume_frame(self, frame, timestamp):
         self.qa_model.append_frame(frame, timestamp)
+
+
+class StreamingTOMLifecycle(NativeLifecycle):
+    def finish_encoding(self):
+        self.qa_model.flush()

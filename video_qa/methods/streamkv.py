@@ -1,19 +1,10 @@
 """StreamKV configuration and dispatch; no model imports in the launcher."""
-import argparse
 from dataclasses import asdict, fields
 
 from model.streamkv.config import StreamKVConfig
 from model.video_backbone import model_family
 from video_qa.model_paths import MODEL_PATHS
-from .common import Method, add_option
-
-
-def boolean(value):
-    if value.lower() in ('true', '1', 'yes'):
-        return True
-    if value.lower() in ('false', '0', 'no'):
-        return False
-    raise argparse.ArgumentTypeError('Expected true or false')
+from .common import Method, add_option, boolean
 
 
 class StreamKVMethod(Method):
