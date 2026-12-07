@@ -122,7 +122,7 @@ at commit `6c66b05` and runs in the existing ReKV environment.
    stores one mean pre-RoPE key per frame for retrieval, and quantizes the
    post-RoPE visual KV per channel across that frame's tokens. Encoding uses
    the prefix and the most recent window. Disabling quantization reproduces
-   the source ablation, which uses the entire history during encoding.
+   the source ablation, which uses the entire retained history during encoding.
 4. A question-only pass selects frame groups independently in every layer by
    cosine similarity. The budget rounds up to whole groups and selected groups
    return to chronological order. The retrieval pass applies RoPE to the
@@ -137,6 +137,18 @@ names of the source settings. Keep `--ctr_retain_tokens` and `--oqm_group_size`
 equal. For 2-bit packing choose a group size divisible by four and a window
 that is a multiple of that size.
 
+`--cache_size` (also `--cache-size`) optionally limits persistent OQM storage in
+the same FP16-equivalent tokens as SuPr-KV's `--budget_tokens`. The byte budget
+is `cache_size × 4 × sum(kv_heads × head_dim over decoder layers)`. It covers
+the 14-token prefix, visual KV, quantization scales and minima, frame retrieval
+keys and their Python metadata. Shared tensor storage is counted once. When a
+batch reaches the budget, OQM permanently evicts the oldest complete frames
+across all layers until the cache fits strictly below it. Later encoding and
+questions use the surviving frames. Omitting the option retains the full OQM
+history. Model weights and temporary encoding, retrieval and generation tensors
+use additional GPU memory. A budget too small for the prefix and one frame
+raises an error with the minimum `cache_size` for the active configuration.
+
 Offline evaluation defaults to the source's `--sample_fps auto`. It samples
 uniformly at 0.5 FPS for videos up to 30 minutes and at 0.2 FPS for longer
 videos. A numeric FPS overrides the rate. Streaming benchmarks use the
@@ -148,7 +160,7 @@ sampled frames uses the system/user prefix for text-only generation.
 ```bash
 bash run_methods.sh streamingtom -- --dataset egoschema --gpus 0 --max_samples 1
 python -m video_qa.run_eval --method streamingtom --dataset streamingbench_real \
-    --gpus 0 --max_samples 1 --oqm_retrieval_max_tokens 500
+    --gpus 0 --max_samples 1 --cache_size 8192 --oqm_retrieval_max_tokens 500
 python -m unittest tests.test_streamingtom
 ```
 

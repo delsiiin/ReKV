@@ -1,5 +1,5 @@
 """StreamingTOM CPU regressions and tensor comparisons with the supplied upstream checkout."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -10,11 +10,13 @@ import numpy as np
 import torch
 from transformers import LlavaOnevisionConfig, LlavaOnevisionForConditionalGeneration, Qwen2Config
 
+from model.streamingtom.budget import CacheBudget
 from model.streamingtom.config import StreamingTOMConfig
 from model.streamingtom.ctr import CTR
-from model.streamingtom.oqm import LayerMemory
+from model.streamingtom.oqm import LayerMemory, MemoryBlock
 from model.streamingtom.runtime import POST_QUESTION, StreamingTOMRuntime, sample_token
 from model.streamingtom.vision import attention_with_importance
+from model.suprkv.cache import StreamingKVCache, footprint
 from video_qa import run_eval
 from video_qa.methods import get_method, validate_arguments
 from video_qa.streamingtom_offline_vqa import StreamingTOMOfflineVQA
@@ -32,6 +34,25 @@ class Tokenizer:
 
     def decode(self, tokens, **kwargs):
         return str(tokens)
+
+
+def cache_footprint(layers, histories):
+    # Independent full traversal of the persistent objects, including shared views.
+    seen, storages = set(), set()
+    roots = [layers, *(layer.prefix for layer in layers), *histories]
+    return sum(footprint(root, seen, storages) for root in roots)
+
+
+def frame_blocks(layers, start, count):
+    blocks = []
+    for index, layer in enumerate(layers):
+        key = layer.prefix[0]
+        heads, dim = key.size(1), key.size(-1)
+        ids = torch.arange(start, start + count, device=key.device, dtype=key.dtype) + 100 * index
+        raw = ids[:, None].repeat(1, heads * dim)
+        keys = ids.repeat_interleave(layer.config.oqm_group_size)[None, None, :, None].expand(1, heads, -1, dim)
+        blocks.append(layer.encode_block(raw, keys, -keys))
+    return blocks
 
 
 class StreamingTOMTests(unittest.TestCase):
@@ -54,6 +75,20 @@ class StreamingTOMTests(unittest.TestCase):
         self.assertEqual(method.config(args), method.config(worker))
         self.assertFalse(method.config(worker).oqm_enable_quantization)
         self.assertTrue(method.config(worker).streamingtom_use_full_prompt)
+        original_dir = method.result_dir(args, 'egoschema')
+        self.assertNotIn('cache_size', method.analyzer_kwargs(args)['record_metadata'])
+        for flag, value in (('--cache_size', 4096), ('--cache-size', 8192)):
+            args = run_eval.build_parser().parse_args(['--method', method.name, '--dataset', 'egoschema',
+                '--oqm-enable-quantization', 'false', '--streamingtom-use-full-prompt', '1', flag, str(value)])
+            validate_arguments(args, method)
+            worker = build_parser(method.name).parse_args([
+                '--save_dir', 'unused', '--anno_path', 'unused', *method.worker_arguments(args)])
+            self.assertEqual(method.config(worker).cache_size, value)
+            self.assertEqual(method.analyzer_kwargs(worker)['record_metadata']['cache_size'], value)
+            self.assertEqual(method.result_dir(args, 'egoschema'), original_dir.replace('/fps_', f'_cache{value}/fps_'))
+        for invalid in (0, -1, 1.5, True):
+            with self.assertRaisesRegex(ValueError, 'cache_size'):
+                StreamingTOMConfig(cache_size=invalid)
         with self.assertRaises(ValueError):
             StreamingTOMConfig(ctr_retain_tokens=49)
         with self.assertRaises(ValueError):
@@ -81,7 +116,7 @@ class StreamingTOMTests(unittest.TestCase):
         torch.testing.assert_close(scores, probs.mean((1, 2)))
         torch.testing.assert_close(output, attention.out_proj((probs @ v).transpose(1, 2).reshape_as(x)))
 
-    def test_partial_batches_repeated_queries_and_video_reset(self):
+    def tiny_runtime(self, settings):
         config = LlavaOnevisionConfig(
             text_config=Qwen2Config(vocab_size=151648, hidden_size=16, intermediate_size=32,
                                     num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2),
@@ -89,9 +124,11 @@ class StreamingTOMTests(unittest.TestCase):
                                hidden_size=8, intermediate_size=12, num_hidden_layers=2, num_attention_heads=2))
         tokenizer = Tokenizer()
         model = LlavaOnevisionForConditionalGeneration(config)
-        runtime = StreamingTOMRuntime(model, SimpleNamespace(tokenizer=tokenizer),
-            StreamingTOMConfig(streaming_encoder_batch_size=2, oqm_sliding_window_size=50,
-                               oqm_retrieval_max_tokens=1))
+        return StreamingTOMRuntime(model, SimpleNamespace(tokenizer=tokenizer), settings)
+
+    def test_partial_batches_repeated_queries_and_video_reset(self):
+        runtime = self.tiny_runtime(StreamingTOMConfig(streaming_encoder_batch_size=2,
+                                    oqm_sliding_window_size=50, oqm_retrieval_max_tokens=1))
         frame = np.random.default_rng(42).integers(0, 256, (27, 27, 3), dtype=np.uint8)
         query = {'prompt': runtime.get_prompt('which?')}
         runtime.question_answering(query, max_new_tokens=1)
@@ -99,7 +136,7 @@ class StreamingTOMTests(unittest.TestCase):
         runtime.append_frame(frame, 0)
         first = runtime.question_answering(query, max_new_tokens=2)
         self.assertEqual(runtime.question_answering(query, max_new_tokens=2), first)
-        self.assertEqual(tokenizer.prompts[-2:], ['which?', 'which?' + POST_QUESTION])
+        self.assertEqual(runtime.tokenizer.prompts[-2:], ['which?', 'which?' + POST_QUESTION])
         runtime.append_frame(frame, 1)
         runtime.append_frame(frame, 2)
         for memory in runtime.memory:
@@ -108,6 +145,83 @@ class StreamingTOMTests(unittest.TestCase):
         runtime.question_answering(query, max_new_tokens=2)
         runtime.reset()
         self.assertFalse(runtime.pending or runtime.ctr_state or runtime.memory)
+
+    def test_cache_budget_matches_suprkv_and_evicts_complete_frames(self):
+        for device in ['cpu'] + (['cuda'] if torch.cuda.is_available() else []):
+            for bits, quantized in ((2, True), (4, True), (4, False)):
+                with self.subTest(bits=bits, quantized=quantized, device=device):
+                    settings = StreamingTOMConfig(ctr_retain_tokens=8, oqm_group_size=8,
+                        oqm_quantization_bits=bits, oqm_enable_quantization=quantized, cache_size=8192)
+                    layers = []
+                    for heads in (1, 2):
+                        kv = torch.zeros(2, 1, heads, 14, 128, device=device, dtype=torch.float16)
+                        layers.append(LayerMemory(settings, tuple(kv.unbind())))  # K/V share storage.
+                    sink = [(k[0], v[0]) for k, v in (layer.prefix for layer in layers)]
+                    self.assertEqual(CacheBudget(layers, 8192).budget_bytes, StreamingKVCache(sink, 8192, 8).budget)
+                    unit = 4 * (1 + 2) * 128
+                    minimum = cache_footprint(layers, [(b,) for b in frame_blocks(layers, 0, 1)]) // unit + 1
+                    with self.assertRaisesRegex(ValueError, f'at least {minimum} '):
+                        CacheBudget(layers, minimum - 1)
+                    budget = CacheBudget(layers, minimum)
+                    for start, count in ((0, 5), (5, 1), (6, 4)):
+                        budget.commit(frame_blocks(layers, start, count))
+                        used = cache_footprint(layers, [layer.blocks for layer in layers])
+                        self.assertEqual(budget.ledger.total, used)
+                        self.assertLess(used, minimum * unit)
+                        for index, layer in enumerate(layers):
+                            self.assertEqual(len(layer.blocks), 1)
+                            block = layer.blocks[0]
+                            last_id = 100 * index + start + count - 1
+                            self.assertEqual(block.group_keys[:, 0].tolist(), [last_id])
+                            for t in (block.group_keys, *block.kv):
+                                self.assertEqual(t.untyped_storage().nbytes(), t.numel() * t.element_size())
+                            query = layer.prefix[0].new_ones(1, 2 * layer.prefix[0].size(1), 1, 128)
+                            kv = layer.retrieve(layer.select(query))
+                            torch.testing.assert_close(layer.window(), kv)
+                            self.assertEqual(kv[0][0, 0, 14:, 0].tolist(), [last_id] * 8)
+                            self.assertEqual(kv[1][0, 0, 14:, 0].tolist(), [-last_id] * 8)
+
+    def test_exact_budget_boundary_and_failed_compaction(self):
+        settings = StreamingTOMConfig(ctr_retain_tokens=8, oqm_group_size=8,
+                                      oqm_enable_quantization=False, cache_size=8192)
+        layer = LayerMemory(settings, tuple(torch.zeros(1, 1, 14, 1) for _ in range(2)))
+        layers = [layer]
+        first, second = frame_blocks(layers, 0, 4)[0], frame_blocks(layers, 4, 2)[0]
+        exact = cache_footprint(layers, [(first, second)])
+        self.assertEqual(exact % 4, 0)
+        budget = CacheBudget(layers, exact // 4)
+        budget.commit([first])
+        before = budget.ledger.total
+        with patch.object(MemoryBlock, 'keep_suffix', side_effect=RuntimeError('allocation failed')):
+            with self.assertRaisesRegex(RuntimeError, 'allocation failed'):
+                budget.commit([second])
+        self.assertEqual(budget.ledger.total, before)
+        self.assertIs(layer.blocks[0], first)
+        budget.commit([second])
+        self.assertEqual([b.group_keys[:, 0].tolist() for b in layer.blocks], [[1, 2, 3], [4, 5]])
+        self.assertEqual(budget.ledger.total, cache_footprint(layers, [layer.blocks]))
+        self.assertLess(budget.ledger.total, exact)
+
+    def test_bounded_runtime_can_answer_and_reset(self):
+        settings = StreamingTOMConfig(streaming_encoder_batch_size=3, cache_size=1)
+        runtime = self.tiny_runtime(settings)
+        frame = np.zeros((27, 27, 3), dtype=np.uint8)
+        runtime.append_frame(frame, 0)
+        with self.assertRaisesRegex(ValueError, r'at least (\d+) ') as caught:
+            runtime.flush()
+        minimum = int(str(caught.exception).split('at least ')[1].split()[0])
+        runtime = self.tiny_runtime(replace(settings, cache_size=minimum))
+        for i in range(4):
+            runtime.append_frame(frame, i)
+        query = {'prompt': 'which?'}
+        answer = runtime.question_answering(query, max_new_tokens=2)
+        self.assertEqual(runtime.question_answering(query, max_new_tokens=2), answer)
+        self.assertTrue(all(sum(len(b.group_keys) for b in layer.blocks) == 1 for layer in runtime.memory))
+        runtime.reset()
+        self.assertIsNone(runtime.cache_budget)
+        self.assertFalse(runtime.memory or runtime.pending or runtime.ctr_state)
+        runtime.question_answering(query, max_new_tokens=1)
+        self.assertTrue(all(not layer.blocks for layer in runtime.memory))
 
     @unittest.skipUnless((Path(__file__).resolve().parents[1] / 'StreamingTOM/streamingtom/core.py').exists(),
                          'requires the upstream StreamingTOM checkout')

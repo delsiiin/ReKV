@@ -8,6 +8,7 @@ from transformers.models.qwen2.modeling_qwen2 import repeat_kv, rotate_half
 from transformers.models.siglip.image_processing_pil_siglip import SiglipImageProcessorPil
 
 from model.loading import load_pretrained
+from .budget import CacheBudget
 from .config import StreamingTOMConfig
 from .ctr import CTR
 from .oqm import LayerMemory
@@ -66,6 +67,7 @@ class StreamingTOMRuntime:
         self.pending = []
         self.ctr_state = {}
         self.memory = []
+        self.cache_budget = None
 
     def close(self):
         self.reset()
@@ -82,7 +84,10 @@ class StreamingTOMRuntime:
         if not self.memory:
             ids = torch.tensor([INIT_IDS], device=self.device)
             cache = self.decoder(input_ids=ids, use_cache=True).past_key_values
-            self.memory = [LayerMemory(self.config, (layer.keys, layer.values)) for layer in cache.layers]
+            layers = [LayerMemory(self.config, (layer.keys, layer.values)) for layer in cache.layers]
+            if self.config.cache_size is not None:
+                self.cache_budget = CacheBudget(layers, self.config.cache_size)
+            self.memory = layers
 
     @torch.inference_mode()
     def append_frame(self, frame, timestamp):
@@ -94,11 +99,11 @@ class StreamingTOMRuntime:
     def flush(self):
         if not self.pending:
             return
+        self._init_system_prompt()
         pixels = self.image_processor(self.pending, return_tensors='pt',
                                       input_data_format='channels_last').pixel_values
         features, scores = encode_frames(self.model.model, pixels.to(self.device, self.model.dtype))
         compressed, state = self.ctr.compress_features(features, dict(ctr_state=self.ctr_state.copy()), scores)
-        self._init_system_prompt()
 
         cache = DynamicCache()
         group_keys = []
@@ -118,8 +123,11 @@ class StreamingTOMRuntime:
         # Publish a batch only after every layer has finished quantizing it.
         blocks = [memory.encode_block(raw, layer.keys[:, :, start:], layer.values[:, :, start:])
                   for memory, raw, layer in zip(self.memory, group_keys, cache.layers, strict=True)]
-        for memory, block in zip(self.memory, blocks):
-            memory.blocks.append(block)
+        if self.cache_budget is None:
+            for memory, block in zip(self.memory, blocks):
+                memory.blocks.append(block)
+        else:
+            self.cache_budget.commit(blocks)
         self.ctr_state = state['ctr_state']
         self.pending.clear()
 

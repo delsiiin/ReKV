@@ -26,7 +26,11 @@ class StreamingTOMMethod(Method):
                                      if getattr(args, key, None) is not None})
 
     def add_arguments(self, parser):
+        add_option(parser, '--cache_size', '--cache-size', type=int, default=None,
+                   help='Persistent KV budget in FP16-equivalent tokens for StreamingTOM or tokens for LiveVLM.')
         for field in fields(StreamingTOMConfig):
+            if field.name == 'cache_size':
+                continue
             add_option(parser, '--' + field.name, '--' + field.name.replace('_', '-'),
                        type=boolean if field.type is bool else field.type, default=None)
         add_option(parser, '--model_path', '--model-path', default=None)
@@ -55,6 +59,8 @@ class StreamingTOMMethod(Method):
                    f'_window{c.oqm_sliding_window_size}_budget{c.oqm_retrieval_max_tokens}'
                    f'_batch{c.streaming_encoder_batch_size}_full{int(c.streamingtom_use_full_prompt)}'
                    f'_gen{getattr(args, "max_new_tokens", None) or "default"}')
+        if c.cache_size is not None:
+            setting += f'_cache{c.cache_size}'
         return f'results/streamingtom/{args.model}/{dataset}/{setting}/fps_{args.sample_fps}'
 
     def load(self, args):
@@ -66,7 +72,10 @@ class StreamingTOMMethod(Method):
         return runtime, runtime.processor
 
     def analyzer_kwargs(self, args):
-        return dict(record_metadata={'method': self.name, **asdict(self.config(args)),
+        settings = asdict(self.config(args))
+        if settings['cache_size'] is None:
+            del settings['cache_size']
+        return dict(record_metadata={'method': self.name, **settings,
                                      'sample_fps': args.sample_fps, 'max_new_tokens': args.max_new_tokens})
 
     def close(self, model):

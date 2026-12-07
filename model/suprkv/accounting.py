@@ -12,6 +12,11 @@ import weakref
 import torch
 
 
+def fp16_kv_bytes_per_token(layer_kv):
+    """Combined FP16 key and value bytes for one token across all decoder layers."""
+    return 4 * sum(key.shape[-3] * key.shape[-1] for key, _ in layer_kv)
+
+
 @dataclass(slots=True)
 class _Node:
     size: int

@@ -10,7 +10,7 @@ import torch
 from .quantization import PackedKV, CompactPackedKV
 from .segments import summary_scores, segment_summary_scores, segment_frame_query_scores, frame_local_query_scores
 from .profiling import measure
-from .accounting import MemoryLedger, TrackedDict
+from .accounting import MemoryLedger, TrackedDict, fp16_kv_bytes_per_token
 from .rotary import rotate_at
 
 
@@ -413,7 +413,7 @@ class StreamingKVCache:
         self.device = self.sink[0][0].device
         if any(k.device != self.device or v.device != self.device for k, v in self.sink):
             raise ValueError('All cache layers must use one device')
-        self.budget = budget_tokens * 4 * sum(k.shape[0]*k.shape[-1] for k, _ in self.sink)
+        self.budget = budget_tokens * fp16_kv_bytes_per_token(self.sink)
         self.frame_tokens, self.recent_frames, self.group_size = frame_tokens, recent_frames, group_size
         self._frames = TrackedDict(changed=self._frame_changed)
         self.offloaded_frames = TrackedDict(changed=self._offloaded_changed)

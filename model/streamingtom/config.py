@@ -15,8 +15,11 @@ class StreamingTOMConfig:
     oqm_sliding_window_size: int = 4800
     streaming_encoder_batch_size: int = 32
     streamingtom_use_full_prompt: bool = False
+    cache_size: int | None = None
 
     def __post_init__(self):
+        if self.cache_size is not None and (type(self.cache_size) is not int or self.cache_size < 1):
+            raise ValueError('cache_size must be a positive integer in FP16-equivalent tokens')
         if not 0 <= self.ctr_similarity_threshold <= 1 or not 0 <= self.ctr_beta <= 1:
             raise ValueError('ctr_similarity_threshold and ctr_beta must be in [0, 1]')
         if not 1 <= self.ctr_retain_tokens == self.oqm_group_size <= 196:

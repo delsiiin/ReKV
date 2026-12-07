@@ -9,12 +9,22 @@ class MemoryBlock(NamedTuple):
     group_keys: torch.Tensor
     kv: tuple[torch.Tensor, ...]
 
+    def keep_suffix(self, start):
+        # A slice alone would keep the whole evicted batch's storage alive.
+        return MemoryBlock(self.group_keys[start:].clone(memory_format=torch.contiguous_format),
+                           tuple(t[:, :, start:].clone(memory_format=torch.contiguous_format) for t in self.kv))
+
+    def frame_bytes(self):
+        return sum(t.numel() * t.element_size() for t in (self.group_keys, *self.kv)) // len(self.group_keys)
+
 
 class LayerMemory:
+    __slots__ = ('config', 'prefix', 'blocks')
+
     def __init__(self, config, prefix):
         self.config = config
         self.prefix = prefix  # Unquantized post-RoPE system/user KV.
-        self.blocks = []
+        self.blocks = [] if config.cache_size is None else ()
 
     def _pack(self, groups):
         # [K/V, heads, frames, retained patches, head_dim]. Each channel has
