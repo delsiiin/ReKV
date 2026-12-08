@@ -58,6 +58,7 @@ class RetrieveLayer:
     topk: int
     hits: set
     profiler: object = None
+    observe_headwise: bool = False
 
 
 def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=False, **kwargs):
@@ -116,8 +117,8 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
         # group keeps its own RoPE coordinates and cache length. Batch supported
         # CUDA inference; retain the dense/packed/sliding compatibility paths.
         headwise_past = past_key_value if isinstance(past_key_value, (HeadwiseRotaryCache, RaggedKVCache)) else None
-        if retrieving and any(f.layers[past_key_value.layer].high_offsets is not None
-                              for f in past_key_value.snapshot.frames):
+        if retrieving and (past_key_value.observe_headwise or any(
+                f.layers[past_key_value.layer].high_offsets is not None for f in past_key_value.snapshot.frames)):
             use_packed = (packed_attention and q.is_cuda and batch == 1
                           and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
                           and torch.version.cuda is not None and dim_head <= 256
@@ -128,7 +129,8 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                 past_key_value.layer, q, past_key_value.topk, past_key_value.profiler,
                 position_bias=position_bias, packed=use_packed, headwise=True,
                 batched=not use_packed and ragged_supported(q)
-                        and 0 < position_bias.inv_freq.numel()*2 <= dim_head)
+                        and 0 < position_bias.inv_freq.numel()*2 <= dim_head,
+                **({'question_key': k} if past_key_value.observe_headwise else {}))
             past_key_value.hits.update(ids)
         if isinstance(headwise_past, RaggedKVCache):
             if ragged_supported(q) and headwise_past.max_length + length <= window:

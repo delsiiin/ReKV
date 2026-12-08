@@ -60,6 +60,9 @@ function clearResults() {
 function updateWindowLabels() {
   const compressionMode = $('mode').value === 'compression';
   $('compressionControls').hidden = !compressionMode;
+  const budget = compressionMode && $('observeHeadBudget').checked;
+  $('headBudgetControls').hidden = !budget;
+  $('budgetEvaluation').disabled = $('budgetCalibration').disabled = !budget;
   const frameQueryScoring = $('compressionScoring').value === 'frame_mean_query';
   const scopeSelectable = compressionMode && frameQueryScoring;
   $('compressionScoringScopeControls').hidden = !scopeSelectable;
@@ -140,6 +143,8 @@ function parameters() {
       compression_granularity: $('compressionGranularity').value,
       offload_enabled: $('compressionOffload').checked,
       observe_head_retrieval: $('observeHeadRetrieval').checked,
+      ...($('observeHeadBudget').checked ? {observe_head_budget: true,
+        head_budget_videos: Number($('budgetEvaluation').value), head_budget_calibration: Number($('budgetCalibration').value)} : {}),
       ...($('compressionScoring').value === 'frame_mean_query' ?
         {scoring_scope: $('compressionScoringScope').value,
          ...($('compressionScoringScope').value === 'frame' ?
@@ -533,7 +538,7 @@ for (const [id, checked] of [['compressionQuestionsAll', true], ['compressionQue
     invalidate();
   });
 }
-['dtype', 'maxFrames', 'fps', 'startTime', 'mode', 'maxAnswerTokens', 'videoWindowSize', 'segmentEnabled', 'emaAlpha', 'segmentMinFrames', 'summaryMaxTokens', 'compressionBudget', 'compressionRecent', 'compressionTopk', 'compressionMaxSegment', 'compressionScoring', 'compressionGranularity', 'compressionOffload', 'compressionScoringScope', 'compressionFrameBatchSize', 'compressionSummarizer', 'compressionSummarizerPath'].forEach(id => $(id).addEventListener('change', invalidate));
+['observeHeadBudget', 'budgetEvaluation', 'budgetCalibration', 'dtype', 'maxFrames', 'fps', 'startTime', 'mode', 'maxAnswerTokens', 'videoWindowSize', 'segmentEnabled', 'emaAlpha', 'segmentMinFrames', 'summaryMaxTokens', 'compressionBudget', 'compressionRecent', 'compressionTopk', 'compressionMaxSegment', 'compressionScoring', 'compressionGranularity', 'compressionOffload', 'compressionScoringScope', 'compressionFrameBatchSize', 'compressionSummarizer', 'compressionSummarizerPath'].forEach(id => $(id).addEventListener('change', invalidate));
 $('layer').addEventListener('change', renderView);
 $('massScale').addEventListener('change', renderMassDistribution);
 ['showOverlay', 'overlayMode', 'overlayOpacity'].forEach(id => $(id).addEventListener('input', () => { if (state.result) { renderImageOverlay(); activateToken(state.selectedToken); } }));
@@ -814,7 +819,12 @@ $('exportSegmentCsv').addEventListener('click', () => {
 });
 async function init() {
   try {
-    const savedJob = new URLSearchParams(location.search).get('retrieval');
+    const query = new URLSearchParams(location.search);
+    if (query.has('head_budget')) {
+      await openSavedHeadBudget(query.get('head_budget'));
+      return;
+    }
+    const savedJob = query.get('retrieval');
     if (savedJob !== null) {
       await openSavedHeadRetrieval(savedJob);
       return;

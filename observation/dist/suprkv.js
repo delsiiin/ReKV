@@ -50,6 +50,7 @@ function renderCompressionResult(result, url, cached) {
   }
   $('compressionMemoryTable').replaceChildren(compressionTable(['统计口径', '压缩前', '压缩后', '节省量', '节省比例'], rows));
   $('compressionMemoryNote').textContent = '两侧独立清空缓存后依次运行。持久 KV 不含模型权重；CUDA 分配量和峰值包含权重及工作空间，包括压缩侧独立摘要模型；allocator reserved 不计作节省。';
+  renderHeadBudget(result);
   prepareCompressionQuestions(e);
   renderCompressionAnswer();
   renderRetrievalHits();

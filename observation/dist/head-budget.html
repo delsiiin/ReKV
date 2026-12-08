@@ -1,0 +1,76 @@
+<!doctype html>
+<html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SuPr-KV 帧检索与逐头预算</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f7f9f8;color:#20343e;font:16px/1.65 system-ui,sans-serif}main{max-width:1100px;margin:auto;padding:38px 24px 64px}h1,h2,h3{line-height:1.35}h1{font-size:clamp(26px,4vw,42px);margin:.35em 0}h2{font-size:22px}p{max-width:88ch}a{color:#076e65}section{background:white;border:1px solid #dce6e3;border-radius:12px;padding:16px 22px;margin:20px 0}img{display:block;width:100%;height:auto}.scroll{overflow-x:auto}table{width:100%;border-collapse:collapse;font-size:14px}td,th{text-align:left;padding:6px 10px;border-bottom:1px solid #dde5e3}select{max-width:100%;padding:6px;margin:0 16px 0 5px}canvas{width:100%;max-width:700px;height:auto}.note{font-size:14px;color:#50636c}label{display:inline-block;margin:4px 0}.legend{display:flex;gap:14px;flex-wrap:wrap}.legend span{border-bottom:3px solid;padding:0 4px}
+
+[hidden]{display:none!important}.cohort-heat{border-collapse:separate;border-spacing:2px;width:auto}.cohort-heat td{border:0;min-width:24px;height:24px;padding:0}.cohort-heat th{padding:1px 3px;font-size:11px}.cohort-panel svg{display:block;width:100%;max-width:780px;height:auto}.cohort-panel h3{margin-bottom:4px}.cohort-panel meter{display:block;width:7em;height:.65em}
+</style>
+<main>
+<h1>SuPr-KV 帧检索与逐头预算</h1>
+<p id="protocol"></p>
+<a href="run.json">运行配置与样本划分</a> · <a href="summary.json">全量汇总数据</a>
+<section><label>参与统计的评估视频数 <select id="cohortCount"></select></label><span class="note" id="cohortInfo" aria-live="polite"></span></section>
+<section><h2>各 head 需要多少历史帧？</h2><p>按检索概率从高到低加入帧，统计覆盖的历史注意力比例。热力图给出均匀配额之后下一帧占全部因果注意力的比例。近期帧、问题自身和初始提示均参与真实注意力的归一化。</p><div id="coverageSubset" class="cohort-panel" hidden></div><img id="coverageAll" src="coverage.png" alt="逐 head 的历史帧覆盖曲线和各层下一帧注意力热力图"><p id="retained"></p></section>
+<section><h2>把名额转给哪个 head 有利于回答？</h2><p id="swapMethod"></p><div id="swapsSubset" class="cohort-panel" hidden></div><img id="swapsAll" src="swaps.png" alt="建议、反向及随机交换对正确选项分差的影响，按层和按视频展示"></section>
+<section><h2>相同帧名额下的问答表现</h2><p>比较原版共享、概率共享、逐头等额、逐题动态配额与校准集固定配额。读入量统计所有层和 head 的视觉 token 总数。热力图展示动态配额的均值与跨视频标准差。区间按评估视频进行 5,000 次配对自助抽样。</p><div id="policiesSubset" class="cohort-panel" hidden></div><img id="policiesAll" src="policies.png" alt="五种策略的贪心问答准确率、相对等额策略的正确选项分差和读入量"></section>
+<section><h2>查看单题与单层</h2>
+<label>视频 <select id="sample"></select></label><label>解码层 <select id="layer"></select></label>
+<p id="question"></p><details><summary>选项与标准答案</summary><p id="choices"></p></details>
+<h3>检索排序上的历史注意力覆盖</h3>
+<div class="legend" id="legend"></div><canvas id="curve" width="800" height="278" aria-label="当前问题与层的逐头历史注意力覆盖曲线"></canvas>
+<p id="history" class="note"></p>
+<h3>每个 head 的配额、读入量与整题回答</h3><div class="scroll"><table><thead><tr><th>策略</th><th>各 head 历史帧数</th><th>各 head 视觉 token 数</th><th>生成回答</th><th>正确选项分差</th></tr></thead><tbody id="policies"></tbody></table></div>
+<h3>单层交换</h3><div id="swapDetail"></div><p><a id="raw">本题原始记录</a></p></section>
+</main>
+<script>
+const data=/*STUDY_DATA*/null;
+const el=id=>document.getElementById(id);
+const policies={native:'原版共享',shared_prob:'概率共享',equal:'逐头等额',adaptive:'逐题动态',fixed:'校准集固定'};
+const directions={suggested:'建议',reverse:'反向',random:'随机'};
+const colors=['#0a776b','#d18524','#4167a5','#935985'];
+function addOptions(select, values) {values.forEach((value,i)=>select.add(new Option(value,i)));}
+function cells(tr, values) {values.forEach(v=>{const td=document.createElement('td');td.textContent=v;tr.append(td);});}
+function draw(rows,k,canvas=el('curve')){
+ const ctx=canvas.getContext('2d'),left=55,right=776,top=14,bottom=232;
+ ctx.clearRect(0,0,800,278);
+ const n=Math.max(...rows.map(r=>r.length)), x=i=>left+(right-left)*i/n,y=v=>bottom-(bottom-top)*v;
+ ctx.lineWidth=1;ctx.font='14px sans-serif';ctx.fillStyle='#334650';
+ [0,.25,.5,.75,1].forEach(v=>{ctx.strokeStyle='#dfe6e7';ctx.beginPath();ctx.moveTo(left,y(v));ctx.lineTo(right,y(v));ctx.stroke();ctx.fillText(Math.round(v*100)+'%',9,y(v)+4);});
+ [0,k,n].forEach(i=>ctx.fillText(i,x(i)-5,bottom+19));
+ ctx.fillText('已选历史帧数',340,271);
+ ctx.setLineDash([5,4]);ctx.strokeStyle='#859499';ctx.beginPath();ctx.moveTo(x(k),top);ctx.lineTo(x(k),bottom);ctx.stroke();ctx.setLineDash([]);
+ rows.forEach((row,h)=>{ctx.beginPath();ctx.moveTo(left,bottom);row.forEach((v,i)=>ctx.lineTo(x(i+1),y(v)));ctx.strokeStyle=colors[h%colors.length];ctx.lineWidth=2.3;ctx.stroke();});
+}
+function render(){
+ const d=data.samples[+el('sample').value], l=+el('layer').value, r=d.layers[l];
+ el('question').textContent=d.question;
+ el('choices').textContent=d.choices.join('　')+'　标准答案 '+String.fromCharCode(65+d.gold);
+ el('raw').href=d.video_id+'.json';
+ el('legend').replaceChildren(...r.history.map((_,h)=>{const s=document.createElement('span');s.textContent='KV '+h;s.style.borderColor=colors[h%colors.length];return s;}));
+ draw(r.coverage,data.summary.coverage.historical_k);
+ el('history').textContent='历史帧占各 head 全部注意力的比例（按 head 顺序）　'+r.history.map(v=>(100*v).toFixed(1)+'%').join(' / ');
+ el('policies').replaceChildren();
+ for(const [policy,name] of Object.entries(policies)){
+  const tr=document.createElement('tr'),a=d.answers[policy],q=r.policies[policy];
+  cells(tr,[name,q[0].join(' / '),q[1].join(' / '),a[0]+(a[1]?' ✓':' ×'),a[2].toFixed(3)]);el('policies').append(tr);
+ }
+ el('swapDetail').replaceChildren();
+ if(!r.swaps.length){el('swapDetail').textContent='本次实验的交换层为 '+data.run.layers.join('、')+'。';return;}
+ for(const s of r.swaps){const p=document.createElement('p');p.textContent=directions[s.direction]+'　KV '+s.donor+' → KV '+s.recipient+'　预测检索概率变化 '+s.predicted_mass_gain.toFixed(4)+'　实测正确选项分差变化 '+(s.margin-d.answers.equal[2]).toFixed(4);el('swapDetail').append(p);}
+}
+const run=data.run,k=data.summary.coverage.historical_k;
+el('protocol').textContent=run.dataset+' · '+run.model+' · '+run.calibration+' 个校准视频，'+run.videos+' 个独立评估视频。每秒 '+run.fps+' 帧，每个 head 保留 '+run.config.recent_frames+' 个近期帧；历史名额平均为每 head '+k+' 帧。先在每个 Q head 的历史帧轴做缩放点积 softmax，再在对应的 GQA 组内求平均。';
+function showRetained(retained){
+el('retained').textContent='在同一次全历史前向中固定问题表示，以相同名额重排。合计各 head 的历史注意力后，每层平均保留比例为：逐头等额 '+(100*retained.equal).toFixed(1)+'%，动态配额 '+(100*retained.adaptive).toFixed(1)+'%，按真实注意力选择的离线上界 '+(100*retained.oracle).toFixed(1)+'%。该上界仅针对注意力覆盖。';
+}
+el('swapMethod').textContent='每次只改变一层，转移 '+run.swap+' 个历史帧名额；其余层沿用同题等额策略的选帧。分差为正确选项相对最强错误选项的 log 概率差。选项读数使用 FP32 输出投影，贪心生成使用模型原有 FP16 输出。正的分差变化表示该交换改善了答案分差。';
+/*COHORT_SCRIPT*/
+addOptions(el('layer'),data.samples[0].layers.map((_,i)=>i));
+el('layer').value=run.layers[0];
+el('sample').onchange=el('layer').onchange=render;
+for(let n=1;n<=data.samples.length;n++) el('cohortCount').add(new Option(n,n));
+el('cohortCount').value=data.samples.length;
+el('cohortCount').onchange=updateCohort;
+updateCohort();
+</script></html>

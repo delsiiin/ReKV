@@ -9,6 +9,7 @@ import torch
 import numpy as np
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
+from observation.data import EgoSchemaDataset
 from observation.suprkv import compare, retrieval_statistics
 from observation.engine import Cancelled, ObservationEngine
 from observation.server import validate_params, ObservationService
@@ -17,6 +18,37 @@ from model.suprkv.profiling import StageProfiler
 
 
 class CompressionParameterTests(unittest.TestCase):
+    def test_head_budget_cohort_uses_local_labeled_egoschema_videos(self):
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        with tempfile.TemporaryDirectory() as root:
+            ds = EgoSchemaDataset(root)
+            ds.annotation.parent.mkdir()
+            ds.video_path('a').parent.mkdir()
+            rows = []
+            for i, vid in enumerate(['a', 'b', 'c', 'unlabelled', 'missing']):
+                rows.append(dict(video_idx=vid, question_idx=str(i), question='Which?',
+                                 option=list('ABCDE'), answer='-1' if vid == 'unlabelled' else '2'))
+                if vid != 'missing':
+                    ds.video_path(vid).touch()
+            pq.write_table(pa.Table.from_pylist(rows), ds.annotation)
+            cohort = ds.cohort(2, 1, 2026)
+            self.assertEqual(cohort, ds.cohort(2, 1, 2026))
+            self.assertEqual(set(cohort['evaluation'] + cohort['calibration']), {'a', 'b', 'c'})
+            self.assertEqual(len(cohort['evaluation']), 2)
+            self.assertEqual(len(cohort['calibration']), 1)
+            with self.assertRaisesRegex(ValueError, 'EgoSchema'):
+                ds.cohort(3, 1, 2026)
+            self.assertEqual(ds.cohort(3, 0, 2026)['calibration'], [])
+        rvs = SimpleNamespace(get=lambda _: dict(conversations=[{}]))
+        raw = dict(sample_id='movie:1', mode='compression', observe_head_budget=True)
+        params = validate_params(raw, rvs)
+        self.assertEqual((params['head_budget_videos'], params['head_budget_calibration']), (16, 4))
+        for field, value in [('head_budget_videos', True), ('head_budget_videos', 0),
+                             ('head_budget_calibration', -1), ('mode', 'video')]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                validate_params(dict(raw, **{field: value}), rvs)
+
     def test_head_retrieval_is_opt_in(self):
         dataset = SimpleNamespace(get=lambda _: dict(conversations=[dict(question='q')]))
         raw = dict(sample_id='sample', mode='compression')
@@ -250,6 +282,44 @@ class CompressionModelTests(unittest.TestCase):
         self.params = dict(compression_budget_tokens=650, compression_topk=4, compression_recent_frames=2,
             compression_max_segment_frames=2, segment_min_frames=1, segment_ema_alpha=.2,
             summary_max_new_tokens=2, max_new_tokens=3, question_index=0)
+
+    def test_cpu_head_budget_runs_distinct_egoschema_videos_with_mc_scoring(self):
+        from observation.egoschema_head_budget import run_study
+        frames = [dict(f, source_index=2*f['index']) for f in self.frames]
+        cohort = dict(evaluation=['eval-a', 'eval-b'], calibration=['cal'])
+        docs = {vid: dict(video_idx=vid, question_idx=vid, question='Which action?', option=list('ABCDE'), answer='2')
+                for vid in cohort['calibration'] + cohort['evaluation']}
+        params = dict(self.params, head_budget_cohort=cohort, head_budget_seed=2026, compression_budget_tokens=4096,
+                      compression_topk=2, compression_recent_frames=1, scoring_strategy='frame_mean_query',
+                      scoring_scope='frame')
+        ds = SimpleNamespace(records=lambda: docs, video_path=lambda vid: vid)
+        def study(engine):
+            return run_study(engine, ds, params, lambda *_: None, lambda: None)
+        tokenizer = self.observer.processor.tokenizer
+        with patch.object(tokenizer, 'encode', create=True, side_effect=lambda text, **kw: [ord(text)-65]), \
+             patch.object(tokenizer, 'decode', side_effect=lambda ids, **kw: chr(65+int(ids[0]))), \
+             patch('observation.egoschema_head_budget.decode_frames', return_value=(list(range(4)), frames, {})) as decode:
+            result = compare(self.observer, list(range(4)), frames, self.record, params,
+                             lambda *_: None, lambda: None, head_budget=study)['compression_experiment']
+        self.assertEqual([args.args[0] for args in decode.call_args_list], ['cal', 'eval-a', 'eval-b'])
+        self.assertTrue(all(args.args[1] is params for args in decode.call_args_list))
+        head = result['runs']['after']['head_budget']
+        self.assertEqual(head['dataset'], 'EgoSchema')
+        self.assertEqual(len(head['evaluation']), 2)
+        self.assertTrue(head['calibration'][0]['usable'])
+        self.assertEqual(head['evaluation'][0]['source_indices'], [0, 2, 4, 6])
+        self.assertEqual(result['questions'][0]['question'], self.record['conversations'][0]['question'])
+        rows = [v['questions'][0] for v in head['evaluation']]
+        for q in rows:
+            self.assertEqual(q['question'], 'Which action?')
+            self.assertEqual(q['gold'], 2)
+            self.assertEqual(set(q['policies']), {'native', 'equal', 'adaptive', 'shared_prob', 'fixed'})
+            self.assertEqual({s['direction'] for s in q['swaps']}, {'suggested', 'reverse'})
+            for swap in q['swaps']:
+                self.assertAlmostEqual(swap['delta'], swap['margin']-q['policies']['equal']['margin'])
+        for name, summary in head['policy_summary'].items():
+            correct = sum(q['policies'][name]['generated_choice'] == q['gold'] for q in rows)
+            self.assertEqual((summary['correct'], summary['total'], summary['accuracy']), (correct, 2, correct/2))
 
     def test_frame_scoring_batches_and_flushes_tail_in_observation(self):
         result = compare(self.observer, list(range(4)), self.frames, self.record,

@@ -73,7 +73,7 @@ def cuda_memory(device):
 
 
 def run_pass(model, processor, images, frames, questions, config, compressed, progress, check_cancel,
-             on_snapshot=None, question_progress=None, trace_dir=None):
+             on_snapshot=None, question_progress=None, trace_dir=None, head_budget=None):
     summarizer = None
     load_seconds = 0.
     try:
@@ -87,7 +87,7 @@ def run_pass(model, processor, images, frames, questions, config, compressed, pr
             load_seconds = time.perf_counter()-began
             check_cancel()
         result = _run_pass(model, processor, images, frames, questions, config, compressed,
-                           progress, check_cancel, on_snapshot, question_progress, summarizer, trace_dir)
+                           progress, check_cancel, on_snapshot, question_progress, summarizer, trace_dir, head_budget)
         result['summarizer_load_seconds'] = load_seconds
         return result
     finally:
@@ -116,7 +116,7 @@ def answer_with_head_retrieval(engine, snapshot, question, retrieved, directory,
 
 
 def _run_pass(model, processor, images, frames, questions, config, compressed, progress, check_cancel,
-              on_snapshot, question_progress, summarizer, trace_dir):
+              on_snapshot, question_progress, summarizer, trace_dir, head_budget):
     device = model.model.language_model.get_input_embeddings().weight.device
     gc.collect()
     if device.type == 'cuda':
@@ -202,12 +202,15 @@ def _run_pass(model, processor, images, frames, questions, config, compressed, p
                 del snapshot
         profiler.synchronize()
         end_memory = cuda_memory(device)
-        return dict(status='complete', answer=answers[0], answers=answers, timeline=timeline, commits=commits,
+        result = dict(status='complete', answer=answers[0], answers=answers, timeline=timeline, commits=commits,
                     compression_enabled=compressed, compression_granularity=engine.cache.compression_granularity,
                     cache=cache_stats, model_stats=engine.stats(), timings=profiler.result(), encoding_seconds=encoding_seconds,
                     total_seconds=time.perf_counter()-began-reporting_seconds, reporting_seconds=reporting_seconds,
                     initial_cuda=initial_memory,
                     cuda_after_encoding=memory_before_answer, cuda_after_answer=end_memory)
+        if head_budget is not None:
+            result['head_budget'] = head_budget(engine)
+        return result
 
 
 def retrieval_statistics(run, frames, segment_ids):
@@ -232,7 +235,7 @@ def retrieval_statistics(run, frames, segment_ids):
                               for i in sorted(segment_frames)])
 
 
-def compare(observation, images, frames, record, params, progress, check_cancel, on_snapshot=None, artifact_dir=None):
+def compare(observation, images, frames, record, params, progress, check_cancel, on_snapshot=None, artifact_dir=None, head_budget=None):
     observation.load(progress)
     dtype = str(observation.model.dtype).removeprefix('torch.')
     if dtype not in ('float16', 'bfloat16', 'float32'):
@@ -272,10 +275,12 @@ def compare(observation, images, frames, record, params, progress, check_cancel,
             runs[name] = run_pass(observation.model, observation.processor, images, frames, questions,
                                  config, compressed, report, check_cancel,
                                  (lambda point: on_snapshot(name, point)) if on_snapshot is not None else None,
-                                 report_question, trace_dir)
+                                 report_question, trace_dir, head_budget=head_budget if compressed else None)
         except (torch.cuda.OutOfMemoryError, SummarizerLoadError):
             raise
         except (RuntimeError, ValueError) as error:
+            if compressed and head_budget is not None:
+                raise
             runs[name] = dict(status='failed', error=f'{type(error).__name__}: {error}',
                              model_stats=dict(model_instances=1 + bool(compressed and config['summarizer_model_path'])))
         check_cancel()

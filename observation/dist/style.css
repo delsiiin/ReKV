@@ -31,3 +31,20 @@
 .retrieval-matrix .protected { color: #173651; background: #9ec3dd; }
 .retrieval-matrix .unscored { color: #47505a; background: #d5dadd; }
 #headRetrievalSetTable td { white-space: normal; text-align: left; vertical-align: top; }
+
+#headBudgetPanel { overflow-x: auto; }
+#headBudgetPanel select { width: auto; max-width: min(27em, 78vw); }
+#headBudgetPanel .panel-heading { flex-wrap: wrap; }
+#headBudgetPanel .panel-heading label { display: inline-flex; align-items: center; gap: .5em; font-size: 12px; }
+.budget-chart { margin: 1.4em 0; max-width: 850px; }
+.budget-chart h3 { font-size: 14px; }
+.budget-bar-row { display: grid; grid-template-columns: 8em minmax(5em, 1fr) 6em; align-items: center; gap: .8em; font-size: 12px; margin: .4em 0; }
+.budget-bar-row > :last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.budget-track { position: relative; height: .8em; background: #edf3f5; }
+.budget-track.signed::after { content: ''; position: absolute; left: 50%; height: 100%; border-left: 1px solid #87979f; }
+.budget-track span { position: absolute; height: 100%; background: var(--teal); }
+.budget-track .negative { background: var(--orange); }
+.budget-curves { max-width: 850px; margin: 1.4em 0; }
+.budget-curves svg { display: block; width: 100%; max-height: 220px; }
+.budget-curves text, .budget-legend, .budget-curves figcaption { font-size: 12px; color: var(--muted); fill: var(--muted); }
+.budget-legend { display: flex; gap: 1.2em; justify-content: center; }

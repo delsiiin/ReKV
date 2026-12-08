@@ -281,16 +281,8 @@ class CacheSnapshot:
     # Optional observation of the retrieval forward, before KV materialization.
     on_retrieval: Callable | None = None
 
-    def retrieve_layer(self, layer, query, topk=64, profiler=None, *,
-                       position_bias=None, with_rope_positions=False, packed=False, headwise=False,
-                       batched=False):
-        """Select frames; headwise=True returns (HeadwiseRotaryCache, frame_ids).
-
-        The rectangular compatibility result requires equal total head lengths.
-        Its source positions may be [heads, tokens] when indices differ.
-        """
-        if topk < len(self.recent_ids):
-            raise ValueError('topk must accommodate the recent frames')
+    def rank_history(self, layer, query, position_bias, *, per_head=False):
+        """Rank historical candidates; optionally expose unscaled Q-head logits."""
         protected = set(self.recent_ids)
         available = [f for f in self.frames if f.frame_id not in protected]
         if query.device != self.sink[layer][0].device:
@@ -321,18 +313,31 @@ class CacheSnapshot:
                               offsets[:, None, None], position_bias).squeeze(-2)
             products = keys * q
             scores = products.sum((1, 2))
-            if self.on_retrieval is not None:
-                head_scores = products.sum(-1).T  # [query head, candidate frame]
+            head_scores = products.sum(-1).T if per_head else None
             del products
             ranking = scores.argsort(descending=True, stable=True).tolist()
         else:
             ranking = []
+            head_scores = query.new_empty((query.shape[1], 0), dtype=torch.float32) if per_head else None
+        return available, ranking, head_scores
+
+    def retrieve_layer(self, layer, query, topk=64, profiler=None, *,
+                       position_bias=None, with_rope_positions=False, packed=False, headwise=False,
+                       batched=False):
+        """Select frames; headwise=True returns (HeadwiseRotaryCache, frame_ids).
+
+        The rectangular compatibility result requires equal total head lengths.
+        Its source positions may be [heads, tokens] when indices differ.
+        """
+        if topk < len(self.recent_ids):
+            raise ValueError('topk must accommodate the recent frames')
+        protected = set(self.recent_ids)
+        available, ranking, head_scores = self.rank_history(
+            layer, query, position_bias, per_head=self.on_retrieval is not None)
         selected = [f for f in self.frames if f.frame_id in protected]
         selected.extend(available[i] for i in ranking[:topk-len(protected)])
         selected.sort(key=lambda f: (f.timestamp, f.frame_id))
         if self.on_retrieval is not None:
-            if not available:
-                head_scores = query.new_empty((query.shape[1], 0), dtype=torch.float32)
             self.on_retrieval(layer, [f.frame_id for f in available], head_scores,
                               [f.frame_id for f in selected])
         device = query.device

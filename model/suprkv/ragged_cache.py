@@ -113,14 +113,17 @@ def _payload(payload, head, start, compact):
             payload.stride(-2), payload.stride(-1))
 
 
-def from_frames(sink, frames, layer, rope, dtype, reserve=1024):
+def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_head=None):
     """One batched kernel decodes, orders and rebases all selected head regions."""
     sk, sv = sink
     heads, sink_length, dim = sk.shape
+    sequences = [frames] * heads if frames_by_head is None else frames_by_head
+    if len(sequences) != heads:
+        raise ValueError('Expected one frame sequence per KV head')
     lengths = [sink_length] * heads
-    for frame in frames:
-        entry = frame.layers[layer]
-        for head in range(heads):
+    for head, sequence in enumerate(sequences):
+        for frame in sequence:
+            entry = frame.layers[layer]
             lengths[head] += _range(entry, True, head)[1] + _range(entry, False, head)[1]
     result = RaggedKVCache.allocate(lengths, dim, dtype, sk.device, reserve)
     descriptors, max_tokens = [], 1
@@ -136,7 +139,7 @@ def from_frames(sink, frames, layer, rope, dtype, reserve=1024):
                 result.host_offsets[head], 0, 0, 0, 1, 0, 0, 0, 0, kt, kd, vt, vd])
             max_tokens = max(max_tokens, sink_length)
             logical += sink_length
-        for frame in frames:
+        for frame in sequences[head]:
             entry = frame.layers[layer]
             ranges = [_range(entry, True, head), _range(entry, False, head)]
             for part, high in enumerate((True, False)):

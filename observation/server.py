@@ -14,7 +14,7 @@ import time
 import traceback
 from urllib.parse import urlparse, unquote, parse_qs
 
-from observation.data import RVSDataset, decode_frames
+from observation.data import EgoSchemaDataset, RVSDataset, decode_frames
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -31,7 +31,8 @@ def validate_params(raw, dataset, default_dtype='float16'):
                'segment_threshold_multiplier', 'segment_min_frames', 'summary_max_new_tokens',
                'compression_budget_tokens', 'compression_topk', 'compression_recent_frames', 'compression_max_segment_frames',
                'question_indices', 'custom_questions', 'summarizer_model_path', 'scoring_strategy', 'compression_granularity',
-               'frame_score_batch_size', 'scoring_scope', 'offload_enabled', 'observe_head_retrieval'}
+               'frame_score_batch_size', 'scoring_scope', 'offload_enabled', 'observe_head_retrieval',
+               'observe_head_budget', 'head_budget_videos', 'head_budget_calibration'}
     if set(raw) - allowed:
         raise ValueError('Unknown observation parameter')
     sample_id = raw.get('sample_id')
@@ -84,6 +85,9 @@ def validate_params(raw, dataset, default_dtype='float16'):
     compression = {}
     if mode != 'compression' and ('question_indices' in raw or 'custom_questions' in raw):
         raise ValueError('Multiple questions are supported in compression mode')
+    study_fields = {'observe_head_budget', 'head_budget_videos', 'head_budget_calibration'}
+    if mode != 'compression' and study_fields.intersection(raw):
+        raise ValueError('逐头帧预算观察需要 KV 压缩对照模式')
     if mode == 'compression':
         observe_heads = raw.get('observe_head_retrieval', False)
         if type(observe_heads) is not bool:
@@ -124,6 +128,16 @@ def validate_params(raw, dataset, default_dtype='float16'):
         if not 1 <= len(indices)+len(custom) <= 32:
             raise ValueError('请选择或输入 1–32 个问题')
         compression.update(question_indices=indices, custom_questions=[q.strip() for q in custom])
+        study = raw.get('observe_head_budget', False)
+        if type(study) is not bool:
+            raise ValueError('observe_head_budget must be a boolean')
+        if study:
+            evaluation = raw.get('head_budget_videos', 16)
+            calibration = raw.get('head_budget_calibration', 4)
+            if type(evaluation) is not int or evaluation < 1 or type(calibration) is not int or calibration < 0:
+                raise ValueError('评估视频数需为正整数，校准视频数需为非负整数')
+            compression.update(observe_head_budget=True, head_budget_videos=evaluation, head_budget_calibration=calibration,
+                               head_budget_seed=2026)
         for name, default, upper in [('compression_budget_tokens', 1024, 10000000),
                                      ('compression_topk', 64, 512), ('compression_recent_frames', 2, 128),
                                      ('compression_max_segment_frames', 32, 128)]:
@@ -144,6 +158,7 @@ class ObservationService:
     def __init__(self, args):
         self.args = args
         self.dataset = RVSDataset(args.data_root)
+        self.egoschema = EgoSchemaDataset(getattr(args, 'egoschema_root', ROOT / 'data/egoschema'))
         self.cache = Path(args.cache_dir).resolve()
         self.cache.mkdir(parents=True, exist_ok=True)
         self.lock = threading.RLock()
@@ -155,6 +170,10 @@ class ObservationService:
     def cache_key(self, params):
         record = self.dataset.get(params['sample_id'])
         paths = [self.dataset.video_path(record), self.dataset.annotations[params['sample_id']]]
+        if params.get('observe_head_budget'):
+            paths.append(self.egoschema.annotation)
+            for ids in params['head_budget_cohort'].values():
+                paths.extend(self.egoschema.video_path(vid) for vid in ids)
         model_source = str(self.args.model_path)
         model_path = Path(model_source)
         if model_path.is_dir():
@@ -183,6 +202,9 @@ class ObservationService:
 
     def submit(self, raw):
         params = validate_params(raw, self.dataset, self.args.dtype)
+        if params.get('observe_head_budget'):
+            params['head_budget_cohort'] = self.egoschema.cohort(params['head_budget_videos'],
+                                                               params['head_budget_calibration'], params['head_budget_seed'])
         job_id = self.cache_key(params)
         with self.lock:
             if job_id in self.jobs and self.jobs[job_id]['status'] not in {'failed', 'cancelled'}:
@@ -258,15 +280,20 @@ class ObservationService:
                     # Only the latest scalar snapshot is retained in a running job.
                     self.update(job_id, compression_live=dict(revision=revision, side=side,
                                 point=copy.deepcopy(point)))
+                study = None
+                if params.get('observe_head_budget'):
+                    from observation.egoschema_head_budget import run_study
+                    def study(engine):
+                        return run_study(engine, self.egoschema, params, progress, check_cancel)
                 result = compare(self.engine, images, frames, record, params, progress, check_cancel,
-                                 on_snapshot=publish_snapshot, artifact_dir=directory)
+                                 on_snapshot=publish_snapshot, artifact_dir=directory, head_budget=study)
             else:
                 result = self.engine.observe(images, frames, record, params, progress, check_cancel, artifact_dir=directory)
             if 'segment_experiment' in result:
                 result['segment_experiment']['token_similarity']['url'] = f'/api/token-similarity/{job_id}'
                 result['segment_experiment']['segment_attention']['url'] = f'/api/segment-attention/{job_id}'
                 result['segment_experiment']['frame_query_attention']['url'] = f'/api/frame-query-attention/{job_id}'
-            result.update(schema_version=29, job_id=job_id, sample=record, parameters=params,
+            result.update(schema_version=31, job_id=job_id, sample=record, parameters=params,
                           sampling=sampling, total_elapsed_seconds=time.monotonic() - started)
             check_cancel()
             temporary = directory / 'result.tmp'
@@ -409,11 +436,24 @@ def handler_for(service):
                         return self.send_json({'error': 'Observation is incomplete'}, 404)
                     return self.send_file(service.cache / match[1] / filename,
                                           'application/json; charset=utf-8' if filename.endswith('.json') else 'image/jpeg')
+                if path in ('/head-budget', '/head-budget/'):
+                    if path == '/head-budget':
+                        self.send_response(302)
+                        self.send_header('Location', '/head-budget/')
+                        self.end_headers()
+                        return
+                    return self.send_file(service.args.head_budget_dir / 'index.html', 'text/html; charset=utf-8')
+                study = re.fullmatch(r'/head-budget/(coverage\.png|swaps\.png|policies\.png|summary\.json|run\.json|'
+                                     r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.json)', path)
+                if study:
+                    mime = 'image/png' if study[1].endswith('.png') else 'application/json; charset=utf-8'
+                    return self.send_file(service.args.head_budget_dir / study[1], mime)
                 static = {'/': ('index.html', 'text/html; charset=utf-8'),
                           '/app.js': ('app.js', 'application/javascript; charset=utf-8'),
                           '/attention.js': ('attention.js', 'application/javascript; charset=utf-8'),
                           '/frame-query.js': ('frame-query.js', 'application/javascript; charset=utf-8'),
                           '/suprkv.js': ('suprkv.js', 'application/javascript; charset=utf-8'),
+                          '/rvs-head-budget.js': ('rvs-head-budget.js', 'application/javascript; charset=utf-8'),
                           '/head-retrieval.js': ('head-retrieval.js', 'application/javascript; charset=utf-8'),
                           '/style.css': ('style.css', 'text/css; charset=utf-8')}
                 if path in static:
@@ -471,6 +511,9 @@ def main():
     parser.add_argument('--model-path', default='llava-hf/llava-onevision-qwen2-7b-ov-hf',
                         help='Hugging Face model ID or local model directory')
     parser.add_argument('--cache-dir', type=Path, default=ROOT / 'results/rvs_observation')
+    parser.add_argument('--egoschema-root', type=Path, default=ROOT / 'data/egoschema',
+                        help='EgoSchema root containing Subset/ labels and videos/ for live head-budget jobs')
+    parser.add_argument('--head-budget-dir', type=Path, default=ROOT / 'results/head_budget_observation')
     parser.add_argument('--device', default='cuda:0')
     parser.add_argument('--dtype', choices=DTYPES, default='float16', help='Default dtype selected in the web UI')
     args = parser.parse_args()

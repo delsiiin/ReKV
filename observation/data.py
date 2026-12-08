@@ -1,6 +1,7 @@
 """RVS records and decoding of sampled frames with an optional stopping count."""
 import json
 import math
+import random
 from pathlib import Path
 
 import numpy as np
@@ -47,6 +48,43 @@ class RVSDataset:
                 for r in self.records.values()]
 
 
+class EgoSchemaDataset:
+    """Public five-choice labels paired with locally available EgoSchema videos."""
+    def __init__(self, root):
+        self.root = Path(root).resolve()
+        self.annotation = self.root / 'Subset' / 'test-00000-of-00001.parquet'
+
+    def video_path(self, video_id):
+        if not video_id or Path(video_id).name != video_id:
+            raise ValueError('Invalid EgoSchema video ID')
+        return self.root / 'videos' / (video_id + '.mp4')
+
+    def records(self):
+        import pyarrow.parquet as pq
+        if not self.annotation.is_file():
+            raise ValueError(f'EgoSchema 的公开标签文件不存在：{self.annotation}')
+        columns = ['video_idx', 'question_idx', 'question', 'option', 'answer']
+        records = {}
+        for doc in pq.read_table(self.annotation, columns=columns).to_pylist():
+            vid = doc['video_idx']
+            if not self.video_path(vid).is_file() or str(doc['answer']) not in ('0', '1', '2', '3', '4'):
+                continue
+            if (not doc['question'] or not doc['option'] or len(doc['option']) != 5
+                    or not all(isinstance(option, str) and option.strip() for option in doc['option'])):
+                raise ValueError(f'EgoSchema 五选一标注无效：{vid}')
+            if vid in records:
+                raise ValueError(f'EgoSchema 视频存在重复标注：{vid}')
+            records[vid] = doc
+        return records
+
+    def cohort(self, evaluation, calibration, seed, *, records=None):
+        videos = sorted(self.records() if records is None else records)
+        if evaluation + calibration > len(videos):
+            raise ValueError(f'EgoSchema 本地可用的已标注视频有 {len(videos)} 个，评估数和校准数之和超出范围')
+        selected = random.Random(seed).sample(videos, evaluation + calibration)
+        return dict(calibration=selected[:calibration], evaluation=selected[calibration:])
+
+
 def sample_indices(total, source_fps, sample_fps, kind, start_time=0, max_frames=None):
     """Match ReKVStreamVQA sampling, then optionally stop after max_frames samples."""
     if total < 1 or not math.isfinite(source_fps) or source_fps <= 0:
@@ -76,8 +114,10 @@ def sample_indices(total, source_fps, sample_fps, kind, start_time=0, max_frames
 
 
 def decode_frames(path, params, destination):
-    path, destination = Path(path), Path(destination)
-    destination.mkdir(parents=True, exist_ok=True)
+    path = Path(path)
+    if destination is not None:
+        destination = Path(destination)
+        destination.mkdir(parents=True, exist_ok=True)
     if path.suffix == '.npy':
         source = np.load(path, mmap_mode='r', allow_pickle=False)
         if source.ndim != 4 or source.shape[-1] != 3 or source.dtype != np.uint8:
@@ -94,7 +134,8 @@ def decode_frames(path, params, destination):
     frames = []
     for index, (source_index, pixels) in enumerate(zip(indices, images)):
         filename = f'frame-{index:04d}.jpg'
-        Image.fromarray(pixels).save(destination / filename, quality=95)
+        if destination is not None:
+            Image.fromarray(pixels).save(destination / filename, quality=95)
         frames.append(dict(index=index, source_index=source_index,
                            timestamp=source_index / fps, image=filename,
                            width=int(pixels.shape[1]), height=int(pixels.shape[0])))

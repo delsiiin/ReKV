@@ -1,0 +1,70 @@
+"""Regression checks for the normalization axis and real per-head materialization."""
+import unittest
+from types import SimpleNamespace
+import numpy as np
+import torch
+
+from observation.head_budget import head_probabilities, allocations, fixed_allocation, reference_curves
+from model.rekv.attention.rope import RotaryEmbeddingESM
+from model.suprkv.cache import StreamingKVCache
+from model.suprkv.ragged_cache import from_frames
+from model.suprkv.rotary import rotate_at
+
+
+class HeadBudgetTests(unittest.TestCase):
+    def test_probabilities_before_grouping_and_flattening(self):
+        logits = torch.tensor([[4., 1., 0.], [0., 2., 0.], [1., 1., 1.], [1., 1., 1.]])
+        probs = head_probabilities(logits, 2, 4)
+        expected = (logits / 2).softmax(-1).reshape(2, 2, 3).mean(1)
+        np.testing.assert_allclose(probs, expected)
+        np.testing.assert_allclose(probs, head_probabilities(logits + torch.tensor([[5], [-3], [4], [-8]]), 2, 4))
+        np.testing.assert_array_equal(allocations(probs, 1), [2, 0])
+        shifted = np.array([[.6, .2, .2], [.4, .3, .3]])
+        np.testing.assert_array_equal(allocations(shifted, 1), [1, 1])
+        np.testing.assert_array_equal(fixed_allocation([.9, .1], 4, 3), [3, 1])
+
+    def test_reference_mask_includes_sink_recent_and_causal_question(self):
+        # Zero Q gives uniform weights over visible tokens. Query positions see
+        # 5 then 6 keys: sink + two historical tokens + recent + question prefix.
+        rope = RotaryEmbeddingESM(4)
+        sink = torch.zeros(1, 1, 4)
+        cache = StreamingKVCache([(sink, sink)], 10000, 1, recent_frames=1, dtype=torch.float32)
+        for i in range(3):
+            cache.append_frame(i, [(sink, sink)])
+        snapshot = cache.acquire_snapshot(1)
+        trace = dict(selected=[[0, 1, 2]], candidate_ids=[0, 1], prob=np.array([[.25, .75]]))
+        probe = SimpleNamespace(full_queries=[torch.zeros(1, 2, 2, 4)], snapshot=snapshot,
+                                layers=[trace], by_id={f.frame_id: f for f in snapshot.frames})
+        past = SimpleNamespace(key=torch.zeros(6, 4), host_offsets=(0, 6), host_lengths=(4,))
+        engine = SimpleNamespace(decoder=SimpleNamespace(position_bias=rope))
+        row = reference_curves(engine, probe, [past])[0]['heads'][0]
+        self.assertAlmostEqual(row['history_mass'], 1/5+1/6, places=6)
+        np.testing.assert_allclose(row['coverage'], [.5, 1.], atol=1e-6)
+        self.assertEqual(row['rank'], [1, 0])
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
+    @torch.inference_mode()
+    def test_different_frame_sequences_materialize_at_each_heads_own_positions(self):
+        device = 'cuda'
+        rope = RotaryEmbeddingESM(32).to(device)
+        sink = torch.zeros(2, 3, 32, device=device)
+        cache = StreamingKVCache([(sink, sink)], 10000, 4, dtype=torch.float32)
+        for f in range(4):
+            kv = torch.arange(2*4*32, device=device).float().reshape(2, 4, 32)/256 + f
+            cache.append_frame(f, [(kv, -kv)], rope_start=11+9*f)
+        frames = cache.acquire_snapshot(1).frames
+        selected = [[frames[0], frames[2], frames[3]], [frames[3]]]
+        result = from_frames((sink, sink), (), 0, rope, sink.dtype, frames_by_head=selected)
+        self.assertEqual(result.host_lengths, (15, 7))
+        for h, sequence in enumerate(selected):
+            keys, values, source = [sink[h]], [sink[h]], [torch.arange(3, device=device)]
+            for frame in sequence:
+                k, v, idx = frame.layers[0].materialize_head(h)
+                keys.append(k[0])
+                values.append(v[0])
+                source.append(idx.long()+frame.rope_start)
+            n = result.host_lengths[h]
+            start = result.host_offsets[h]
+            expected = rotate_at(torch.cat(keys), torch.arange(n, device=device)-torch.cat(source), rope)
+            torch.testing.assert_close(result.key[start:start+n], expected, rtol=2e-5, atol=2e-5)
+            torch.testing.assert_close(result.value[start:start+n], torch.cat(values))
