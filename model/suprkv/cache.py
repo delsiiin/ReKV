@@ -1,5 +1,6 @@
 """Single-writer immutable frame cache with optional CPU storage for evicted frames."""
 from dataclasses import dataclass, is_dataclass, replace
+from collections.abc import Callable
 import math
 import importlib.util
 import sys
@@ -277,6 +278,8 @@ class CacheSnapshot:
     sink: tuple
     frames: tuple
     recent_ids: tuple
+    # Optional observation of the retrieval forward, before KV materialization.
+    on_retrieval: Callable | None = None
 
     def retrieve_layer(self, layer, query, topk=64, profiler=None, *,
                        position_bias=None, with_rope_positions=False, packed=False, headwise=False,
@@ -316,11 +319,22 @@ class CacheSnapshot:
                 # Avoid an [frames, heads, question_tokens, dim] temporary.
                 q = rotate_at(local_q.expand(len(available), -1, -1, -1),
                               offsets[:, None, None], position_bias).squeeze(-2)
-            scores = (keys*q).sum((1, 2))
+            products = keys * q
+            scores = products.sum((1, 2))
+            if self.on_retrieval is not None:
+                head_scores = products.sum(-1).T  # [query head, candidate frame]
+            del products
             ranking = scores.argsort(descending=True, stable=True).tolist()
-            available = [available[i] for i in ranking]
-        selected = [f for f in self.frames if f.frame_id in protected] + available[:topk-len(protected)]
+        else:
+            ranking = []
+        selected = [f for f in self.frames if f.frame_id in protected]
+        selected.extend(available[i] for i in ranking[:topk-len(protected)])
         selected.sort(key=lambda f: (f.timestamp, f.frame_id))
+        if self.on_retrieval is not None:
+            if not available:
+                head_scores = query.new_empty((query.shape[1], 0), dtype=torch.float32)
+            self.on_retrieval(layer, [f.frame_id for f in available], head_scores,
+                              [f.frame_id for f in selected])
         device = query.device
         with measure(profiler, 'cache_materialization'):
             # Only selected frames and this decoder layer are loaded. The CPU

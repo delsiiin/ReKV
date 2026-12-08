@@ -31,7 +31,7 @@ def validate_params(raw, dataset, default_dtype='float16'):
                'segment_threshold_multiplier', 'segment_min_frames', 'summary_max_new_tokens',
                'compression_budget_tokens', 'compression_topk', 'compression_recent_frames', 'compression_max_segment_frames',
                'question_indices', 'custom_questions', 'summarizer_model_path', 'scoring_strategy', 'compression_granularity',
-               'frame_score_batch_size', 'scoring_scope', 'offload_enabled'}
+               'frame_score_batch_size', 'scoring_scope', 'offload_enabled', 'observe_head_retrieval'}
     if set(raw) - allowed:
         raise ValueError('Unknown observation parameter')
     sample_id = raw.get('sample_id')
@@ -85,6 +85,10 @@ def validate_params(raw, dataset, default_dtype='float16'):
     if mode != 'compression' and ('question_indices' in raw or 'custom_questions' in raw):
         raise ValueError('Multiple questions are supported in compression mode')
     if mode == 'compression':
+        observe_heads = raw.get('observe_head_retrieval', False)
+        if type(observe_heads) is not bool:
+            raise ValueError('observe_head_retrieval must be a boolean')
+        compression['observe_head_retrieval'] = observe_heads
         offload = raw.get('offload_enabled', False)
         if type(offload) is not bool:
             raise ValueError('offload_enabled must be a boolean')
@@ -255,14 +259,14 @@ class ObservationService:
                     self.update(job_id, compression_live=dict(revision=revision, side=side,
                                 point=copy.deepcopy(point)))
                 result = compare(self.engine, images, frames, record, params, progress, check_cancel,
-                                 on_snapshot=publish_snapshot)
+                                 on_snapshot=publish_snapshot, artifact_dir=directory)
             else:
                 result = self.engine.observe(images, frames, record, params, progress, check_cancel, artifact_dir=directory)
             if 'segment_experiment' in result:
                 result['segment_experiment']['token_similarity']['url'] = f'/api/token-similarity/{job_id}'
                 result['segment_experiment']['segment_attention']['url'] = f'/api/segment-attention/{job_id}'
                 result['segment_experiment']['frame_query_attention']['url'] = f'/api/frame-query-attention/{job_id}'
-            result.update(schema_version=28, job_id=job_id, sample=record, parameters=params,
+            result.update(schema_version=29, job_id=job_id, sample=record, parameters=params,
                           sampling=sampling, total_elapsed_seconds=time.monotonic() - started)
             check_cancel()
             temporary = directory / 'result.tmp'
@@ -397,9 +401,12 @@ def handler_for(service):
                     return self.send_json(service.token_similarity(
                         match[1], int(query['summary'][0]), int(query['frame'][0]), query['layer'][0],
                         query.get('representation', ['key'])[0]))
-                match = re.fullmatch(r'/artifacts/([a-f0-9]{24})/(result\.json|frame-\d{4,}\.jpg)', path)
+                match = re.fullmatch(r'/artifacts/([a-f0-9]{24})/(result\.json|frame-\d{4,}\.jpg|'
+                                     r'head-retrieval-(?:before|after)-\d+-\d+\.json)', path)
                 if match:
                     filename = match[2]
+                    if filename.startswith('head-retrieval-') and not (service.cache / match[1] / 'result.json').is_file():
+                        return self.send_json({'error': 'Observation is incomplete'}, 404)
                     return self.send_file(service.cache / match[1] / filename,
                                           'application/json; charset=utf-8' if filename.endswith('.json') else 'image/jpeg')
                 static = {'/': ('index.html', 'text/html; charset=utf-8'),
@@ -407,6 +414,7 @@ def handler_for(service):
                           '/attention.js': ('attention.js', 'application/javascript; charset=utf-8'),
                           '/frame-query.js': ('frame-query.js', 'application/javascript; charset=utf-8'),
                           '/suprkv.js': ('suprkv.js', 'application/javascript; charset=utf-8'),
+                          '/head-retrieval.js': ('head-retrieval.js', 'application/javascript; charset=utf-8'),
                           '/style.css': ('style.css', 'text/css; charset=utf-8')}
                 if path in static:
                     filename, mime = static[path]

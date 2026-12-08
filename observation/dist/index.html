@@ -4,7 +4,7 @@
   <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1">
   <title>RVS · Attention Observatory</title>
   <meta name="description" content="本地 RVS 视频注意力观察实验：可配置视频窗口、逐帧 attention mass 与 token 热力图。">
-  <link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script><script src="/attention.js" defer></script><script src="/frame-query.js" defer></script><script src="/suprkv.js" defer></script>
+  <link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script><script src="/attention.js" defer></script><script src="/frame-query.js" defer></script><script src="/suprkv.js" defer></script><script src="/head-retrieval.js" defer></script>
 </head>
 <body>
 <aside class="sidebar">
@@ -62,6 +62,7 @@
       <label for="compressionBudget">Memory budget / FP16 token 数</label><input id="compressionBudget" type="number" value="1024" min="1" max="10000000" required>
       <div class="field-pair"><div><label for="compressionRecent">Recent 保护帧数</label><input id="compressionRecent" type="number" value="2" min="1" max="128" required></div><div><label for="compressionTopk">检索帧数上限</label><input id="compressionTopk" type="number" value="64" min="1" max="512" required></div></div>
       <label for="compressionMaxSegment">每段最多帧数</label><input id="compressionMaxSegment" type="number" value="32" min="1" max="128" required>
+      <label class="check-label"><input id="observeHeadRetrieval" type="checkbox"> 对比各 KV head 独立 Top-K 与实际选帧</label>
       <p class="field-note">同一问答模型顺序运行原精度与压缩缓存；逐帧独立评分使用评分批处理帧数，Segment 模式使用上方 EMA 和分段帧数。仅 Summary 策略使用摘要参数。问题在最后一帧编码完成后提出，不使用参考答案。</p>
     </div>
     <label class="check-label"><input id="autoRun" type="checkbox" checked> 切换样本后自动计算</label>
@@ -106,6 +107,21 @@
       <details><summary>命中数值明细</summary><div id="compressionHitsTable" class="compression-scroll"></div></details>
     </section>
     <section class="panel"><div class="panel-heading"><h2>多问题 · 压缩前后回答</h2><span id="compressionAnswerStatus" class="tag"></span></div><label for="compressionAnswerQuestion">查看问题</label><select id="compressionAnswerQuestion"></select><p id="compressionQuestion" class="answer-question"></p><p id="compressionContext" class="muted"></p><div class="answer-columns"><div><div class="eyebrow">BEFORE / 原精度</div><p id="compressionBeforeAnswer" class="answer-text"></p><p id="compressionBeforeMeta" class="tiny"></p></div><div class="reference-answer"><div class="eyebrow">AFTER / 压缩缓存</div><p id="compressionAfterAnswer" class="answer-text"></p><p id="compressionAfterMeta" class="tiny"></p></div></div><details><summary>参考答案（不参与推理）</summary><p id="compressionReference"></p></details></section>
+    <section id="headRetrievalPanel" class="panel" hidden>
+      <div class="panel-heading"><h2>KV head 独立 Top-K 与层实际 Top-K</h2><a id="headRetrievalDownload" class="text-button" download hidden>↓ 当前层原始分数 JSON</a></div>
+      <p id="headRetrievalQuestion" class="answer-question"></p>
+      <div class="cache-state-controls">
+        <label>缓存版本<select id="headRetrievalSide"><option value="before">压缩前</option><option value="after">压缩后</option></select></label>
+        <label>语言模型层<select id="headRetrievalLayer"></select></label>
+      </div>
+      <p class="muted">每个 KV head 汇总本组 Query head 的原始分数，在相同名额下独立选帧。表头标出本层实际用于回答的帧。每行的重合率为共同入选帧数除以该 head 独立入选帧数。「仅评分」从分子和分母中都扣除近期保护帧。</p>
+      <p id="headRetrievalLegend" class="tiny" aria-live="polite"></p>
+      <div id="headRetrievalMap" class="compression-scroll"></div>
+      <div id="headRetrievalPages" class="cache-state-controls" hidden>
+        <button id="headRetrievalPrev" type="button" class="text-button">← 上一组帧</button><span id="headRetrievalRange"></span><button id="headRetrievalNext" type="button" class="text-button">下一组帧 →</button>
+      </div>
+      <details id="headRetrievalSets" hidden><summary>查看本层完整帧 ID 集合</summary><div class="compression-scroll" id="headRetrievalSetTable"></div></details>
+    </section>
     <section class="panel"><div class="panel-heading"><h2>本次使用的相同采样帧</h2></div><div id="compressionFrames" class="frame-grid"></div></section>
     <details class="panel"><summary>对照设置与统计口径</summary><pre id="compressionMethod"></pre></details>
   </div>

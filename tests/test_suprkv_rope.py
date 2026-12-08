@@ -186,10 +186,12 @@ class PostRoPETests(unittest.TestCase):
         snapshot = cache.acquire_snapshot(1)
         query = torch.randn(1, 4, 3, 8).half()
         scores = []
+        per_head = []
         for frame in snapshot.frames[:-1]:
             q = reference_rotate(query.float(), torch.arange(3)+frame.rope_start+4, self.rope).mean(-2)[0]
             representative = frame.layers[0].representative.float().repeat_interleave(2, 0)
             scores.append(float((q*representative).sum()))
+            per_head.append((q*representative).sum(-1))
         chosen = sorted(sorted(range(3), key=lambda i: scores[i], reverse=True)[:2]+[3])
         _, _, frame_ids, positions = snapshot.retrieve_layer(0, query, 3, position_bias=self.rope,
                                                             with_rope_positions=True)
@@ -199,6 +201,16 @@ class PostRoPETests(unittest.TestCase):
             start = cache.frames[i].rope_start
             expected_positions.extend(range(start, start+4))
         self.assertEqual(positions.tolist(), expected_positions)
+        captured = []
+        traced = replace(snapshot, on_retrieval=lambda *args: captured.append(args))
+        _, _, traced_ids, _ = traced.retrieve_layer(0, query, 3, position_bias=self.rope)
+        layer, candidates, head_scores, selected = captured.pop()
+        self.assertEqual((layer, candidates, selected, traced_ids), (0, [0, 1, 2], chosen, frame_ids))
+        torch.testing.assert_close(head_scores, torch.stack(per_head, dim=1))
+        recent_only = replace(traced, frames=(snapshot.frames[-1],))
+        recent_only.retrieve_layer(0, query, 1, position_bias=self.rope)
+        _, candidates, head_scores, selected = captured.pop()
+        self.assertEqual((candidates, tuple(head_scores.shape), selected), ([], (4, 0), [3]))
 
     @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
     def test_cuda_attention_with_post_rope_keys_and_window_rollover(self):

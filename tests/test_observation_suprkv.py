@@ -17,6 +17,14 @@ from model.suprkv.profiling import StageProfiler
 
 
 class CompressionParameterTests(unittest.TestCase):
+    def test_head_retrieval_is_opt_in(self):
+        dataset = SimpleNamespace(get=lambda _: dict(conversations=[dict(question='q')]))
+        raw = dict(sample_id='sample', mode='compression')
+        self.assertFalse(validate_params(raw, dataset)['observe_head_retrieval'])
+        self.assertTrue(validate_params(dict(raw, observe_head_retrieval=True), dataset)['observe_head_retrieval'])
+        with self.assertRaisesRegex(ValueError, 'observe_head_retrieval'):
+            validate_params(dict(raw, observe_head_retrieval=1), dataset)
+
     def test_frame_scoring_batch_validation_and_inactive_modes(self):
         dataset = SimpleNamespace(get=lambda _: dict(conversations=[dict(question='q')]))
         raw = dict(sample_id='sample', mode='compression', scoring_strategy='frame_mean_query',
@@ -312,9 +320,25 @@ class CompressionModelTests(unittest.TestCase):
         record = dict(conversations=self.record['conversations']+[dict(question='Second question?')])
         params = dict(self.params, question_indices=[1, 0], custom_questions=['Custom question?'])
         model = self.observer.model.model
-        with patch.object(model, 'get_video_features', wraps=model.get_video_features) as visual:
-            result = compare(self.observer, list(range(4)), self.frames, record, params,
-                             lambda *_: None, lambda: None)['compression_experiment']
+        with tempfile.TemporaryDirectory() as directory, patch.object(model, 'get_video_features', wraps=model.get_video_features) as visual:
+            result = compare(self.observer, list(range(4)), self.frames, record, dict(params, observe_head_retrieval=True),
+                             lambda *_: None, lambda: None, artifact_dir=Path(directory))['compression_experiment']
+            filenames = set()
+            for run in result['runs'].values():
+                for answer in run['answers']:
+                    trace = answer['head_retrieval']
+                    self.assertEqual(trace['kv_heads'], 2)
+                    self.assertEqual(list(trace['recent_frame_ids']), [2, 3])
+                    hits = set()
+                    for layer, filename in enumerate(trace['layer_files']):
+                        self.assertNotIn(filename, filenames)
+                        filenames.add(filename)
+                        data = json.loads((Path(directory) / filename).read_text())
+                        self.assertEqual(data['layer'], layer)
+                        self.assertEqual(np.shape(data['scores']), (4, len(data['frame_ids'])))
+                        hits.update(data['selected_frame_ids'])
+                    self.assertEqual(sorted(hits), answer['hit_frames'])
+            self.assertEqual(len(filenames), 2 * 3 * 2)
         self.assertEqual(result['status'], 'complete')
         self.assertEqual(visual.call_count, 8)  # Four frames once on each side, not per question.
         self.assertEqual([q['question_index'] for q in result['questions']], [1, 0, None])

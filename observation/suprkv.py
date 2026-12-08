@@ -1,7 +1,8 @@
 """Paired streaming-cache comparison for Observation."""
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 import gc
+import json
 import time
 
 import torch
@@ -72,7 +73,7 @@ def cuda_memory(device):
 
 
 def run_pass(model, processor, images, frames, questions, config, compressed, progress, check_cancel,
-             on_snapshot=None, question_progress=None):
+             on_snapshot=None, question_progress=None, trace_dir=None):
     summarizer = None
     load_seconds = 0.
     try:
@@ -86,7 +87,7 @@ def run_pass(model, processor, images, frames, questions, config, compressed, pr
             load_seconds = time.perf_counter()-began
             check_cancel()
         result = _run_pass(model, processor, images, frames, questions, config, compressed,
-                           progress, check_cancel, on_snapshot, question_progress, summarizer)
+                           progress, check_cancel, on_snapshot, question_progress, summarizer, trace_dir)
         result['summarizer_load_seconds'] = load_seconds
         return result
     finally:
@@ -94,8 +95,28 @@ def run_pass(model, processor, images, frames, questions, config, compressed, pr
         gc.collect()
 
 
+def answer_with_head_retrieval(engine, snapshot, question, retrieved, directory, side, check_cancel):
+    """Write one query-head × candidate-frame matrix per actual retrieval layer."""
+    files = [None] * len(engine.decoder.layers)
+    recent_ids = snapshot.recent_ids
+    def capture(layer, frame_ids, scores, selected_ids):
+        check_cancel()
+        filename = f'head-retrieval-{side}-{question["question_id"]}-{layer}.json'
+        payload = dict(layer=layer, frame_ids=frame_ids, selected_frame_ids=selected_ids,
+                       scores=scores.cpu().tolist())
+        (directory / filename).write_text(json.dumps(payload, allow_nan=False), encoding='utf-8')
+        files[layer] = filename
+
+    answer = engine.answer(replace(snapshot, on_retrieval=capture), question['question'], retrieved)
+    if None in files:
+        raise RuntimeError('Missing decoder layer in frame retrieval observation')
+    answer['head_retrieval'] = dict(layer_files=files, recent_frame_ids=recent_ids,
+                                    kv_heads=engine.decoder.config.num_key_value_heads)
+    return answer
+
+
 def _run_pass(model, processor, images, frames, questions, config, compressed, progress, check_cancel,
-              on_snapshot, question_progress, summarizer):
+              on_snapshot, question_progress, summarizer, trace_dir):
     device = model.model.language_model.get_input_embeddings().weight.device
     gc.collect()
     if device.type == 'cuda':
@@ -170,7 +191,11 @@ def _run_pass(model, processor, images, frames, questions, config, compressed, p
                 engine.cache.record_activation(question_id, hits)
                 engine.cache.release_snapshot(question_id)
             try:
-                answer = engine.answer(snapshot, question['question'], retrieved)
+                if trace_dir is None:
+                    answer = engine.answer(snapshot, question['question'], retrieved)
+                else:
+                    answer = answer_with_head_retrieval(engine, snapshot, question, retrieved, trace_dir,
+                                                        'after' if compressed else 'before', check_cancel)
                 answers.append(dict(answer, **question))
             finally:
                 engine.cache.release_snapshot(question_id)
@@ -207,13 +232,16 @@ def retrieval_statistics(run, frames, segment_ids):
                               for i in sorted(segment_frames)])
 
 
-def compare(observation, images, frames, record, params, progress, check_cancel, on_snapshot=None):
+def compare(observation, images, frames, record, params, progress, check_cancel, on_snapshot=None, artifact_dir=None):
     observation.load(progress)
     dtype = str(observation.model.dtype).removeprefix('torch.')
     if dtype not in ('float16', 'bfloat16', 'float32'):
         raise ValueError('压缩对照支持 float16、bfloat16 和 float32')
     if not frames or len(images) != len(frames):
         raise ValueError('Compression comparison requires matching nonempty frames/images')
+    trace_dir = artifact_dir if params.get('observe_head_retrieval') else None
+    if params.get('observe_head_retrieval') and trace_dir is None:
+        raise ValueError('Head retrieval observation requires an artifact directory')
     config = asdict(StreamingConfig(model_path=observation.model_path, device=observation.device,
         scoring_strategy=params.get('scoring_strategy', 'summary'),
         compression_granularity=params.get('compression_granularity', 'layer'),
@@ -244,7 +272,7 @@ def compare(observation, images, frames, record, params, progress, check_cancel,
             runs[name] = run_pass(observation.model, observation.processor, images, frames, questions,
                                  config, compressed, report, check_cancel,
                                  (lambda point: on_snapshot(name, point)) if on_snapshot is not None else None,
-                                 report_question)
+                                 report_question, trace_dir)
         except (torch.cuda.OutOfMemoryError, SummarizerLoadError):
             raise
         except (RuntimeError, ValueError) as error:

@@ -18,3 +18,16 @@
 /* Batch questions and retrieval frequency curves. */
 .question-dataset-time{display:block;margin-top:3px;font-variant-numeric:tabular-nums}
 .compression-question-list{max-height:220px;overflow:auto;border:1px solid var(--line);border-radius:5px;padding:8px}.compression-question-list .check-label{align-items:flex-start;margin:8px 0;line-height:1.5}.compression-question-list input{flex-shrink:0}.question-list-actions{display:flex;gap:14px;margin:8px 0}#compressionCustomQuestions{box-sizing:border-box;width:100%;resize:vertical;border:1px solid var(--line);border-radius:5px;padding:9px;font:inherit;line-height:1.5}.retrieval-hit-chart svg{display:block;width:100%;height:auto}.retrieval-hit-chart text{font:11px sans-serif;fill:var(--muted)}.retrieval-hit-chart circle{cursor:pointer}.retrieval-hit-chart circle:focus{outline:none;stroke:var(--orange);stroke-width:3}#compressionHitQuestion,#compressionAnswerQuestion{max-width:100%}#compressionHitsPanel h3{font-size:14px;margin:22px 0 8px}
+
+.retrieval-matrix { border-collapse: separate; border-spacing: 2px; width: 100%; font-size: 12px; font-variant-numeric: tabular-nums; }
+.retrieval-matrix th, .retrieval-matrix td { padding: 4px 8px; text-align: center; white-space: nowrap; }
+.retrieval-matrix th { color: var(--ink); background: #f3f7f8; }
+.retrieval-matrix th:first-child { position: sticky; left: 0; text-align: left; }
+.retrieval-matrix small { display: block; font-weight: normal; }
+.retrieval-matrix td { color: var(--muted); background: #f5f7f8; }
+.retrieval-matrix .both { color: white; background: #087d78; }
+.retrieval-matrix .head-only { color: #462500; background: #edb75d; }
+.retrieval-matrix .actual-only { color: #33215d; background: #c1a6df; }
+.retrieval-matrix .protected { color: #173651; background: #9ec3dd; }
+.retrieval-matrix .unscored { color: #47505a; background: #d5dadd; }
+#headRetrievalSetTable td { white-space: normal; text-align: left; vertical-align: top; }

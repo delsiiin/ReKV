@@ -139,6 +139,7 @@ function parameters() {
       scoring_strategy: $('compressionScoring').value,
       compression_granularity: $('compressionGranularity').value,
       offload_enabled: $('compressionOffload').checked,
+      observe_head_retrieval: $('observeHeadRetrieval').checked,
       ...($('compressionScoring').value === 'frame_mean_query' ?
         {scoring_scope: $('compressionScoringScope').value,
          ...($('compressionScoringScope').value === 'frame' ?
@@ -524,6 +525,7 @@ $('split').addEventListener('change', () => { fillSamples(); $('startTime').valu
 $('sample').addEventListener('change', () => { $('startTime').value = 0; loadSample(); });
 $('question').addEventListener('change', () => { showQuestion(); if ($('autoRun').checked) run(); else invalidate(); });
 $('compressionQuestions').addEventListener('change', invalidate);
+$('observeHeadRetrieval').addEventListener('change', invalidate);
 $('compressionCustomQuestions').addEventListener('change', invalidate);
 for (const [id, checked] of [['compressionQuestionsAll', true], ['compressionQuestionsNone', false]]) {
   $(id).addEventListener('click', () => {
@@ -812,6 +814,11 @@ $('exportSegmentCsv').addEventListener('click', () => {
 });
 async function init() {
   try {
+    const savedJob = new URLSearchParams(location.search).get('retrieval');
+    if (savedJob !== null) {
+      await openSavedHeadRetrieval(savedJob);
+      return;
+    }
     [state.config, state.samples] = await Promise.all([api('/api/config'), api('/api/samples')]);
     $('modelInfo').textContent = `${state.config.model_path.split('/').pop()} · ${state.config.device}`;
     $('dtype').value = state.config.dtype ?? 'float16';
@@ -822,4 +829,4 @@ async function init() {
     fillSamples(); await loadSample(false);
   } catch (error) { showError(error); $('run').disabled = true; }
 }
-init();
+document.addEventListener('DOMContentLoaded', init);

@@ -34,7 +34,7 @@ ssh -L 8765:127.0.0.1:8765 user@server
 
 当前采集所选输入末尾窗口的注意力与帧 mass，并生成模型回答；默认启用新增的 segment 观察实验。
 问题前后对照、K/V magnitude、K/V 冗余与有效数量、注意力熵的计算及接口已移除。
-新结果使用 `schema_version=24`，`segment_experiment` 记录逐 token 相似度及 segment 注意力入口，
+新结果使用 `schema_version=29`，`segment_experiment` 记录逐 token 相似度及 segment 注意力入口，
 另存各语言模型层未池化的视频 / summary Key、hidden states，以及 summary Query，不保存 Value。旧缓存文件保留在磁盘上；
 代码指纹变化会使新任务重新计算。更新后请重启服务并刷新页面。
 
@@ -338,6 +338,26 @@ python -m unittest discover -s tests -p 'test_observation*.py' -v
 ## KV 压缩前后对照
 
 重启服务、刷新页面，在左侧「观察输入」选择 **KV 压缩前后对照**。设置 FP16-token 等价 memory budget（默认 1024）、recent 帧数（默认 2）、检索帧数上限（默认 64）和段帧数上限（默认 32），再点击「运行压缩对照」。EMA 和 summary 参数沿用左侧输入；默认 summary 策略分段并生成摘要，不受注意力观察的启用复选框影响。`frame_mean_query` 在 layer/head 两种粒度下均可通过「评分范围」切换原 Segment 分段评分与逐帧独立评分，默认保留 Segment。
+
+### 各 KV head 独立 Top-K 与层实际 Top-K
+
+勾选「对比各 KV head 独立 Top-K 与实际选帧」并运行压缩对照。在「多问题 · 压缩前后回答」选题，再在对照图中切换层和缓存版本。对于已经采集逐 head 分数的任务，可直接打开观察服务的 `/?retrieval=<任务ID>`，从原始记录查看所有问题和层。
+
+表头给出本层实际选中的帧，每行对应一个 KV head。独立选帧时，先将该 KV head 对应的连续一组 Query head 的原始检索分数逐帧相加，再按分数降序取帧。并列时沿用检索器记录的候选列顺序。每个 KV head 都保留相同的近期保护帧，使用与该层实际相同的历史选帧数。本层实际 Top-K 直接读取问答时记录的 `selected_frame_ids`。
+
+图中分别标出共同入选、仅该 KV head 入选、仅该层实际入选和均未选的帧。每个 KV head 行首显示**重合率 = 共同入选帧数 ÷ 该 head 独立入选帧数**，括号内给出原始计数。第一项包含近期保护帧，「仅评分」从两个集合中都移除保护帧后再计算。候选帧不足 K 时以该 head 实际挑出的数量为分母，分母为 0 时显示「—」。翻页仅改变可见帧，两项重合率始终使用该层的完整选帧集合。
+
+保护帧单独着色。淘汰帧没有评分，仍在候选集中的 CPU 卸载帧照常参与排名。展开「查看本层完整帧 ID 集合」可读取实际和各 head 的完整 Top-K 及差集。
+
+API 在 `POST /api/jobs` 的 `mode="compression"` 下接受布尔参数 `observe_head_retrieval`，默认关闭。启用后，检索阶段的耗时包含采集分数和写盘。每侧每题的 `answers[].head_retrieval` 记录 `kv_heads`、`recent_frame_ids` 和按层排列的 `layer_files`。这些文件与 `result.json` 位于同一目录，`scores[h][j]` 为 head `h` 对 `frame_ids[j]` 的分数，`selected_frame_ids` 为该层实际送入问答的帧。页面按需读取当前层，也可下载该层 JSON。
+
+要并排查看同一问题的全部层，可用 Matplotlib 导出总览图。每个 KV head 行名后的两个百分比依次为完整 Top-K 重合率和仅评分帧重合率。`--question` 使用本次运行中从 1 开始的问题 ID，`--side` 可选 `before` 或 `after`。默认 PNG 保存在结果目录。
+
+```bash
+python -m observation.plot_head_retrieval "results/rvs_observation/<任务ID>/result.json" --question 1 --side before
+```
+
+### 压缩设置与对照指标
 
 「Token 删除粒度」选择压缩后使用的流程：
 

@@ -55,6 +55,9 @@ function renderCompressionResult(result, url, cached) {
   renderRetrievalHits();
   $('compressionCostTable').replaceChildren(compressionTable(['阶段', '压缩前', '压缩后', '新增耗时'], e.stages.map(stage => [stage.label, millis(stage.before_seconds), stage.enabled === false ? '未启用' : millis(stage.after_seconds), stage.enabled === false ? '—' : deltaMs(stage.delta_seconds)])));
   $('compressionTimingNote').textContent = `不含模型加载及视频解码；摘要模型加载 ${fmt(after.summarizer_load_seconds ?? 0, 3)} 秒（计入任务总时间）。单次顺序测量，先运行原精度，首次调用的 kernel 初始化可能影响时间。编码总耗时：${fmt(before.encoding_seconds, 3)} → ${fmt(after.encoding_seconds, 3)} 秒。未触发的策略阶段显示 0。`;
+  if (result.parameters?.observe_head_retrieval) {
+    $('compressionTimingNote').textContent += ' 此次检索耗时包含逐 head 分数采集与写盘。';
+  }
   $('compressionMethod').textContent = JSON.stringify({method: e.method, config: e.config, model_stats: {before: beforeStats, after: afterStats}, question_time: e.cutoff_timestamp, commits: after.commits ?? []}, null, 2);
   const summaries = (after.commits ?? []).filter(commit => 'summary' in commit);
   $('compressionSummariesPanel').hidden = !summaries.length;
@@ -111,6 +114,7 @@ function renderCompressionAnswer() {
   $('compressionAnswerStatus').textContent = e.status !== 'complete' ? '对照不完整' :
     compressionAnswers(e.runs.before)[index]?.answer === compressionAnswers(e.runs.after)[index]?.answer ? '回答文本相同' : '回答文本不同';
   $('compressionReference').textContent = q.question_index == null ? '自定义问题，无参考答案' : result.sample.conversations[q.question_index]?.answer ?? '未提供';
+  prepareHeadRetrieval();
 }
 function retrievalHitSeries(e, kind) {
   const scope = $('compressionHitQuestion').value, key = kind === 'frame' ? 'frame_hits' : 'segment_hits';
