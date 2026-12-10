@@ -1,6 +1,7 @@
 """Single-writer immutable frame cache with optional CPU storage for evicted frames."""
 from dataclasses import dataclass, is_dataclass, replace
 from collections.abc import Callable
+from operator import attrgetter
 import math
 import importlib.util
 import sys
@@ -75,6 +76,16 @@ def _fused_partition_supported(entries, scores):
                     and all(x.device == scores.device and x.is_contiguous() and not x.requires_grad
                             for x in (entry.high_k, entry.high_v, entry.high_indices))
                     and entry.high_v.dtype == entry.high_k.dtype for entry in entries))
+
+
+def _fused_retrieval_rotary_supported(query, keys, rope):
+    freq = rope.inv_freq
+    return (query.is_cuda and torch.version.cuda is not None and query.is_contiguous()
+            and query.ndim == 4 and query.shape[0] == 1 and query.shape[-2] > 0
+            and keys.ndim == 3 and keys.shape[-1] == query.shape[-1] and keys.is_contiguous()
+            and freq.ndim == 1 and 0 < freq.numel() * 2 <= query.shape[-1] <= 256
+            and freq.device == query.device and freq.dtype == torch.float32
+            and importlib.util.find_spec('triton') is not None)
 
 
 @dataclass(frozen=True)
@@ -281,98 +292,154 @@ class CacheSnapshot:
     # Optional observation of the retrieval forward, before KV materialization.
     on_retrieval: Callable | None = None
 
-    def rank_history(self, layer, query, position_bias, *, per_head=False):
-        """Rank historical candidates; optionally expose unscaled Q-head logits."""
+    def _history_inputs(self, layer, query, position_bias, *, shift_keys=False, rotary_tables=None):
         protected = set(self.recent_ids)
         available = [f for f in self.frames if f.frame_id not in protected]
         if query.device != self.sink[layer][0].device:
             raise ValueError('Query and resident cache must be on the same device')
-        q = query.detach().float().mean(dim=-2).squeeze(0)
-        if available:
-            # Transfer only the small retrieval vectors before ranking. Group by
-            # device to avoid one H2D transfer per archived frame.
-            available.sort(key=lambda f: str(f.layers[layer].representative.device))
-            groups = {}
-            for frame in available:
-                representative = frame.layers[layer].representative
-                groups.setdefault(representative.device, []).append(representative)
-            parts = [torch.stack(rows).to(query.device) for rows in groups.values()]
-            keys = (parts[0] if len(parts) == 1 else torch.cat(parts)).float()
-            if q.shape[0] % keys.shape[1]:
-                raise ValueError('Invalid GQA heads')
-            keys = keys.repeat_interleave(q.shape[0] // keys.shape[1], 1)
-            if position_bias is not None:
-                # Representatives come from post-RoPE keys. Score each frame with
-                # Q placed immediately after that frame in its stored coordinates.
-                offsets = torch.tensor([f.rope_start+f.token_count for f in available], device=query.device)
-                local_q = rotate_at(query.float(), torch.arange(query.shape[-2], device=query.device),
-                                    position_bias).mean(-2, keepdim=True)
-                # Rotation is linear: pool once, then shift each frame's query.
-                # Avoid an [frames, heads, question_tokens, dim] temporary.
-                q = rotate_at(local_q.expand(len(available), -1, -1, -1),
-                              offsets[:, None, None], position_bias).squeeze(-2)
-            products = keys * q
-            scores = products.sum((1, 2))
-            head_scores = products.sum(-1).T if per_head else None
-            del products
-            ranking = scores.argsort(descending=True, stable=True).tolist()
+        if not available:
+            return available, None, None, None
+        # Transfer retrieval vectors in one batch per storage device.
+        groups = {}
+        for frame in available:
+            groups.setdefault(frame.layers[layer].representative.device, []).append(frame)
+        ordered = [groups[d] for d in sorted(groups, key=str)]
+        parts = [torch.stack([f.layers[layer].representative for f in group]).to(query.device)
+                 for group in ordered]
+        available = [f for group in ordered for f in group]
+        keys = parts[0] if len(parts) == 1 else torch.cat(parts)
+        if query.shape[1] % keys.shape[1]:
+            raise ValueError('Invalid GQA heads')
+        q = query.detach()
+        offsets = None
+        if position_bias is not None:
+            ends = tuple(f.rope_start + f.token_count for f in available)
+            if shift_keys and _fused_retrieval_rotary_supported(q, keys, position_bias):
+                from .retrieval_kernels import rotate_retrieval_inputs
+                q, keys = rotate_retrieval_inputs(q, keys, ends, position_bias, rotary_tables)
+            else:
+                offsets = torch.tensor(ends, dtype=torch.int64, device='cpu').to(q.device, non_blocking=True)
+                q = rotate_at(q.float(), torch.arange(q.shape[-2], device=q.device), position_bias)
+                if shift_keys:
+                    keys = rotate_at(keys.float(), -offsets[:, None], position_bias)
+        return available, keys.float(), q.float().mean(-2, keepdim=True), offsets
+
+    def rank_history(self, layer, query, position_bias, *, per_head=False):
+        """Rank historical candidates; optionally expose unscaled Q-head logits."""
+        available, keys, q, offsets = self._history_inputs(layer, query, position_bias)
+        if not available:
+            empty = query.new_empty((query.shape[1], 0), dtype=torch.float32)
+            return available, [], empty if per_head else None
+        if offsets is not None:
+            q = rotate_at(q.expand(len(available), -1, -1, -1), offsets[:, None, None], position_bias)
+        keys = keys.repeat_interleave(query.shape[1] // keys.shape[1], 1)
+        products = keys * q.squeeze(-2)
+        ranking = products.sum((1, 2)).argsort(descending=True, stable=True).tolist()
+        return available, ranking, products.sum(-1).T if per_head else None
+
+    def _adaptive_history(self, layer, query, position_bias, slots, rotary_tables):
+        """Select from the flattened KV-head × history probability matrix on device."""
+        available, keys, q, _ = self._history_inputs(layer, query, position_bias, shift_keys=True,
+                                                     rotary_tables=rotary_tables)
+        frames, heads, dim = keys.shape
+        with torch.autocast(device_type=query.device.type, enabled=False):
+            logits = torch.bmm(q.reshape(heads, -1, dim), keys.permute(1, 2, 0))
+        probabilities = (logits / math.sqrt(dim)).softmax(-1).mean(1).flatten()
+        # Nonnegative FP32 bit patterns preserve order. Use the flat index as a
+        # secondary key so ties match a stable head-major sort with one topk.
+        indices = torch.arange(probabilities.numel(), device=query.device)
+        priority = (probabilities.view(torch.int32).long() << 32) - indices
+        winners = priority.topk(slots, sorted=False).indices.tolist()
+        rows = [[] for _ in range(heads)]
+        for index in winners:
+            head, frame = divmod(index, frames)
+            rows[head].append(available[frame])
+        return rows, available, logits.flatten(0, 1)
+
+    def _select_frames(self, layer, query, topk, position_bias, adaptive, rotary_tables=None):
+        protected = set(self.recent_ids)
+        recent = [f for f in self.frames if f.frame_id in protected]
+        k = topk - len(protected)
+        if k < 0:
+            raise ValueError('topk must accommodate the recent frames')
+        chronological = attrgetter('timestamp', 'frame_id')
+        history_count = len(self.frames) - len(recent)
+        if adaptive and self.on_retrieval is None and (k == 0 or k >= history_count):
+            # All heads receive the same sequence at either budget extreme.
+            return sorted(self.frames if k else recent, key=chronological), None
+        ids_by_head = None
+        if adaptive and 0 < k < history_count:
+            heads = self.sink[layer][0].shape[0]
+            rows, available, head_scores = self._adaptive_history(layer, query, position_bias, heads * k, rotary_tables)
+            unique = {f.frame_id: f for f in recent}
+            ids_by_head = []
+            for row in rows:
+                unique.update((f.frame_id, f) for f in row)
+                ids_by_head.append([f.frame_id for f in sorted(row + recent, key=chronological)])
+            selected = list(unique.values())
         else:
-            ranking = []
-            head_scores = query.new_empty((query.shape[1], 0), dtype=torch.float32) if per_head else None
-        return available, ranking, head_scores
+            available, ranking, head_scores = self.rank_history(
+                layer, query, position_bias, per_head=self.on_retrieval is not None)
+            selected = recent + [available[i] for i in ranking[:k]]
+        selected.sort(key=chronological)
+        if self.on_retrieval is not None:
+            self.on_retrieval(layer, [f.frame_id for f in available], head_scores, [f.frame_id for f in selected])
+        return selected, ids_by_head
 
     def retrieve_layer(self, layer, query, topk=64, profiler=None, *,
                        position_bias=None, with_rope_positions=False, packed=False, headwise=False,
-                       batched=False):
-        """Select frames; headwise=True returns (HeadwiseRotaryCache, frame_ids).
+                       batched=False, adaptive_retrieval=False, rotary_tables=None):
+        """Select frames, optionally pooling the historical budget across heads.
 
+        Headwise and adaptive retrieval return the per-head KV cache and the
+        chronological union of frame IDs. Batched retrieval uses RaggedKVCache.
         The rectangular compatibility result requires equal total head lengths.
         Its source positions may be [heads, tokens] when indices differ.
         """
-        if topk < len(self.recent_ids):
-            raise ValueError('topk must accommodate the recent frames')
-        protected = set(self.recent_ids)
-        available, ranking, head_scores = self.rank_history(
-            layer, query, position_bias, per_head=self.on_retrieval is not None)
-        selected = [f for f in self.frames if f.frame_id in protected]
-        selected.extend(available[i] for i in ranking[:topk-len(protected)])
-        selected.sort(key=lambda f: (f.timestamp, f.frame_id))
-        if self.on_retrieval is not None:
-            self.on_retrieval(layer, [f.frame_id for f in available], head_scores,
-                              [f.frame_id for f in selected])
         device = query.device
+        if device != self.sink[layer][0].device:
+            raise ValueError('Query and resident cache must be on the same device')
+        selected, ids_by_head = self._select_frames(layer, query, topk, position_bias, adaptive_retrieval, rotary_tables)
+        headwise = headwise or adaptive_retrieval
         with measure(profiler, 'cache_materialization'):
             # Only selected frames and this decoder layer are loaded. The CPU
             # archive remains authoritative; retrieval does not grow residency.
             selected = [replace(frame, layers=frame.layers[:layer] +
                                 (frame.layers[layer].to(device),) + frame.layers[layer+1:])
                         if frame.layers[layer].high_indices.device != device else frame for frame in selected]
+            sequences = None
+            if ids_by_head is not None:
+                loaded = {f.frame_id: f for f in selected}
+                sequences = [[loaded[i] for i in row] for row in ids_by_head]
             if batched:
                 if position_bias is None or packed:
                     raise ValueError('Batched dense retrieval requires RoPE and packed=False')
                 from .ragged_cache import from_frames
-                return (from_frames(self.sink[layer], selected, layer, position_bias, query.dtype),
+                return (from_frames(self.sink[layer], selected, layer, position_bias, query.dtype,
+                                    frames_by_head=sequences),
                         tuple(f.frame_id for f in selected))
             compact = any(f.layers[layer].high_offsets is not None for f in selected)
             if headwise or compact:
                 from .attention import RotaryCache
                 from .packed_attention import HeadwiseRotaryCache, from_frames
                 heads = []
-                frame_indices = [[] for _ in selected]
+                frame_indices = [] if headwise else [[] for _ in selected]
                 sink_k, sink_v = self.sink[layer]
                 for head in range(sink_k.shape[0]):
+                    sequence = selected if sequences is None else sequences[head]
                     if packed:
                         if position_bias is None:
                             raise ValueError('Packed retrieval requires explicit RoPE')
-                        heads.append(from_frames(self.sink[layer], selected, layer, position_bias, query.dtype, head=head))
+                        heads.append(from_frames(self.sink[layer], sequence, layer, position_bias, query.dtype, head=head))
                     else:
-                        parts = [f.layers[layer].materialize_head(head) for f in selected]
-                        for indices, part in zip(frame_indices, parts):
-                            indices.append(part[2])
+                        parts = [f.layers[layer].materialize_head(head) for f in sequence]
+                        if not headwise:
+                            for indices, part in zip(frame_indices, parts):
+                                indices.append(part[2])
                         keys = torch.cat([sink_k[head:head+1]] + [p[0] for p in parts], 1)[None]
                         values = torch.cat([sink_v[head:head+1]] + [p[1] for p in parts], 1)[None]
                         positions = torch.cat([torch.arange(sink_k.shape[1], device=device)] +
-                                              [p[2].long()+f.rope_start for f, p in zip(selected, parts)])
+                                              [p[2].long()+f.rope_start for f, p in zip(sequence, parts)])
                         heads.append(RotaryCache(keys, values, positions))
                 ids = tuple(f.frame_id for f in selected)
                 if headwise or packed:

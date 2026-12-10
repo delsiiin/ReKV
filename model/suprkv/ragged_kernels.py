@@ -144,7 +144,7 @@ def _merge(ACC, MAX, SUM, OUT, ROWS, SPLITS, D: tl.constexpr, BS: tl.constexpr, 
 
 
 def materialize(cache, descriptors, max_tokens, rope, source_dtype):
-    desc = torch.tensor(descriptors, dtype=torch.int64, device=cache.key.device)
+    desc = torch.tensor(descriptors, dtype=torch.int64, device='cpu').to(cache.key.device, non_blocking=True)
     dim = cache.key.shape[-1]
     dtype = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[source_dtype]
     with torch.cuda.device(cache.key.device):

@@ -353,6 +353,20 @@ K 的分组按高分 token 的原始顺序进行，不跨 head、帧或层拼组
 
 `retrieve_layer(..., headwise=True)` 返回 `(HeadwiseRotaryCache, frame_ids)`。矩形兼容接口只适用于总长度相同的 heads；源索引不同但长度相同时，位置数组为 `[Hkv, N]`。`LayerFrame.materialize_head(h)` 可读取单个 head；`materialize()` 只允许等长 heads，recent 帧因保留完整高低分区仍可使用此接口。
 
+### 跨 KV head 动态分配检索帧
+
+默认每层的 KV head 共享一组检索帧。用 `--adaptive-retrieval` 开启动态分配，或在 Python 中设置 `StreamingConfig(adaptive_retrieval=True)`。该开关适用于 `layer` 和 `head` 两种压缩粒度。
+
+```bash
+bash run_methods.sh suprkv -- --adaptive-retrieval --retrieve_size 32
+```
+
+每层先将各 Q head 的检索点积除以 `sqrt(head_dim)`，沿历史候选帧做 softmax，再平均同一 KV head 对应的 Q head 概率。将得到的 `[KV head, 历史帧]` 概率矩阵展平，在设备上执行一次 top-k。每个 KV head 都保留快照中实际存在的 `R` 个近期帧，整层共享 `H × (retrieve_size − R)` 个历史名额，其中 `H` 为 KV head 数。候选不足时全部保留。以 4 个 KV head、2 个近期帧、`retrieve_size=32` 为例，整层有 120 个历史名额，一个 head 可以分到零个或多于 30 个历史帧。
+
+每个 head 按时间顺序读取自己选中的帧，独立重定位 RoPE，供其 GQA 组回答和生成。问题的 `hit_frames` 记录各层各 head 的帧 ID 并集。开启开关的评测结果写入单独的 `adaptive_retrieval/` 子目录。
+
+CUDA 动态检索在同一个 kernel 中对问题 Q 和历史帧代表 K 应用 FP32 RoPE。同一问题内，候选位置顺序和旋转频率相同的层复用正弦、余弦表，检索结束后释放。变长 KV 读取只遍历一次各 head 选中的帧，同时计算缓存长度和写入位置。
+
 第一次超预算压缩的路径是 **原始模型精度 → 16bit 整数编码 → 8bit 整数编码**。INT16 是本次压缩的中间阶段，不作为新增预算事件；未触发降位的高分区仍为原始模型精度，可压缩帧的低分区在超预算事件中直接删除。每个组取 `m=min(x)`、`M=max(x)`：
 
 ```text
@@ -501,7 +515,7 @@ P1 基准分别测帧 Query 均值、K 首次 INT8、V 首次 INT8，报告预�
 `--compression-granularity head` 在 CUDA、batch=1、推理模式且未启用
 `--packed-attention` 时自动使用 `ragged_cache.py` / `ragged_kernels.py`。
 持久帧保持原有紧凑格式；问题级缓存按各 head 的实际长度加生成预留空间连续存放，
-不按最长 head 补齐。检索选择仍按层共享，token 分区仍逐 KV head 独立。
+不按最长 head 补齐。默认各 head 共享该层选中的帧；开启 `--adaptive-retrieval` 时，各 head 读取各自分到的帧。两种检索方式都支持逐 KV head 的 token 分区。
 
 - 一个恢复 kernel 处理该层全部帧/head/高低分区：反量化、合并时间顺序、
   将存储坐标的 K 旋转到各 head 的逻辑坐标。分区索引本身有序，通过 lower_bound

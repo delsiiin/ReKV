@@ -111,6 +111,16 @@ class SuPrKVEvalTests(unittest.TestCase):
         self.assertEqual(FakeRuntime.instances[0].events.count(('reset',)), 5)
         self.assertEqual(len((self.directory / '1_0.stats.jsonl').read_text().splitlines()), 5)
 
+    def test_adaptive_retrieval_reaches_worker_and_has_separate_results(self):
+        from video_qa.methods.suprkv import SuPrKVMethod
+        method = SuPrKVMethod()
+        default = self.launcher_args()
+        adaptive = self.launcher_args('--adaptive-retrieval')
+        self.assertFalse(make_config(self.worker_args(*method.worker_arguments(default))).adaptive_retrieval)
+        self.assertTrue(make_config(self.worker_args(*method.worker_arguments(adaptive))).adaptive_retrieval)
+        self.assertEqual(method.result_dir(adaptive, 'rvs_ego'),
+                         method.result_dir(default, 'rvs_ego') + '/adaptive_retrieval')
+
     def test_global_limit_before_partition_no_duplicates(self):
         for index in range(2):
             self.run_worker('--max_samples', '3', '--num_chunks', '2', '--chunk_idx', str(index))

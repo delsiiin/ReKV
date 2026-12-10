@@ -7,6 +7,8 @@ from .common import Method, add_option, add_retrieval_arguments, retrieval_size
 
 
 def add_suprkv_arguments(parser):
+    parser.add_argument('--adaptive-retrieval', '--adaptive_retrieval', action='store_true', default=None,
+                        help='Pool historical frame slots across KV heads using a layer-wide top-k over probabilities.')
     parser.add_argument('--offload', '--offload-enabled', '--offload_enabled', dest='offload_enabled',
                         action='store_true', default=None,
                         help='Keep evicted SuPrKV frames on CPU and reload selected KV for retrieval (default: disabled).')
@@ -51,6 +53,7 @@ def config_overrides(args):
                   frame_score_batch_size=getattr(args, 'frame_score_batch_size', None),
                   scoring_scope=getattr(args, 'scoring_scope', None),
                   offload_enabled=getattr(args, 'offload_enabled', None),
+                  adaptive_retrieval=getattr(args, 'adaptive_retrieval', None),
                   summarizer_model_path=getattr(args, 'summarizer_model_path', None),
                   recent_frames=args.recent_frames, group_size=args.group_size,
                   ema_alpha=args.ema_alpha, min_segment_frames=args.min_segment_frames,
@@ -75,7 +78,7 @@ class SuPrKVMethod(Method):
     defaults = dict(retrieve_size=64)
     options = ('retrieve_size', 'model_path', 'summarizer_model_path', 'scoring_strategy', 'compression_granularity', 'device', 'budget_tokens', 'recent_frames',
                'group_size', 'ema_alpha', 'min_segment_frames', 'max_segment_frames', 'frame_score_batch_size', 'scoring_scope',
-               'summary_max_new_tokens', 'max_new_tokens', 'packed_attention', 'offload_enabled')
+               'summary_max_new_tokens', 'max_new_tokens', 'packed_attention', 'offload_enabled', 'adaptive_retrieval')
 
     def add_arguments(self, parser):
         add_retrieval_arguments(parser)
@@ -93,6 +96,8 @@ class SuPrKVMethod(Method):
                      f'{retrieval_size(args)}-{args.sample_fps}/budget_{budget}')
         if getattr(args, 'offload_enabled', False):
             directory += '/offload_cpu'
+        if getattr(args, 'adaptive_retrieval', False):
+            directory += '/adaptive_retrieval'
         if getattr(args, 'compression_granularity', None) == 'head':
             directory += '/compression_head'
         if getattr(args, 'scoring_strategy', None) == 'frame_mean_query':

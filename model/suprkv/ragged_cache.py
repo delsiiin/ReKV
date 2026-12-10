@@ -36,8 +36,8 @@ class RaggedKVCache:
             offsets.append(offsets[-1] + length + reserve)
         key = torch.empty((offsets[-1], dim), dtype=dtype, device=device)
         return cls(key, torch.empty_like(key),
-                   torch.tensor(offsets[:-1], dtype=torch.int64, device=device),
-                   torch.tensor(lengths, dtype=torch.int32, device=device),
+                   torch.tensor(offsets[:-1], dtype=torch.int64, device='cpu').to(device, non_blocking=True),
+                   torch.tensor(lengths, dtype=torch.int32, device='cpu').to(device, non_blocking=True),
                    tuple(offsets), tuple(lengths))
 
     @property
@@ -120,26 +120,21 @@ def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_hea
     sequences = [frames] * heads if frames_by_head is None else frames_by_head
     if len(sequences) != heads:
         raise ValueError('Expected one frame sequence per KV head')
-    lengths = [sink_length] * heads
-    for head, sequence in enumerate(sequences):
-        for frame in sequence:
-            entry = frame.layers[layer]
-            lengths[head] += _range(entry, True, head)[1] + _range(entry, False, head)[1]
-    result = RaggedKVCache.allocate(lengths, dim, dtype, sk.device, reserve)
+    lengths, head_start = [], 0
     descriptors, max_tokens = [], 1
     # Fields: K/KS/KZ/V/VS/VZ, indices/other indices/other count/count,
     # output offset/logical start/source RoPE start/bits/group,
     # K words/groups/V words/groups, dense K and V token/channel strides.
-    for head in range(heads):
+    for head, sequence in enumerate(sequences):
         logical = 0
         if sink_length:
             kp, ks, kz, kt, kd = _payload(sk, head, 0, False)
             vp, vs, vz, vt, vd = _payload(sv, head, 0, False)
             descriptors.append([kp, ks, kz, vp, vs, vz, 0, 0, 0, sink_length,
-                result.host_offsets[head], 0, 0, 0, 1, 0, 0, 0, 0, kt, kd, vt, vd])
+                head_start, 0, 0, 0, 1, 0, 0, 0, 0, kt, kd, vt, vd])
             max_tokens = max(max_tokens, sink_length)
             logical += sink_length
-        for frame in sequences[head]:
+        for frame in sequence:
             entry = frame.layers[layer]
             ranges = [_range(entry, True, head), _range(entry, False, head)]
             for part, high in enumerate((True, False)):
@@ -157,12 +152,15 @@ def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_hea
                 descriptors.append([kp, ks, kz, vp, vs, vz,
                     ids.data_ptr()+start*ids.element_size(),
                     other_ids.data_ptr()+other_start*other_ids.element_size() if other_n else 0,
-                    other_n, n, result.host_offsets[head]+logical, logical, frame.rope_start, bits, group,
+                    other_n, n, head_start+logical, logical, frame.rope_start, bits, group,
                     ((n+7)//8*8)//(16//bits) if packed else 0, (n+group-1)//group,
                     ((dim+7)//8*8)//(16//bits) if packed else 0, (dim+group-1)//group,
                     kt, kd, vt, vd])
                 max_tokens = max(max_tokens, n, other_n)
             logical += ranges[0][1] + ranges[1][1]
+        lengths.append(logical)
+        head_start += logical + reserve
+    result = RaggedKVCache.allocate(lengths, dim, dtype, sk.device, reserve)
     if descriptors:
         from .ragged_kernels import materialize
         materialize(result, descriptors, max_tokens, rope, sk.dtype)

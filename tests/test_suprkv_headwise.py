@@ -1,5 +1,6 @@
 """Independent head masks, compact storage, quantization and ragged GQA decode."""
 from dataclasses import replace
+import importlib.util
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -11,6 +12,7 @@ from model.suprkv.attention import RetrieveLayer, streaming_attention_forward
 from model.suprkv.cache import LayerFrame, StreamingKVCache
 from model.suprkv.packed_attention import HeadwiseRotaryCache, PackedRotaryCache
 from model.suprkv.quantization import CompactPackedKV, PackedKV
+from model.suprkv.ragged_cache import RaggedKVCache
 from model.suprkv.runtime import StreamingConfig
 from model.suprkv.segments import summary_scores, segment_summary_scores, segment_frame_query_scores
 from test_suprkv_rope import reference_rotate
@@ -40,6 +42,90 @@ def reference_attention(q, raw_k, values, rope, window, sink):
 
 
 class HeadwiseTests(unittest.TestCase):
+    @unittest.skipUnless(torch.cuda.is_available() and torch.version.cuda is not None
+                         and importlib.util.find_spec('triton') is not None, 'CUDA and Triton required')
+    def test_adaptive_rotary_inputs_match_fp32_and_respect_candidate_order(self):
+        from model.suprkv.retrieval_kernels import rotate_retrieval_inputs
+        from model.suprkv.rotary import rotate_at
+
+        for dtype, dim, rotary_dim in ((torch.float16, 128, 128), (torch.bfloat16, 96, 48),
+                                       (torch.float32, 32, 16)):
+            rope = RotaryEmbeddingESM(rotary_dim, distance_scale=.7).cuda()
+            q = torch.randn(1, 6, 27, dim, dtype=dtype, device='cuda')
+            keys = torch.randn(19, 2, dim, dtype=dtype, device='cuda')
+            ends = tuple(10002 + 196 * i for i in range(len(keys)))
+            tables = {}
+            for offsets in (ends, ends, ends[::-1]):
+                query, representatives = rotate_retrieval_inputs(q, keys, offsets, rope, tables)
+                expected_q = rotate_at(q.float(), torch.arange(27, device='cuda'), rope)
+                expected_k = rotate_at(keys.float(), -torch.tensor(offsets, device='cuda')[:, None], rope)
+                torch.testing.assert_close(query, expected_q, rtol=0, atol=0)
+                torch.testing.assert_close(representatives, expected_k, rtol=0, atol=0)
+            self.assertEqual(len(tables), 2)
+
+    @torch.inference_mode()
+    def test_adaptive_retrieval_assigns_frames_and_uses_them_for_gqa(self):
+        # Two Q heads in the first GQA group each strongly favor a different
+        # historical frame. Averaging their logits before softmax loses both.
+        for device in (['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']):
+            torch.manual_seed(28)
+            rope = RotaryEmbeddingESM(8).to(device)
+            sink = torch.zeros(2, 2, 16, device=device)
+            cache = StreamingKVCache([(sink, sink)], 10000, 2, recent_frames=1, dtype=sink.dtype)
+            for f, (a, b) in enumerate([(9, -9), (-9, 9), (0, 0), (1, 1), (-3, -3)]):
+                key = torch.randn_like(sink)
+                key[0, :, 8], key[0, :, 9] = 4*a, 4*b
+                key[1, :, 8:10] = 40
+                cache.append_frame(f, [(key, torch.randn_like(key))], rope_start=10+3*f)
+            snapshot = cache.acquire_snapshot(1)
+            q = torch.zeros(1, 4, 2, 16, device=device)
+            q[:, ::2, :, 8], q[:, 1::2, :, 9] = 1, 1
+            cache_rows = [[0, 1, 4], [4]]
+            expected_positions = [[0, 1] + [10+3*f+i for f in row for i in range(2)] for row in cache_rows]
+            dense, hits = snapshot.retrieve_layer(0, q, 2, position_bias=rope, adaptive_retrieval=True)
+            self.assertEqual(hits, (0, 1, 4))
+            self.assertEqual([h.positions.tolist() for h in dense.heads], expected_positions)
+            for h, row in enumerate(cache_rows):
+                values = torch.cat([sink[h]] + [cache.frames[f].layers[0].high_v[h] for f in row])
+                torch.testing.assert_close(dense.heads[h].value[0, 0], values)
+            self.assertEqual(snapshot.retrieve_layer(0, q, 2, position_bias=rope)[2], (3, 4))
+
+            k, v = torch.randn_like(q[:, :2]), torch.randn_like(q[:, :2])
+            for packed in ([False, True] if device == 'cuda' else [False]):
+                hits = set()
+                context = RetrieveLayer(snapshot, 0, 2, hits, adaptive_retrieval=True)
+                actual, past = self.forward(q, k, v, context, rope, 64, packed=packed)
+                self.assertEqual(hits, {0, 1, 4})
+                if device == 'cuda':
+                    if packed:
+                        self.assertTrue(all(isinstance(h, PackedRotaryCache) for h in past.heads))
+                    else:
+                        self.assertIsInstance(past, RaggedKVCache)
+                outputs = []
+                for h, prefix in enumerate(dense.heads):
+                    raw = reference_rotate(prefix.key, -prefix.positions, rope)
+                    values = torch.cat((prefix.value, v[:, h:h+1]), -2)
+                    outputs.append(reference_attention(q[:, 2*h:2*h+2],
+                        torch.cat((raw, k[:, h:h+1]), -2), values, rope, 64, 2))
+                expected = torch.cat(outputs, 1)
+                torch.testing.assert_close(actual, expected, rtol=3e-4, atol=3e-4)
+                prefill, _ = self.forward(q, k, v, past, rope, 64, packed=packed)
+                torch.testing.assert_close(prefill, expected, rtol=3e-4, atol=3e-4)
+
+    def test_adaptive_budget_extremes_and_stable_ties(self):
+        sink = torch.zeros(2, 1, 8)
+        cache = StreamingKVCache([(sink, sink)], 10000, 1, recent_frames=1, dtype=sink.dtype)
+        for f in range(5):
+            cache.append_frame(f, [(sink, sink)], rope_start=1+f)
+        snapshot = cache.acquire_snapshot(1)
+        q = torch.zeros(1, 4, 1, 8)
+        for k, expected in [(1, [[0, 5], [0, 5]]),
+                            (2, [[0, 1, 2, 5], [0, 5]]),
+                            (8, [list(range(6)), list(range(6))])]:
+            with torch.autocast('cpu', dtype=torch.bfloat16):
+                past, _ = snapshot.retrieve_layer(0, q, k, adaptive_retrieval=True)
+            self.assertEqual([h.positions.tolist() for h in past.heads], expected)
+
     def test_default_restores_original_scoring_and_shared_cache_layout(self):
         torch.manual_seed(18)
         query = torch.randn(3, 6, 8)

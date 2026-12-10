@@ -223,7 +223,9 @@ class OffloadCudaTests(unittest.TestCase):
             reference = cache.acquire_snapshot(1)
             cache._enforce_budget()
             archive = cache.offloaded_frames[0]
-            self.assertTrue(all(t.device.type == 'cpu' and t.is_pinned() for t in tensors(archive)))
+            # Dropped partitions have zero-byte indices and no pages to pin.
+            self.assertTrue(all(t.device.type == 'cpu' and (not t.numel() or t.is_pinned())
+                                for t in tensors(archive)))
             cache.release_snapshot(1)
             snapshot = cache.acquire_snapshot(2)
             loaded = []
@@ -235,14 +237,21 @@ class OffloadCudaTests(unittest.TestCase):
             with patch.object(LayerFrame, 'to', record):
                 snapshot.retrieve_layer(0, q, topk=1, headwise=True)
                 self.assertFalse(loaded)
-                actual, ids = snapshot.retrieve_layer(1, q, topk=5, headwise=True)
-            self.assertEqual(len(loaded), 1)
-            self.assertIs(loaded[0], archive.layers[1])
-            expected, expected_ids = reference.retrieve_layer(1, q, topk=5, headwise=True)
-            self.assertEqual(ids, expected_ids)
-            for a, e in zip(actual.heads, expected.heads):
-                torch.testing.assert_close(a.key, e.key, rtol=0, atol=0)
-                torch.testing.assert_close(a.value, e.value, rtol=0, atol=0)
+            # Tied scores allocate 4 historical frames to head 0 and 2 to
+            # head 1. Both select archived frame 0; load its layer only once.
+            for query, k, adaptive in ((q, 5, False), (torch.zeros_like(q), 4, True)):
+                options = dict(topk=k, headwise=True, adaptive_retrieval=adaptive)
+                loaded.clear()
+                with patch.object(LayerFrame, 'to', record):
+                    actual, ids = snapshot.retrieve_layer(1, query, **options)
+                expected, expected_ids = reference.retrieve_layer(1, query, **options)
+                self.assertEqual(len(loaded), 1)
+                self.assertIs(loaded[0], archive.layers[1])
+                self.assertEqual(ids, expected_ids)
+                for a, e in zip(actual.heads, expected.heads):
+                    torch.testing.assert_close(a.key, e.key, rtol=0, atol=0)
+                    torch.testing.assert_close(a.value, e.value, rtol=0, atol=0)
+                    torch.testing.assert_close(a.positions, e.positions, rtol=0, atol=0)
             self.assertNotIn(0, cache.frames)
             cache.audit_accounting()
 

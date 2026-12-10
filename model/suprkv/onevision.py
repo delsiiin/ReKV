@@ -115,10 +115,14 @@ class OneVisionEngine:
         # Video-LLaVA's BOS belongs only to the initial sink prompt.
         return ids[:, 1:] if self.family == 'video_llava' else ids
 
-    def _set_window(self, mode, max_new_tokens=None):
-        limit = self.config.get('max_new_tokens', 256) if max_new_tokens is None else max_new_tokens
-        window = (self.config['recent_frames']*self.frame_tokens if mode == 'encode' else
-                  self.config['topk']*self.frame_tokens+limit+1024)
+    def _set_window(self, mode, max_new_tokens=None, *, qa_prefix_tokens=None):
+        if mode == 'encode':
+            window = self.config['recent_frames'] * self.frame_tokens
+        else:
+            limit = self.config.get('max_new_tokens', 256) if max_new_tokens is None else max_new_tokens
+            if qa_prefix_tokens is None:
+                qa_prefix_tokens = self.config['topk'] * self.frame_tokens + 1024
+            window = qa_prefix_tokens + limit
         for layer in self.decoder.layers:
             layer.self_attn._streaming_n_local = window
 
@@ -353,17 +357,26 @@ class OneVisionEngine:
         """Complete retrieval and generation before allowing further video encoding."""
         began = time.monotonic()
         limit = self.config['max_new_tokens'] if max_new_tokens is None else max_new_tokens
+        adaptive = self.config.get('adaptive_retrieval', False)
+        rotary_tables = {} if adaptive else None
         hits = set()
-        contexts = [RetrieveLayer(snapshot, layer, self.config['topk'], hits, getattr(self, 'profiler', None))
+        contexts = [RetrieveLayer(snapshot, layer, self.config['topk'], hits, getattr(self, 'profiler', None),
+                                  adaptive_retrieval=adaptive, rotary_tables=rotary_tables)
                     for layer in range(len(self.decoder.layers))]
         ids = self._question_ids(question).to(self.device)
-        self._set_window('qa', max_new_tokens=limit)
+        prompt_ids = self._question_ids(question_prompt(self.family, question) if prompt is None else prompt)
+        qa_prefix_tokens = None
+        if adaptive:
+            heads, sink_length, _ = snapshot.sink[0][0].shape
+            recent = len(snapshot.recent_ids)
+            max_frames = min(len(snapshot.frames), recent + heads * (self.config['topk'] - recent))
+            qa_prefix_tokens = sink_length + max_frames * self.frame_tokens + max(ids.shape[-1], prompt_ids.shape[-1])
+        self._set_window('qa', max_new_tokens=limit, qa_prefix_tokens=qa_prefix_tokens)
         with measure(getattr(self, 'profiler', None), 'retrieval'):
             result = self.decoder(input_ids=ids, past_key_values=contexts, use_cache=True, return_dict=True)
         past = result.past_key_values
-        del result, contexts, snapshot
+        del result, contexts, snapshot, rotary_tables
         on_retrieved(hits)
-        prompt_ids = self._question_ids(question_prompt(self.family, question) if prompt is None else prompt)
         output = self.decoder(input_ids=prompt_ids.to(self.device),
                               past_key_values=past, use_cache=True, return_dict=True)
         del past

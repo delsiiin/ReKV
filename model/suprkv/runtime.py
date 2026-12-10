@@ -31,10 +31,13 @@ class StreamingConfig:
     frame_score_batch_size: int = 1
     scoring_scope: str = 'segment'
     offload_enabled: bool = False
+    adaptive_retrieval: bool = False
 
     def __post_init__(self):
         if type(self.offload_enabled) is not bool:
             raise ValueError('offload_enabled must be a boolean')
+        if type(self.adaptive_retrieval) is not bool:
+            raise ValueError('adaptive_retrieval must be a boolean')
         if self.model_family not in ('onevision', 'qwen2_5_vl', 'video_llava'):
             raise ValueError('Unsupported SuPr-KV model_family')
         if self.compression_granularity not in ('layer', 'head'):
