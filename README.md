@@ -278,6 +278,43 @@ task, empty responses are excluded from the denominator and unparseable nonempty
 responses count as incorrect. The overall `odvbench_accuracy` weights the three
 task accuracies by their question counts, following StreamForest's group scorer.
 
+### OVO-Bench
+
+Use `--dataset ovobench` with `rekv`, `suprkv`, `streamkv`, `streamingtom`,
+`livevlm`, `infinipot`, or `native`. Place `ovo_bench_new.json` and the
+unpacked `src_videos/` directory under `data/ovobench/` (for example, concat
+and untar `src_videos.tar.parta*` in `data/ovobench/`). If `src_videos/` is
+absent and pre-chunked clips are unpacked under `data/ovobench/chunked_videos/`,
+workers automatically fall back to evaluating each query's chunked clip.
+
+| Category | Tasks | Queries | Evaluation |
+| --- | --- | ---: | --- |
+| Backward Tracing | `EPM`, `ASI`, `HLD` | 631 | Multiple-choice accuracy (macro average over tasks) |
+| Real-Time Visual Perception | `OCR`, `ACR`, `ATR`, `STU`, `FPD`, `OJR` | 837 | Multiple-choice accuracy (macro average over tasks) |
+| Forward Active Responding | `REC`, `SSR`, `CRR` | 1,567 | Count / Yes-No accuracy (macro average over tasks) |
+
+The release contains 3,035 queries (from 1,640 annotation entries) across 644
+videos. `--max_samples` counts videos and includes every query belonging to each
+selected video. Queries on the same source video are ordered chronologically by
+`realtime` and evaluated incrementally over `[0, ceil(realtime)]` using the
+reference OVO-Bench prompt templates (`BR`, `REC`, `SSR`, `CRR`) and a 16-token
+generation limit.
+
+```bash
+# All cache methods on one GPU
+bash run_methods.sh -- --dataset ovobench --gpus 0 --resume
+
+# Single method on one video, then rescore the saved predictions
+python -m video_qa.run_eval --dataset ovobench --method rekv --max_samples 1 --gpus 0
+python -m video_qa.run_eval --dataset ovobench --method rekv --max_samples 1 --only_eval
+```
+
+`results.csv` stores the video ID, source annotation ID, forward `test_idx`,
+category, task, timestamps, prompt question, ground truth, and raw response.
+`ovobench_metrics.json` reports per-task accuracy, macro-averaged category
+accuracies (`backward`, `realtime`, `forward`), and their average
+`ovobench_accuracy`, matching `OVO-Bench/utils/OVOBenchScore.py`.
+
 ### StreamingBench
 
 The four annotation files under `data/streamingbench/` contain the StreamKV
@@ -371,7 +408,7 @@ gpus=0,1,2,3,4,5,6,7
 # Supported model: llava_ov_0.5b llava_ov_7b llava_ov_72b video_llava_7b qwen2_5_vl_3b qwen2_5_vl_7b qwen2_5_vl_72b
 model=llava_ov_0.5b
 
-# Supported dataset: qaego4d egoschema cgbench mlvu activitynet_qa rvs_ego rvs_movie odvbench
+# Supported dataset: qaego4d egoschema cgbench mlvu activitynet_qa rvs_ego rvs_movie odvbench ovobench
 #                    streamingbench_omni streamingbench_real streamingbench_sqa streamingbench_proactive
 # MLVU has an extremely long video (~9hr). Remove it in the annotation file if your system doesn't have enough RAM.
 dataset=qaego4d

@@ -9,6 +9,7 @@ DATASETS = {
     'rvs_movie': ('data/rvs/movie/movienet_oe.json', 'stream', 'open_ended'),
     'cgbench': ('data/cgbench/full_mc.json', 'offline', 'multiple_choice'),
     'odvbench': ('data/odvbench/ODVbench.json', 'odvbench', 'odvbench'),
+    'ovobench': ('data/ovobench/ovo_bench_new.json', 'ovobench', 'ovobench'),
     **{f'streamingbench_{task}': (f'data/streamingbench/question_{task}_streamkv_online.json',
                                   'stream', 'multiple_choice') for task in ('omni', 'real', 'sqa')},
     'streamingbench_proactive': ('data/streamingbench/question_proactive_streamkv_online.json',

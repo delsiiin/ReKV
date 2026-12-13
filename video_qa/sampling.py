@@ -29,6 +29,9 @@ def load_samples(anno_path, max_samples=0, *, dataset=None):
     if dataset == 'odvbench':
         from video_qa.odvbench import group_videos
         samples = group_videos(samples, Path(anno_path).parent)
+    elif dataset == 'ovobench':
+        from video_qa.ovobench import group_videos
+        samples = group_videos(samples, Path(anno_path).parent)
     return samples[:max_samples] if max_samples else samples
 
 

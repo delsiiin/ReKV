@@ -101,9 +101,10 @@ def evaluate(args, dataset):
                        '--save_dir', save_dir, '--anno_path', anno_path,
                        '--debug', str(args.debug), '--max_samples', str(args.max_samples),
                        '--num_chunks', str(num_chunks), *method.worker_arguments(args)]
+            report_files = {'odvbench': 'odvbench_metrics.json', 'ovobench': 'ovobench_metrics.json'}
             with prediction_run(directory, anno_path, command, num_chunks, resume,
                                 open_ended=scorer == 'open_ended',
-                                report_file='odvbench_metrics.json' if scorer == 'odvbench' else None) as token:
+                                report_file=report_files.get(scorer)) as token:
                 if token is not None:
                     print(f'Writing predictions to {save_dir}/results.csv', flush=True)
                     run_workers(command, devices or worker_gpus(args, num_chunks), token)
@@ -149,6 +150,10 @@ def eval_cgbench(args):
 
 def eval_odvbench(args):
     return evaluate(args, 'odvbench')
+
+
+def eval_ovobench(args):
+    return evaluate(args, 'ovobench')
 
 
 def eval_streamingbench_omni(args):
@@ -206,6 +211,7 @@ def main(argv=None):
         'rvs_movie': eval_rvs_movie,
         'cgbench': eval_cgbench,
         'odvbench': eval_odvbench,
+        'ovobench': eval_ovobench,
         'streamingbench_omni': eval_streamingbench_omni,
         'streamingbench_real': eval_streamingbench_real,
         'streamingbench_sqa': eval_streamingbench_sqa,

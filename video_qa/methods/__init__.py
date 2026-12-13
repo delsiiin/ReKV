@@ -24,7 +24,7 @@ def apply_eval_defaults(args, method, dataset):
     odvbench = dataset == 'odvbench'
     if getattr(args, 'sample_fps', None) is None:
         args.sample_fps = 1.0 if odvbench else method.default_fps_for(dataset)
-    if odvbench and method.name in ('native', 'infinipot'):
+    if dataset in ('odvbench', 'ovobench') and method.name in ('native', 'infinipot'):
         # These runtimes take the generation limit from model configuration.
         limit = getattr(args, 'max_new_tokens', None)
         args.max_new_tokens = 16 if limit is None else min(limit, 16)
