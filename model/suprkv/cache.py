@@ -180,12 +180,25 @@ class LayerFrame:
             key, value = self.high_k.shrink(), self.high_v.shrink()
         return replace(self, high_k=key, high_v=value, bits=key.bits)
 
+    def _high_representative(self):
+        """Mean of surviving unquantized high-score keys per KV head."""
+        if not isinstance(self.high_k, torch.Tensor):
+            return self.representative
+        if self.high_offsets is not None:
+            rows = [self.high_k[a:b].float().mean(0) if b > a else self.representative[h].float()
+                    for h, (a, b) in enumerate(zip(self.high_offsets, self.high_offsets[1:]))]
+            return torch.stack(rows).to(self.dtype).contiguous()
+        if not self.high_k.shape[1]:
+            return self.representative
+        return self.high_k.float().mean(1).to(self.dtype).contiguous()
+
     def drop_low(self):
         if not self.low_indices.numel():
             return self
         return replace(self, low_indices=torch.empty(0, dtype=torch.int32, device=self.high_indices.device),
                        low_k=None, low_v=None,
-                       low_offsets=None if self.low_offsets is None else (0,) * len(self.low_offsets))
+                       low_offsets=None if self.low_offsets is None else (0,) * len(self.low_offsets),
+                       representative=self._high_representative())
 
     def to(self, device, *, pin_memory=False):
         """Move compressed payloads intact, including indices and quantizer metadata.
@@ -292,28 +305,38 @@ class CacheSnapshot:
     # Optional observation of the retrieval forward, before KV materialization.
     on_retrieval: Callable | None = None
 
-    def _history_inputs(self, layer, query, position_bias, *, shift_keys=False, rotary_tables=None):
+    def _gather_representatives(self, layer, frames, device):
+        """Transfer retrieval vectors in one batch per storage device."""
+        groups = {}
+        for frame in frames:
+            groups.setdefault(frame.layers[layer].representative.device, []).append(frame)
+        ordered = [groups[d] for d in sorted(groups, key=str)]
+        parts = [torch.stack([f.layers[layer].representative for f in group]).to(device)
+                 for group in ordered]
+        return [f for group in ordered for f in group], (parts[0] if len(parts) == 1 else torch.cat(parts))
+
+    def _history_inputs(self, layer, query, position_bias, *, shift_keys=False, include_recent=False,
+                        mean_query=True, rotary_tables=None):
         protected = set(self.recent_ids)
         available = [f for f in self.frames if f.frame_id not in protected]
         if query.device != self.sink[layer][0].device:
             raise ValueError('Query and resident cache must be on the same device')
         if not available:
             return available, None, None, None
-        # Transfer retrieval vectors in one batch per storage device.
-        groups = {}
-        for frame in available:
-            groups.setdefault(frame.layers[layer].representative.device, []).append(frame)
-        ordered = [groups[d] for d in sorted(groups, key=str)]
-        parts = [torch.stack([f.layers[layer].representative for f in group]).to(query.device)
-                 for group in ordered]
-        available = [f for group in ordered for f in group]
-        keys = parts[0] if len(parts) == 1 else torch.cat(parts)
+        available, keys = self._gather_representatives(layer, available, query.device)
+        frames = available
+        if include_recent:
+            recent = [f for f in self.frames if f.frame_id in protected]
+            if recent:
+                recent, recent_keys = self._gather_representatives(layer, recent, query.device)
+                keys = torch.cat((keys, recent_keys), 0)
+                frames = available + recent
         if query.shape[1] % keys.shape[1]:
             raise ValueError('Invalid GQA heads')
         q = query.detach()
         offsets = None
         if position_bias is not None:
-            ends = tuple(f.rope_start + f.token_count for f in available)
+            ends = tuple(f.rope_start + f.token_count for f in frames)
             if shift_keys and _fused_retrieval_rotary_supported(q, keys, position_bias):
                 from .retrieval_kernels import rotate_retrieval_inputs
                 q, keys = rotate_retrieval_inputs(q, keys, ends, position_bias, rotary_tables)
@@ -322,7 +345,8 @@ class CacheSnapshot:
                 q = rotate_at(q.float(), torch.arange(q.shape[-2], device=q.device), position_bias)
                 if shift_keys:
                     keys = rotate_at(keys.float(), -offsets[:, None], position_bias)
-        return available, keys.float(), q.float().mean(-2, keepdim=True), offsets
+        q = q.float().mean(-2, keepdim=True) if mean_query else q.float()
+        return (available, keys.float(), q, frames if include_recent else offsets)
 
     def rank_history(self, layer, query, position_bias, *, per_head=False):
         """Rank historical candidates; optionally expose unscaled Q-head logits."""
@@ -337,14 +361,69 @@ class CacheSnapshot:
         ranking = products.sum((1, 2)).argsort(descending=True, stable=True).tolist()
         return available, ranking, products.sum(-1).T if per_head else None
 
-    def _adaptive_history(self, layer, query, position_bias, slots, rotary_tables):
+    def history_probabilities(self, layer, query, position_bias, *, question_key=None, rotary_tables=None):
+        """Full-prompt softmax over [history, recent, sink, causal question], sliced to history.
+
+        Frame representatives stand for `token_count` tokens (`+log(token_count)`) so
+        historical/recent frames compete with individual sink and question tokens on the
+        same token-level scale. Returns `(available, probabilities[Hkv, F_hist], hist_logits[Hq, F_hist])`.
+        """
+        heads = self.sink[layer][0].shape[0]
+        available, frame_keys, q, frames = self._history_inputs(
+            layer, query, position_bias, shift_keys=True, include_recent=True,
+            mean_query=False, rotary_tables=rotary_tables)
+        if not available:
+            return (available,
+                    query.new_empty((heads, 0), dtype=torch.float32),
+                    query.new_empty((query.shape[1], 0), dtype=torch.float32))
+        if query.shape[0] != 1:
+            raise ValueError('Adaptive retrieval requires batch size 1')
+        hist_count = len(available)
+        frame_count, _, dim = frame_keys.shape
+        nq = q.shape[-2]
+        group = query.shape[1] // heads
+        device = query.device
+        with torch.autocast(device_type=device.type, enabled=False):
+            key_parts = [frame_keys.permute(1, 2, 0)]
+            sink_k = self.sink[layer][0]
+            if sink_k.shape[1]:
+                sk = sink_k.float()
+                if position_bias is not None:
+                    prefix_length = sink_k.shape[1] + sum(max(1, f.token_count) for f in self.frames)
+                    sk = rotate_at(sk, torch.tensor(-prefix_length, dtype=torch.int64, device=device), position_bias)
+                key_parts.append(sk.transpose(1, 2))
+            has_question = question_key is not None
+            if has_question:
+                if (question_key.ndim != 4 or question_key.shape != (1, heads, nq, dim)
+                        or question_key.device != device):
+                    raise ValueError('question_key must match [1, kv_heads, query_len, head_dim] on query device')
+                qk = question_key.detach().float()
+                if position_bias is not None:
+                    qk = rotate_at(qk, torch.arange(nq, device=device), position_bias)
+                key_parts.append(qk[0].transpose(1, 2))
+            all_keys = key_parts[0] if len(key_parts) == 1 else torch.cat(key_parts, dim=-1)
+            raw = torch.bmm(q[0].reshape(heads, group * nq, dim), all_keys).view(heads, group, nq, -1)
+            hist_logits = raw[..., :hist_count].mean(2).flatten(0, 1)
+            scores = raw / math.sqrt(dim)
+            counts = [max(1, f.token_count) for f in frames]
+            if len(set(counts)) == 1:
+                if counts[0] > 1:
+                    scores[..., :frame_count] += math.log(counts[0])
+            else:
+                log_counts = torch.tensor([math.log(c) for c in counts], dtype=torch.float32, device=device)
+                scores[..., :frame_count] += log_counts
+            if has_question and nq > 1:
+                future = torch.triu(torch.ones((nq, nq), dtype=torch.bool, device=device), diagonal=1)
+                scores[..., -nq:].masked_fill_(future, float('-inf'))
+            probabilities = scores.softmax(-1)[..., :hist_count].mean((1, 2))
+        return available, probabilities, hist_logits
+
+    def _adaptive_history(self, layer, query, position_bias, slots, rotary_tables, question_key=None):
         """Select from the flattened KV-head × history probability matrix on device."""
-        available, keys, q, _ = self._history_inputs(layer, query, position_bias, shift_keys=True,
-                                                     rotary_tables=rotary_tables)
-        frames, heads, dim = keys.shape
-        with torch.autocast(device_type=query.device.type, enabled=False):
-            logits = torch.bmm(q.reshape(heads, -1, dim), keys.permute(1, 2, 0))
-        probabilities = (logits / math.sqrt(dim)).softmax(-1).mean(1).flatten()
+        available, prob_matrix, head_scores = self.history_probabilities(
+            layer, query, position_bias, question_key=question_key, rotary_tables=rotary_tables)
+        heads, frames = prob_matrix.shape
+        probabilities = prob_matrix.contiguous().flatten()
         # Nonnegative FP32 bit patterns preserve order. Use the flat index as a
         # secondary key so ties match a stable head-major sort with one topk.
         indices = torch.arange(probabilities.numel(), device=query.device)
@@ -354,9 +433,9 @@ class CacheSnapshot:
         for index in winners:
             head, frame = divmod(index, frames)
             rows[head].append(available[frame])
-        return rows, available, logits.flatten(0, 1)
+        return rows, available, head_scores
 
-    def _select_frames(self, layer, query, topk, position_bias, adaptive, rotary_tables=None):
+    def _select_frames(self, layer, query, topk, position_bias, adaptive, rotary_tables=None, question_key=None):
         protected = set(self.recent_ids)
         recent = [f for f in self.frames if f.frame_id in protected]
         k = topk - len(protected)
@@ -370,7 +449,8 @@ class CacheSnapshot:
         ids_by_head = None
         if adaptive and 0 < k < history_count:
             heads = self.sink[layer][0].shape[0]
-            rows, available, head_scores = self._adaptive_history(layer, query, position_bias, heads * k, rotary_tables)
+            rows, available, head_scores = self._adaptive_history(
+                layer, query, position_bias, heads * k, rotary_tables, question_key=question_key)
             unique = {f.frame_id: f for f in recent}
             ids_by_head = []
             for row in rows:
@@ -388,7 +468,7 @@ class CacheSnapshot:
 
     def retrieve_layer(self, layer, query, topk=64, profiler=None, *,
                        position_bias=None, with_rope_positions=False, packed=False, headwise=False,
-                       batched=False, adaptive_retrieval=False, rotary_tables=None):
+                       batched=False, adaptive_retrieval=False, rotary_tables=None, question_key=None):
         """Select frames, optionally pooling the historical budget across heads.
 
         Headwise and adaptive retrieval return the per-head KV cache and the
@@ -399,7 +479,8 @@ class CacheSnapshot:
         device = query.device
         if device != self.sink[layer][0].device:
             raise ValueError('Query and resident cache must be on the same device')
-        selected, ids_by_head = self._select_frames(layer, query, topk, position_bias, adaptive_retrieval, rotary_tables)
+        selected, ids_by_head = self._select_frames(
+            layer, query, topk, position_bias, adaptive_retrieval, rotary_tables, question_key=question_key)
         headwise = headwise or adaptive_retrieval
         with measure(profiler, 'cache_materialization'):
             # Only selected frames and this decoder layer are loaded. The CPU

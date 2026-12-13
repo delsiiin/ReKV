@@ -134,7 +134,7 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                         and 0 < position_bias.inv_freq.numel()*2 <= dim_head,
                 adaptive_retrieval=past_key_value.adaptive_retrieval,
                 **({'rotary_tables': past_key_value.rotary_tables} if past_key_value.rotary_tables is not None else {}),
-                **({'question_key': k} if past_key_value.observe_headwise else {}))
+                **({'question_key': k} if past_key_value.adaptive_retrieval or past_key_value.observe_headwise else {}))
             past_key_value.hits.update(ids)
         if isinstance(headwise_past, RaggedKVCache):
             if ragged_supported(q) and headwise_past.max_length + length <= window:

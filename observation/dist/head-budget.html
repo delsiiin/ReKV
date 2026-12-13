@@ -60,7 +60,7 @@ function render(){
  for(const s of r.swaps){const p=document.createElement('p');p.textContent=directions[s.direction]+'　KV '+s.donor+' → KV '+s.recipient+'　预测检索概率变化 '+s.predicted_mass_gain.toFixed(4)+'　实测正确选项分差变化 '+(s.margin-d.answers.equal[2]).toFixed(4);el('swapDetail').append(p);}
 }
 const run=data.run,k=data.summary.coverage.historical_k;
-el('protocol').textContent=run.dataset+' · '+run.model+' · '+run.calibration+' 个校准视频，'+run.videos+' 个独立评估视频。每秒 '+run.fps+' 帧，每个 head 保留 '+run.config.recent_frames+' 个近期帧；历史名额平均为每 head '+k+' 帧。先在每个 Q head 的历史帧轴做缩放点积 softmax，再在对应的 GQA 组内求平均。';
+el('protocol').textContent=run.dataset+' · '+run.model+' · '+run.calibration+' 个校准视频，'+run.videos+' 个独立评估视频。每秒 '+run.fps+' 帧，每个 head 保留 '+run.config.recent_frames+' 个近期帧；历史名额平均为每 head '+k+' 帧。先在每个 Q head 和问题 token 上对完整 prompt（历史帧、近期帧、sink 与因果问题 token，帧代表项按 token 数加权）做缩放点积 softmax，再切出历史帧列并沿问题 token 与 GQA 组求平均。';
 function showRetained(retained){
 el('retained').textContent='在同一次全历史前向中固定问题表示，以相同名额重排。合计各 head 的历史注意力后，每层平均保留比例为：逐头等额 '+(100*retained.equal).toFixed(1)+'%，动态配额 '+(100*retained.adaptive).toFixed(1)+'%，按真实注意力选择的离线上界 '+(100*retained.oracle).toFixed(1)+'%。该上界仅针对注意力覆盖。';
 }

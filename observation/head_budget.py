@@ -29,12 +29,29 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = ROOT / 'results/head_budget_observation'
 
 
-def head_probabilities(logits, heads, dim):
-    """Each Q head normalizes over historical frames before GQA pooling."""
-    if logits.ndim != 2 or logits.shape[0] % heads or not logits.shape[1]:
-        raise ValueError('Expected grouped Q heads and nonempty historical candidates')
-    probabilities = (logits.float() / math.sqrt(dim)).softmax(dim=-1)
-    return probabilities.reshape(heads, -1, logits.shape[1]).mean(1).cpu().numpy()
+def head_probabilities(logits, heads, dim, *, history_count=None, causal_question=0):
+    """Full-prompt softmax per Q head (optionally per query token), sliced to history and GQA-averaged."""
+    if logits.ndim not in (2, 3) or logits.shape[0] % heads or not logits.shape[-1]:
+        raise ValueError('Expected grouped Q heads and nonempty prompt candidates')
+    total = logits.shape[-1]
+    hist = total if history_count is None else history_count
+    if not 0 < hist <= total:
+        raise ValueError('history_count must be between 1 and total candidates')
+    if causal_question < 0 or causal_question > total - hist:
+        raise ValueError('Invalid causal_question count')
+    scores = logits.float() / math.sqrt(dim)
+    if scores.ndim == 2:
+        scores = scores.unsqueeze(1)
+    if causal_question:
+        nq = scores.shape[1]
+        if causal_question != nq:
+            raise ValueError('causal_question must match the query length')
+        if nq > 1:
+            future = torch.triu(torch.ones((nq, nq), dtype=torch.bool, device=scores.device), diagonal=1)
+            scores = scores.clone()
+            scores[..., -nq:].masked_fill_(future, float('-inf'))
+    probabilities = scores.softmax(dim=-1)[..., :hist]
+    return probabilities.reshape(heads, -1, scores.shape[1], hist).mean((1, 2)).cpu().numpy()
 
 
 def allocations(prob, k):
@@ -108,12 +125,16 @@ class RetrievalProbe:
 
     def retrieve_layer(self, layer, query, topk, profiler, *, position_bias, batched=False, question_key=None, **kwargs):
         self.batched[layer] = batched
-        available, native_order, logits = self.snapshot.rank_history(layer, query, position_bias, per_head=True)
+        available, native_order, _ = self.snapshot.rank_history(layer, query, position_bias, per_head=False)
+        prob_available, prob_tensor, _ = self.snapshot.history_probabilities(
+            layer, query, position_bias, question_key=question_key)
+        if [f.frame_id for f in prob_available] != [f.frame_id for f in available]:
+            raise ValueError('History ordering mismatch between native ranking and probability scoring')
         candidates = [f.frame_id for f in available]
         recent = self.snapshot.recent_ids
         heads = self.snapshot.sink[layer][0].shape[0]
         k = min(topk-len(recent), len(candidates))
-        prob = head_probabilities(logits, heads, query.shape[-1]) if candidates else np.empty((heads, 0))
+        prob = prob_tensor.cpu().numpy()
         orders = np.argsort(-prob, axis=1, kind='stable')
         quotas = np.full(heads, k)
         if self.policy == 'native':
@@ -370,7 +391,9 @@ def main():
                                     scoring_strategy='frame_mean_query', compression_granularity='head',
                                     scoring_scope='frame', frame_score_batch_size=8))
     args.output.mkdir(parents=True, exist_ok=True)
-    code_hash = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+    code_hash = hashlib.sha256(
+        Path(__file__).read_bytes() + (ROOT / 'model/suprkv/cache.py').read_bytes()
+    ).hexdigest()
     manifest = dict(model=args.model, checkpoint=path.name, config={**config, 'model_path': path.name},
                     dtype='float16', option_readout='float32', greedy_readout='float16', dataset='EgoSchema labelled subset', seed=args.seed, fps=args.fps,
                     layers=args.layers, swap=args.swap, calibration=args.calibration, videos=args.videos,

@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from observation.head_budget import head_probabilities, allocations, fixed_allocation, reference_curves
+from observation.head_budget import RetrievalProbe, head_probabilities, allocations, fixed_allocation, reference_curves
 from model.rekv.attention.rope import RotaryEmbeddingESM
 from model.suprkv.cache import StreamingKVCache
 from model.suprkv.ragged_cache import from_frames
@@ -22,6 +22,34 @@ class HeadBudgetTests(unittest.TestCase):
         shifted = np.array([[.6, .2, .2], [.4, .3, .3]])
         np.testing.assert_array_equal(allocations(shifted, 1), [1, 1])
         np.testing.assert_array_equal(fixed_allocation([.9, .1], 4, 3), [3, 1])
+
+    def test_full_prompt_softmax_matches_production_and_uniform_reference(self):
+        # Verify 3D full-prompt softmax slicing with causal question masking.
+        prompt_logits = torch.zeros(4, 2, 6)  # 2 hist + 1 recent + 1 sink + 2 causal question
+        prompt_logits[2:, :, 3] = 40.0  # Sink dominates KV head 1
+        probs = head_probabilities(prompt_logits, 2, 4, history_count=2, causal_question=2)
+        np.testing.assert_allclose(probs[0], [(1/5 + 1/6) / 2] * 2, atol=1e-6)
+        self.assertLess(probs[1].sum(), 1e-6)
+        np.testing.assert_array_equal(allocations(probs, 1), [2, 0])
+
+        # Verify RetrievalProbe uses the exact same full-prompt probabilities as CacheSnapshot.
+        rope = RotaryEmbeddingESM(4)
+        sink = torch.zeros(2, 1, 8)
+        sink[1, 0, 4] = 40.0
+        cache = StreamingKVCache([(sink, sink)], 10000, 1, recent_frames=1, dtype=torch.float32)
+        for i in range(4):
+            cache.append_frame(i, [(torch.zeros(2, 1, 8), torch.zeros(2, 1, 8))], rope_start=1 + i)
+        snapshot = cache.acquire_snapshot(1)
+        q = torch.zeros(1, 4, 2, 8)
+        q[:, :, :, 4] = 1.0
+        qk = torch.zeros(1, 2, 2, 8)
+        probe = RetrievalProbe(snapshot, 'adaptive')
+        probe.retrieve_layer(0, q, topk=2, profiler=None, position_bias=rope, batched=False, question_key=qk)
+        _, prod_probs, _ = snapshot.history_probabilities(0, q, rope, question_key=qk)
+        np.testing.assert_allclose(probe.layers[0]['prob'], prod_probs.numpy(), rtol=0, atol=0)
+        self.assertEqual(probe.layers[0]['history_quotas'], [2, 0])
+        # Head 0 has zero logits everywhere -> matches uniform reference history_mass: 3*(1/6 + 1/7)/2.
+        self.assertAlmostEqual(float(probe.layers[0]['prob'][0].sum()), 3 * (1/6 + 1/7) / 2, places=6)
 
     def test_reference_mask_includes_sink_recent_and_causal_question(self):
         # Zero Q gives uniform weights over visible tokens. Query positions see

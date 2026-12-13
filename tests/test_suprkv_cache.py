@@ -326,7 +326,11 @@ class CacheTests(unittest.TestCase):
                         self.assertIsNone(layer.low_k)
                         self.assertIsNone(layer.low_v)
                         torch.testing.assert_close(layer.high_indices, before.high_indices)
-                        torch.testing.assert_close(layer.representative, before.representative, rtol=0, atol=0)
+                        expected_rep = torch.stack([
+                            before.high_k[a:b].float().mean(0)
+                            for a, b in zip(before.high_offsets, before.high_offsets[1:])
+                        ]).to(before.dtype)
+                        torch.testing.assert_close(layer.representative, expected_rep, rtol=0, atol=0)
                         for head in range(layer.heads):
                             key, value, indices = layer.materialize_head(head)
                             torch.testing.assert_close(key, layer.high_k.head(head).dequantize())
@@ -428,6 +432,38 @@ class CacheTests(unittest.TestCase):
         torch.testing.assert_close(k, expected_key[:, [0, 2]], rtol=0, atol=0)
         torch.testing.assert_close(v, value[:, [0, 2]].half(), rtol=0, atol=0)
         self.assertIs(pruned.drop_low(), pruned)
+
+    def test_drop_low_updates_representative_from_unquantized_high_tokens(self):
+        # Uncompressed / pre-pruning frames keep full-frame mean; dropping low-score
+        # tokens updates representative from unquantized surviving high_k (per head in
+        # head mode), and subsequent quantization preserves that unquantized mean.
+        key = torch.tensor([
+            [[10., 0., 0., 0.], [20., 0., 0., 0.], [-100., 0., 0., 0.], [-200., 0., 0., 0.]],
+            [[-50., 0., 0., 0.], [30., 0., 0., 0.], [50., 0., 0., 0.], [70., 0., 0., 0.]],
+        ], dtype=torch.float32)
+        value = torch.zeros_like(key)
+        full_mean = key.mean(1)
+
+        # Layer granularity: shared mask keeps tokens [0, 1].
+        layer_entry = LayerFrame.full(key, value, torch.float32)
+        torch.testing.assert_close(layer_entry.representative, full_mean)
+        classified = layer_entry.classify_scores(torch.tensor([5., 5., -5., -5.]))
+        torch.testing.assert_close(classified.representative, full_mean)
+        pruned = classified.drop_low()
+        expected_layer = key[:, :2].mean(1)
+        torch.testing.assert_close(pruned.representative, expected_layer)
+        quantized = pruned.shrink(8).shrink(8)
+        torch.testing.assert_close(quantized.representative, expected_layer, rtol=0, atol=0)
+
+        # Head granularity: head 0 keeps [0, 1], head 1 keeps [1, 2, 3].
+        head_entry = LayerFrame.full(key, value, torch.float32)
+        classified_h = head_entry.classify_scores(torch.tensor([[5., 5., -5., -5.], [-5., 5., 5., 5.]]))
+        torch.testing.assert_close(classified_h.representative, full_mean)
+        pruned_h = classified_h.drop_low()
+        expected_head = torch.stack([key[0, :2].mean(0), key[1, 1:].mean(0)])
+        torch.testing.assert_close(pruned_h.representative, expected_head)
+        quantized_h = pruned_h.shrink(8).shrink(8)
+        torch.testing.assert_close(quantized_h.representative, expected_head, rtol=0, atol=0)
 
     def test_lfu_then_insertion_order_and_snapshot_is_immutable(self):
         cache, _ = make_cache()

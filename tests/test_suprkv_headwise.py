@@ -82,7 +82,8 @@ class HeadwiseTests(unittest.TestCase):
             q[:, ::2, :, 8], q[:, 1::2, :, 9] = 1, 1
             cache_rows = [[0, 1, 4], [4]]
             expected_positions = [[0, 1] + [10+3*f+i for f in row for i in range(2)] for row in cache_rows]
-            dense, hits = snapshot.retrieve_layer(0, q, 2, position_bias=rope, adaptive_retrieval=True)
+            k, v = torch.randn_like(q[:, :2]), torch.randn_like(q[:, :2])
+            dense, hits = snapshot.retrieve_layer(0, q, 2, position_bias=rope, adaptive_retrieval=True, question_key=k)
             self.assertEqual(hits, (0, 1, 4))
             self.assertEqual([h.positions.tolist() for h in dense.heads], expected_positions)
             for h, row in enumerate(cache_rows):
@@ -90,7 +91,6 @@ class HeadwiseTests(unittest.TestCase):
                 torch.testing.assert_close(dense.heads[h].value[0, 0], values)
             self.assertEqual(snapshot.retrieve_layer(0, q, 2, position_bias=rope)[2], (3, 4))
 
-            k, v = torch.randn_like(q[:, :2]), torch.randn_like(q[:, :2])
             for packed in ([False, True] if device == 'cuda' else [False]):
                 hits = set()
                 context = RetrieveLayer(snapshot, 0, 2, hits, adaptive_retrieval=True)
@@ -125,6 +125,72 @@ class HeadwiseTests(unittest.TestCase):
             with torch.autocast('cpu', dtype=torch.bfloat16):
                 past, _ = snapshot.retrieve_layer(0, q, k, adaptive_retrieval=True)
             self.assertEqual([h.positions.tolist() for h in past.heads], expected)
+
+    @torch.inference_mode()
+    def test_adaptive_competitive_denominator_suppresses_sink_recent_and_question_heads(self):
+        # Head 0 genuinely attends to historical frames (one sharp frame plus three
+        # moderate secondary frames). Head 1 has uniform history keys, which would
+        # sum to 1 under history-only softmax and steal slots from Head 0 when a
+        # competitor (sink, recent, or causal question) dominates Head 1 instead.
+        for device in (['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']):
+            rope = RotaryEmbeddingESM(8).to(device)
+            for competitor in ('sink', 'recent', 'question'):
+                sink = torch.zeros(2, 2, 16, device=device)
+                if competitor == 'sink':
+                    sink[1, 0, 8] = 60.0
+                cache = StreamingKVCache([(sink, sink)], 10000, 4, recent_frames=1, dtype=sink.dtype)
+                # 4 historical frames (0..3) + 1 recent frame (4); dims 8..15 are unrotated.
+                hist_scores = [24.0, 4.0, 4.0, 4.0]
+                for f, score in enumerate(hist_scores):
+                    key = torch.zeros(2, 4, 16, device=device)
+                    key[0, :, 8] = score
+                    cache.append_frame(f, [(key, key)], rope_start=2 + 4 * f)
+                recent_key = torch.zeros(2, 4, 16, device=device)
+                if competitor == 'recent':
+                    recent_key[1, :, 8] = 60.0
+                cache.append_frame(4, [(recent_key, recent_key)], rope_start=2 + 16)
+                snapshot = cache.acquire_snapshot(1)
+                q = torch.zeros(1, 4, 2, 16, device=device)
+                q[:, :, :, 8] = 1.0
+                qk = torch.zeros(1, 2, 2, 16, device=device)
+                if competitor == 'question':
+                    qk[:, 1, 0, 8] = 60.0
+                    qk[:, 1, 1, 8] = 60.0
+                _, probs, _ = snapshot.history_probabilities(0, q, rope, question_key=qk)
+                # Head 1's historical mass is suppressed close to zero by the competitor.
+                self.assertGreater(float(probs[0].sum()), 0.9)
+                self.assertLess(float(probs[1].sum()), 1e-3)
+                # Budget k = 2 historical per head -> 4 total historical slots; Head 0 gets all 4.
+                past, hits = snapshot.retrieve_layer(0, q, 3, position_bias=rope,
+                                                     adaptive_retrieval=True, question_key=qk)
+                self.assertEqual(hits, (0, 1, 2, 3, 4))
+                self.assertEqual([h.key.shape[-2] for h in past.heads], [2 + 5 * 4, 2 + 1 * 4])
+
+                # Also check end-to-end RetrieveLayer passes question_key=k into adaptive retrieval.
+                hits_set = set()
+                context = RetrieveLayer(snapshot, 0, 3, hits_set, adaptive_retrieval=True)
+                _, retrieved = self.forward(q, qk, torch.zeros_like(qk), context, rope, 128)
+                self.assertEqual(hits_set, {0, 1, 2, 3, 4})
+                lengths = retrieved.host_lengths if isinstance(retrieved, RaggedKVCache) else tuple(
+                    h.key.shape[-2] for h in retrieved.heads)
+                self.assertEqual(lengths, (2 + 5 * 4, 2 + 1 * 4))
+
+            # Causal masking check: a massive question key only at token 1 must not
+            # suppress token 0's historical probability.
+            sink = torch.zeros(1, 1, 16, device=device)
+            cache = StreamingKVCache([(sink, sink)], 10000, 1, recent_frames=1, dtype=sink.dtype)
+            for f in range(3):
+                cache.append_frame(f, [(torch.zeros(1, 1, 16, device=device),
+                                        torch.zeros(1, 1, 16, device=device))], rope_start=1 + f)
+            snapshot = cache.acquire_snapshot(1)
+            q = torch.zeros(1, 2, 2, 16, device=device)
+            q[:, :, :, 8] = 1.0
+            qk = torch.zeros(1, 1, 2, 16, device=device)
+            qk[:, 0, 1, 8] = 80.0
+            _, probs, _ = snapshot.history_probabilities(0, q, rope, question_key=qk)
+            # Token 0 sees 1 sink + 2 hist + 1 recent + 1 q0 (all logit 0) -> 1/5 per hist frame.
+            # Token 1 is dominated by q1 (logit 20) -> ~0 per hist frame.
+            torch.testing.assert_close(probs, torch.full((1, 2), 0.1, device=device), rtol=1e-4, atol=1e-4)
 
     def test_default_restores_original_scoring_and_shared_cache_layout(self):
         torch.manual_seed(18)
