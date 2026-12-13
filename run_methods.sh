@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # 默认执行顺序：可删除不需要的方法，或调整顺序。
-default_methods=(rekv suprkv streamkv infinipot)
+default_methods=(rekv suprkv streamkv infinipot streamingtom livevlm)
 
 # 各方法独立配置。可分别修改 GPU、模型、数据集及方法专属参数。
 # --max_samples 0 表示全量评估；每个 worker 使用一张 GPU。
@@ -12,7 +12,7 @@ rekv_args=(
     --num_chunks 1
     --max_samples 0
     --model llava_ov_7b
-    --dataset streamingbench_real
+    --dataset egoschema
     --sample_fps 0.5
     --n_local 15000
     --retrieve_size 64
@@ -23,7 +23,7 @@ suprkv_args=(
     --num_chunks 1
     --max_samples 0
     --model llava_ov_7b
-    --dataset streamingbench_real
+    --dataset egoschema
     --sample_fps 0.5
     --retrieve_size 64
     --budget_tokens 8192
@@ -41,7 +41,7 @@ suprkv_args=(
 streamkv_args=(
     --gpus "${CUDA_VISIBLE_DEVICES:-1}"
     --model llava_ov_7b
-    --dataset streamingbench_real
+    --dataset egoschema
     --num_chunks 1
     --sample_fps 0.5
     --segment_mode semantic
@@ -59,10 +59,33 @@ streamkv_args=(
     --max_samples 0
 )
 
+streamingtom_args=(
+    --gpus "${CUDA_VISIBLE_DEVICES:-1}"
+    --model llava_ov_7b
+    --dataset egoschema
+    --num_chunks 1
+    --max_samples 0
+)
+
+livevlm_args=(
+    --gpus "${CUDA_VISIBLE_DEVICES:-1}"
+    --model llava_ov_7b
+    --dataset egoschema
+    --num_chunks 1
+    --sample_fps 0.5
+    --clip_frame_num 32
+    --cache_size 12000
+    --recent_frames 2
+    --scatter_ratio 0.5
+    --chunk_size 16
+    --retr_ratio 0.4
+    --max_samples 0
+)
+
 infinipot_args=(
     --gpus "${CUDA_VISIBLE_DEVICES:-1}"
     --model llava_ov_7b
-    --dataset streamingbench_real
+    --dataset egoschema
     --num_chunks 1
     --sample_fps 2
     --block_size 41
@@ -78,7 +101,7 @@ usage() {
     cat <<'EOF'
 用法: bash run_methods.sh [--dry-run] [方法 ...] [-- 评估参数 ...]
 
-方法: rekv suprkv streamkv infinipot
+方法: rekv suprkv streamkv infinipot streamingtom livevlm
 不指定方法时，按照脚本顶部 default_methods 的顺序执行。
 各方法的参数在对应的 *_args 数组中独立设置。
 -- 后的参数覆盖本次所有选中方法的配置。
@@ -99,7 +122,7 @@ while (($#)); do
         --dry-run) dry_run=true ;;
         -h|--help) usage; exit 0 ;;
         --) shift; break ;;
-        rekv|suprkv|streamkv|infinipot) methods+=("$1") ;;
+        rekv|suprkv|streamkv|infinipot|streamingtom|livevlm) methods+=("$1") ;;
         *) printf '未知方法或选项: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
     shift
@@ -111,7 +134,7 @@ fi
 # 在启动任何评估之前检查完整方法列表。
 for method in "${methods[@]}"; do
     case "$method" in
-        rekv|suprkv|streamkv|infinipot) ;;
+        rekv|suprkv|streamkv|infinipot|streamingtom|livevlm) ;;
         *) printf '未知方法: %s\n' "$method" >&2; exit 2 ;;
     esac
 done
@@ -125,6 +148,8 @@ for method in "${methods[@]}"; do
         rekv) args=("${rekv_args[@]}") ;;
         suprkv) args=("${suprkv_args[@]}") ;;
         streamkv) args=("${streamkv_args[@]}") ;;
+        streamingtom) args=("${streamingtom_args[@]}") ;;
+        livevlm) args=("${livevlm_args[@]}") ;;
         infinipot) args=("${infinipot_args[@]}") ;;
     esac
     command=(python -m video_qa.run_eval --method "$method" "${args[@]}" "$@")
