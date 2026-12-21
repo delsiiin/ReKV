@@ -96,10 +96,16 @@ class QwenSupportTests(unittest.TestCase):
         expected = frame_features(model, model.processor, self.frames)
         with tempfile.TemporaryDirectory() as path:
             model.save_pretrained(path)
+            # Standalone generation_config.json (without _from_model_config=True) matches Qwen2.5-VL.
+            with open(f'{path}/generation_config.json', 'w', encoding='utf-8') as handle:
+                handle.write('{"do_sample": true, "eos_token_id": 63}\n')
+            tensor_options = dict(options, init_prompt_ids=torch.tensor([[1, 2, 3]]))
             restored, info = Qwen2_5_VL_ReKV.from_pretrained(
-                path, local_files_only=True, output_loading_info=True, **options)
+                path, local_files_only=True, output_loading_info=True, **tensor_options)
             self.assertFalse(info['missing_keys'])
             self.assertFalse(info['unexpected_keys'])
+            self.assertFalse(hasattr(restored.generation_config, 'init_prompt_ids'))
+            self.assertFalse(hasattr(restored.generation_config, 'processor'))
             torch.testing.assert_close(frame_features(restored, restored.processor, self.frames), expected)
         # A caller's 64-frame chunk must be split before exceeding the local window.
         with patch.object(model, '_encode_video_chunk') as encode, \

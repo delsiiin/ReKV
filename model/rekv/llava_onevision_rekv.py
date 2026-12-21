@@ -9,9 +9,13 @@ from model.rekv.abstract_rekv import Abstract_ReKV
 
 
 class LlavaOneVision_ReKV(LlavaOnevisionForConditionalGeneration, Abstract_ReKV):
-    def __init__(self, config, processor, n_frame_tokens, init_prompt_ids, n_local, topk, chunk_size):
+    def __init__(self, config, processor=None, n_frame_tokens=None, init_prompt_ids=None,
+                 n_local=None, topk=None, chunk_size=None):
         LlavaOnevisionForConditionalGeneration.__init__(self, config)
         Abstract_ReKV.__init__(self, processor, n_frame_tokens, init_prompt_ids, n_local, topk, chunk_size)
+
+    def adjust_generation_fn(self, *args, **kwargs):
+        return super().adjust_generation_fn(*args, **self._strip_rekv_kwargs(kwargs))
 
     def get_prompt(self, query, mc=False):
         return question_prompt('onevision', query, mc)
@@ -114,17 +118,16 @@ def load_model(model_path='llava-hf/llava-onevision-qwen2-7b-ov-hf',
         'exc_block_size': n_frame_tokens,
         'pin_memory': True,
     }
-    model = load_pretrained(
-        LlavaOneVision_ReKV, model_path,
-        dtype=torch.float16,
+    model = load_pretrained(LlavaOneVision_ReKV, model_path, dtype=torch.float16)
+    Abstract_ReKV.__init__(
+        model,
         processor=processor,
         n_frame_tokens=n_frame_tokens,
-        init_prompt_ids=init_prompt_ids,
+        init_prompt_ids=init_prompt_ids.to(model.get_input_embeddings().weight.device),
         n_local=n_local,
         topk=topk,
         chunk_size=chunk_size,
     )
-    model.init_prompt_ids = init_prompt_ids.to(model.get_input_embeddings().weight.device)
     patch_hf(model.language_model, **inf_llm_config)
     
     for k, v in inf_llm_config.items():

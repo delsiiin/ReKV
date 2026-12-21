@@ -5,16 +5,22 @@ from logzero import logger
 
 
 class Abstract_ReKV:
+    REKV_INIT_KWARGS = ('processor', 'n_frame_tokens', 'init_prompt_ids', 'n_local', 'topk', 'chunk_size')
     processor = None
     kv_cache = None
 
-    def __init__(self, processor, n_frame_tokens, init_prompt_ids, n_local, topk, chunk_size):
+    def __init__(self, processor=None, n_frame_tokens=None, init_prompt_ids=None,
+                 n_local=None, topk=None, chunk_size=None):
         self.processor = processor
         self.n_frame_tokens = n_frame_tokens
         self.init_prompt_ids = init_prompt_ids
         self.n_local = n_local
         self.topk = topk
         self.chunk_size = chunk_size
+
+    @classmethod
+    def _strip_rekv_kwargs(cls, kwargs):
+        return {k: v for k, v in kwargs.items() if k not in cls.REKV_INIT_KWARGS}
 
     def clear_cache(self):
         self.kv_cache = None

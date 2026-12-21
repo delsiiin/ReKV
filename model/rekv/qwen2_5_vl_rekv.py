@@ -11,11 +11,14 @@ from .patch import patch_hf
 
 
 class Qwen2_5_VL_ReKV(Qwen2_5_VLForConditionalGeneration, Abstract_ReKV):
-    def __init__(self, config, processor, n_frame_tokens, init_prompt_ids,
-                 n_local, topk, chunk_size):
+    def __init__(self, config, processor=None, n_frame_tokens=None, init_prompt_ids=None,
+                 n_local=None, topk=None, chunk_size=None):
         Qwen2_5_VLForConditionalGeneration.__init__(self, config)
         Abstract_ReKV.__init__(self, processor, n_frame_tokens, init_prompt_ids,
                               n_local, topk, chunk_size)
+
+    def adjust_generation_fn(self, *args, **kwargs):
+        return super().adjust_generation_fn(*args, **self._strip_rekv_kwargs(kwargs))
 
     @property
     def language_model(self):
@@ -55,11 +58,11 @@ def load_model(model_path='Qwen/Qwen2.5-VL-7B-Instruct', n_init=None,
         raise ValueError('Require 1 <= chunk_size <= topk')
     processor = Qwen2_5_VLProcessor.from_pretrained(model_path)
     ids = processor.tokenizer(INITIAL_PROMPTS['qwen2_5_vl'], return_tensors='pt').input_ids
-    model = load_pretrained(
-        Qwen2_5_VL_ReKV, model_path, dtype=torch.float16,
-        processor=processor, n_frame_tokens=FRAME_TOKENS, init_prompt_ids=ids,
+    model = load_pretrained(Qwen2_5_VL_ReKV, model_path, dtype=torch.float16)
+    Abstract_ReKV.__init__(
+        model, processor=processor, n_frame_tokens=FRAME_TOKENS,
+        init_prompt_ids=ids.to(model.get_input_embeddings().weight.device),
         n_local=n_local, topk=topk, chunk_size=chunk_size)
-    model.init_prompt_ids = ids.to(model.get_input_embeddings().weight.device)
     patch_hf(model.language_model, n_init=ids.shape[1] if n_init is None else n_init,
              n_local=n_local, topk=topk, chunk_size=chunk_size,
              block_size=FRAME_TOKENS, max_cached_block=128,
