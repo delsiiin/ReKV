@@ -244,6 +244,31 @@ class ScoringFusionTests(unittest.TestCase):
         self.assertFalse(cache._score_queries)
         cache.audit_accounting()
 
+    def test_constant_score_rounding_keeps_every_head_nonempty_and_quantizable(self):
+        # Values where FP32 sum/196 rounds strictly above the constant score.
+        constants = [i * 0.137 for i in range(1, 200)] + [-i * 0.137 for i in range(1, 200)]
+        scores = torch.tensor(constants, dtype=torch.float32, device=self.device)[:, None, None].expand(-1, 2, 196).contiguous()
+        entries = [LayerFrame.full(torch.randn(2, 196, 8, device=self.device),
+                                   torch.randn(2, 196, 8, device=self.device)) for _ in range(len(constants))]
+        # Pick only rows where raw FP32 mean actually exceeds the constant to guarantee the edge case is hit.
+        bad_mask = (scores >= scores.mean(-1, keepdim=True)).sum(-1)[:, 0] == 0
+        self.assertTrue(bool(bad_mask.any()))
+        bad_idx = bad_mask.nonzero(as_tuple=True)[0][:6].tolist()
+        sub_entries = [entries[i] for i in bad_idx]
+        sub_scores = scores[bad_idx]
+        fused = LayerFrame.classify_batch(sub_entries, sub_scores)
+        for entry, row, actual in zip(sub_entries, sub_scores, fused):
+            ref = entry.classify_scores(row)
+            self.assert_partition_equal(actual, ref)
+            self.assertEqual(actual.high_offsets, (0, 196, 392))
+            self.assertEqual(actual.low_offsets, (0, 0, 0))
+            quantized = actual.shrink(group_size=8)
+            self.assertEqual(quantized.bits, 8)
+            # Layerwise path should also never drop all tokens.
+            layerwise = entry.classify_scores(row[0])
+            self.assertEqual(layerwise.high_indices.numel(), 196)
+            self.assertEqual(layerwise.shrink(group_size=8).bits, 8)
+
 
 if __name__ == '__main__':
     unittest.main()

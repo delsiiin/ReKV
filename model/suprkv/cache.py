@@ -124,7 +124,8 @@ class LayerFrame:
         if scores.ndim == 2:
             if scores.shape != self.high_k.shape[:2]:
                 raise ValueError('Expected one score per KV head and token')
-            high = scores >= scores.mean(-1, keepdim=True)
+            threshold = torch.minimum(scores.mean(-1, keepdim=True), scores.max(-1, keepdim=True).values)
+            high = scores >= threshold
             counts = high.sum(-1).tolist()  # One synchronization per frame, not per head.
             high_offsets, low_offsets = [0], [0]
             for count in counts:
@@ -141,7 +142,8 @@ class LayerFrame:
                            high_offsets=tuple(high_offsets), low_offsets=tuple(low_offsets))
         if scores.ndim != 1 or scores.shape[0] != self.high_k.shape[1]:
             raise ValueError('Expected per-head scores or an explicit shared token mask')
-        high = scores >= scores.mean()
+        threshold = torch.minimum(scores.mean(), scores.max())
+        high = scores >= threshold
         # Boolean indexing would rediscover these positions for all six payloads.
         high_rows = high.nonzero(as_tuple=True)[0]
         low_rows = (~high).nonzero(as_tuple=True)[0]

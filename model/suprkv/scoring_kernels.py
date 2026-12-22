@@ -79,7 +79,10 @@ def _partition(SCORES, RANKS, COUNTS, N, H: tl.constexpr, B: tl.constexpr):
     row = frame * H + h
     scores = tl.load(SCORES + row * N + t, t < N, 0.)
     mean = tl.sum(scores, 0) / N
-    high = (t < N) & (scores >= mean)
+    # FP32 mean of constant/near-constant scores can round above max(scores);
+    # clamping to max preserves exact-arithmetic nonemptiness of every head.
+    max_score = tl.max(tl.where(t < N, scores, -float('inf')), 0)
+    high = (t < N) & (scores >= tl.minimum(mean, max_score))
     prefix = tl.cumsum(high.to(tl.int32), 0)
     # Nonnegative ranks address high; -(rank + 1) addresses low.
     rank = tl.where(high, prefix - 1, -(t - prefix + 1))
