@@ -9,8 +9,6 @@ from __future__ import annotations
 from dataclasses import is_dataclass
 from typing import Any
 
-import torch
-
 GIB = float(1024 ** 3)
 MIB = float(1024 ** 2)
 
@@ -19,15 +17,15 @@ METHOD_STYLES: dict[str, dict[str, Any]] = {
     "suprkv": {
         "display": "SuPr-KV (Ours)",
         "color": "#0072B2",
-        "marker": "D",
+        "marker": "*",
         "linestyle": "-",
-        "linewidth": 2.2,
-        "markersize": 6.2,
-        "zorder": 8,
+        "linewidth": 2.3,
+        "markersize": 9.2,
+        "zorder": 9,
     },
     "streamingtom": {
         "display": "StreamingTOM",
-        "color": "#AA3377",
+        "color": "#E377C2",
         "marker": "P",
         "linestyle": "-",
         "linewidth": 1.8,
@@ -45,7 +43,7 @@ METHOD_STYLES: dict[str, dict[str, Any]] = {
     },
     "infinipot": {
         "display": "InfiniPot-V",
-        "color": "#009E73",
+        "color": "#2CA02C",
         "marker": "v",
         "linestyle": "-.",
         "linewidth": 1.75,
@@ -57,18 +55,18 @@ METHOD_STYLES: dict[str, dict[str, Any]] = {
         "color": "#E69F00",
         "marker": "^",
         "linestyle": "-.",
-        "linewidth": 1.75,
+        "linewidth": 1.8,
         "markersize": 6.0,
-        "zorder": 4,
+        "zorder": 5,
     },
     "rekv": {
         "display": "ReKV",
         "color": "#D55E00",
         "marker": "s",
         "linestyle": "--",
-        "linewidth": 1.75,
+        "linewidth": 1.8,
         "markersize": 5.6,
-        "zorder": 4,
+        "zorder": 5,
     },
     "native": {
         "display": "Full-Context (Native)",
@@ -90,6 +88,8 @@ def unique_tensor_bytes(
     storages: set[tuple[str, int, int]] | None = None,
 ) -> int:
     """Compute unique underlying tensor storage bytes without double-counting views."""
+    import torch
+
     if value is None:
         return 0
     seen = set() if seen is None else seen

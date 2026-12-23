@@ -49,8 +49,8 @@ PRESETS: dict[str, list[str]] = {
         "--model", "llava_ov_7b",
         "--dataset", "rvs_ego",
         "--sample_fps", "2",
-        "--block_size", "41",
-        "--compress_frame_num", "31",
+        "--block_size", "31",
+        "--compress_frame_num", "21",
         "--compression_method", "infinipot-v",
         "--max_frames_num", "768",
         "--tar_ratio", "0.5",
@@ -91,7 +91,7 @@ PRESETS: dict[str, list[str]] = {
             "--max_new_tokens", "256",
             "--compression-granularity", "head",
         ]
-        for tag, budget in (("2k", 2048), ("4k", 4096), ("8k", 8192), ("16k", 16384))
+        for tag, budget in (("2k", 2048), ("4k", 4096), ("6k", 6144), ("8k", 8192), ("10k", 10240))
     },
 }
 

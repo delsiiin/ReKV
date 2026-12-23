@@ -1,7 +1,12 @@
 #!/usr/bin/env python3
 """Render the publication-grade two-panel Matplotlib figure (`llava_ov_7b` on `rvs_ego`):
-  (a) Left subplot:  KV Cache Memory (GiB/hour) vs. RVS-ego Accuracy (%) Pareto Frontier
-  (b) Right subplot: Peak GPU Memory (GiB) vs. Input Frames across streaming methods
+  (a) Left subplot:  Reference-style scatter Pareto plot (4-sided box, prominent star for Ours,
+                     black-outlined filled circles for baselines, direct serif labels, and
+                     dual perpendicular gradient green directional block arrows).
+  (b) Right subplot: Partitioned (piecewise-magnified) Y-axis expanding the 14.5-20.5 GiB
+                     concentrated GPU regime while simultaneously displaying the upper
+                     20.5-75 GiB regime AND the offloaded CPU KV RAM usage (`GPU + CPU RAM`)
+                     for CPU-offloading methods (`ReKV`, `StreamKV`).
 """
 from __future__ import annotations
 
@@ -13,9 +18,13 @@ from typing import Any
 
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
 from matplotlib.lines import Line2D
+from matplotlib.patches import Patch, Polygon
+import matplotlib.pyplot as plt
+from matplotlib.scale import FuncScale
 import matplotlib.ticker as mticker
+import numpy as np
 
 THIS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = THIS_DIR.parents[1]
@@ -23,6 +32,11 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from experiments.kv_memory_pareto_and_peak.methods_spec import METHOD_STYLES
+
+ARROW_GREEN_CMAP = LinearSegmentedColormap.from_list(
+    "ref_green_arrow",
+    ["#FFFFFF", "#DDF2B2", "#97D12B", "#5BA800"],
+)
 
 
 def configure_publication_style() -> None:
@@ -32,19 +46,19 @@ def configure_publication_style() -> None:
         "mathtext.fontset": "stix",
         "pdf.fonttype": 42,
         "ps.fonttype": 42,
-        "axes.edgecolor": "#222222",
-        "axes.linewidth": 0.9,
+        "axes.edgecolor": "#111111",
+        "axes.linewidth": 1.05,
         "axes.labelweight": "bold",
         "axes.titleweight": "bold",
-        "axes.labelsize": 9.5,
-        "axes.titlesize": 10.0,
-        "xtick.labelsize": 8.5,
-        "ytick.labelsize": 8.5,
+        "axes.labelsize": 10.0,
+        "axes.titlesize": 10.5,
+        "xtick.labelsize": 8.8,
+        "ytick.labelsize": 8.8,
         "xtick.direction": "out",
         "ytick.direction": "out",
-        "xtick.major.width": 0.85,
-        "ytick.major.width": 0.85,
-        "legend.fontsize": 8.2,
+        "xtick.major.width": 0.95,
+        "ytick.major.width": 0.95,
+        "legend.fontsize": 8.0,
         "figure.dpi": 300,
         "savefig.dpi": 300,
     })
@@ -55,11 +69,114 @@ def _bold_ticks(ax: plt.Axes) -> None:
         lbl.set_fontweight("bold")
 
 
-def _style_spines(ax: plt.Axes) -> None:
-    ax.spines["top"].set_visible(False)
-    ax.spines["right"].set_visible(False)
-    ax.grid(True, which="major", linestyle="--", linewidth=0.55, color="#D9D9D9", alpha=0.8)
+def _style_box_grid(ax: plt.Axes) -> None:
+    for side in ("top", "right", "bottom", "left"):
+        ax.spines[side].set_visible(True)
+        ax.spines[side].set_color("#111111")
+        ax.spines[side].set_linewidth(1.05)
+    ax.grid(True, which="major", linestyle="--", linewidth=0.65, color="#D4D4D4", alpha=0.85)
     ax.set_axisbelow(True)
+
+
+def _draw_gradient_block_arrow(
+    ax: plt.Axes,
+    *,
+    direction: str,
+    bbox_axes: tuple[float, float, float, float],
+    label: str,
+) -> None:
+    """Draw a smooth white-to-green gradient block arrow in axes-fraction coordinates."""
+    x0, y0, x1, y1 = bbox_axes
+    w = x1 - x0
+    h = y1 - y0
+
+    if direction == "up":
+        cx = 0.5 * (x0 + x1)
+        shaft_half = 0.27 * w
+        head_y = y0 + 0.68 * h
+        verts = np.array([
+            [cx - shaft_half, y0],
+            [cx + shaft_half, y0],
+            [cx + shaft_half, head_y],
+            [x1, head_y],
+            [cx, y1],
+            [x0, head_y],
+            [cx - shaft_half, head_y],
+        ])
+        grad = np.linspace(0.0, 1.0, 256).reshape(256, 1)
+        grad = np.repeat(grad, 32, axis=1)
+        origin = "lower"
+    elif direction == "left":
+        cy = 0.5 * (y0 + y1)
+        shaft_half = 0.26 * h
+        head_x = x0 + 0.22 * w
+        verts = np.array([
+            [x1, cy - shaft_half],
+            [x1, cy + shaft_half],
+            [head_x, cy + shaft_half],
+            [head_x, y1],
+            [x0, cy],
+            [head_x, y0],
+            [head_x, cy - shaft_half],
+        ])
+        grad = np.linspace(1.0, 0.0, 256).reshape(1, 256)
+        grad = np.repeat(grad, 32, axis=0)
+        origin = "lower"
+    else:
+        raise ValueError(f"Unsupported arrow direction: {direction}")
+
+    poly = Polygon(
+        verts,
+        closed=True,
+        facecolor="none",
+        edgecolor="#1A1A1A",
+        linewidth=0.8,
+        transform=ax.transAxes,
+        zorder=6,
+    )
+    im = ax.imshow(
+        grad,
+        cmap=ARROW_GREEN_CMAP,
+        vmin=0.0,
+        vmax=1.0,
+        extent=(x0, x1, y0, y1),
+        origin=origin,
+        aspect="auto",
+        interpolation="bicubic",
+        transform=ax.transAxes,
+        zorder=5,
+        clip_on=True,
+    )
+    im.set_clip_path(poly)
+    ax.add_patch(poly)
+
+    if direction == "up":
+        ax.text(
+            x1 + 0.008,
+            y0 + 0.40 * h,
+            label,
+            transform=ax.transAxes,
+            rotation=90,
+            ha="left",
+            va="center",
+            fontsize=10.2,
+            fontweight="bold",
+            color="#58A600",
+            zorder=7,
+        )
+    else:
+        ax.text(
+            x0 + 0.56 * w,
+            y0 + 0.78 * h,
+            label,
+            transform=ax.transAxes,
+            ha="center",
+            va="bottom",
+            fontsize=10.2,
+            fontweight="bold",
+            color="#58A600",
+            zorder=7,
+        )
 
 
 def _plot_pareto_panel(
@@ -68,6 +185,7 @@ def _plot_pareto_panel(
     *,
     show_pending_kv_guides: bool = True,
 ) -> None:
+    """Plot Subplot (a) following the uploaded ThinKV scatter style."""
     entries: list[dict[str, Any]] = pareto_data.get("entries") or []
     measured = [
         e for e in entries
@@ -81,8 +199,28 @@ def _plot_pareto_panel(
     ]
 
     ax.set_xscale("log")
-    _style_spines(ax)
+    ax.minorticks_off()
+    _style_box_grid(ax)
 
+    all_x = [
+        float(e["kv_gib_per_hour"])
+        for e in (measured + (pending if show_pending_kv_guides else []))
+        if e.get("kv_gib_per_hour")
+    ]
+    xmin = min(all_x) * 0.58 if all_x else 0.06
+    xmax = max(all_x) * 1.60 if all_x else 30.0
+    ax.set_xlim(xmin, xmax)
+
+    if measured:
+        ys = [float(e["accuracy_pct"]) for e in measured]
+        y_span = max(max(ys) - min(ys), 2.2)
+        ylo = min(ys) - y_span * 1.45
+        yhi = max(ys) + y_span * 1.05
+        ax.set_ylim(ylo, yhi)
+    else:
+        ax.set_ylim(50.0, 60.0)
+
+    # Connect SuPr-KV multi-budget curve if >= 2 budgets have RVS-ego accuracy
     supr_measured = sorted(
         [e for e in measured if e.get("method") == "suprkv"],
         key=lambda e: float(e["kv_gib_per_hour"]),
@@ -94,164 +232,260 @@ def _plot_pareto_panel(
             [float(e["accuracy_pct"]) for e in supr_measured],
             color=st["color"],
             linestyle="-",
-            linewidth=2.1,
-            alpha=0.92,
-            zorder=st["zorder"] - 1,
+            linewidth=2.0,
+            alpha=0.88,
+            zorder=7,
         )
 
-    frontier = sorted(
-        [e for e in measured if e.get("on_pareto_frontier")],
-        key=lambda e: float(e["kv_gib_per_hour"]),
-    )
-    if len(frontier) >= 2:
-        ax.plot(
-            [float(e["kv_gib_per_hour"]) for e in frontier],
-            [float(e["accuracy_pct"]) for e in frontier],
-            color="#1F2937",
-            linestyle=(0, (4, 2.5)),
-            linewidth=1.35,
-            alpha=0.78,
-            zorder=3,
-        )
-
-    measured_sorted = sorted(measured, key=lambda e: (float(e["kv_gib_per_hour"]), float(e["accuracy_pct"])))
-    for e in measured_sorted:
+    # Plot points in reference style: large black-edged star for Ours, black-edged filled circles for baselines
+    for e in sorted(measured, key=lambda item: float(item["kv_gib_per_hour"])):
         st = METHOD_STYLES[e["style_key"]]
         x = float(e["kv_gib_per_hour"])
         y = float(e["accuracy_pct"])
-        is_front = bool(e.get("on_pareto_frontier"))
+        is_ours = e["method"] == "suprkv"
 
-        if is_front:
+        if is_ours:
             ax.scatter(
                 [x],
                 [y],
-                s=115,
-                facecolors="none",
-                edgecolors="#111827",
-                linewidths=1.1,
-                linestyle="--",
-                zorder=st["zorder"] - 1,
+                s=290,
+                color=st["color"],
+                marker="*",
+                edgecolors="#111111",
+                linewidths=1.05,
+                zorder=10,
+            )
+            title_txt = (
+                "SuPr-KV\n(Ours)"
+                if len(supr_measured) == 1
+                else f"SuPr-KV ({e.get('short_budget')})"
+            )
+            ax.annotate(
+                title_txt,
+                xy=(x, y),
+                xytext=(11, -3),
+                textcoords="offset points",
+                ha="left",
+                va="center",
+                fontsize=10.0,
+                fontweight="bold",
+                color="#000000",
+                linespacing=1.10,
+                zorder=11,
+            )
+        else:
+            ax.scatter(
+                [x],
+                [y],
+                s=155,
+                color=st["color"],
+                marker="o",
+                edgecolors="#111111",
+                linewidths=0.95,
+                zorder=8,
+            )
+            dx, dy, ha = (10, -2, "left")
+            if x > 6.0:
+                dx, ha = -10, "right"
+            ax.annotate(
+                e["label"],
+                xy=(x, y),
+                xytext=(dx, dy),
+                textcoords="offset points",
+                ha=ha,
+                va="center",
+                fontsize=9.4,
+                fontweight="normal",
+                color="#000000",
+                zorder=11,
             )
 
-        ax.scatter(
-            [x],
-            [y],
-            s=58 if e["style_key"] == "suprkv" else 48,
-            color=st["color"],
-            marker=st["marker"],
-            edgecolors="#FFFFFF",
-            linewidths=0.75,
-            zorder=st["zorder"],
-        )
+    # Signature dual perpendicular gradient green block arrows in bottom-left corner
+    _draw_gradient_block_arrow(
+        ax,
+        direction="up",
+        bbox_axes=(0.035, 0.145, 0.125, 0.505),
+        label="Accurate",
+    )
+    _draw_gradient_block_arrow(
+        ax,
+        direction="left",
+        bbox_axes=(0.130, 0.035, 0.485, 0.145),
+        label="Low KV",
+    )
 
-        dx, dy, ha = (8, 6, "left")
-        if x > 5.0:
-            dx, ha = -8, "right"
-        elif 1.0 <= x <= 5.0:
-            dx, dy, ha = 8, -9, "left"
-
-        ax.annotate(
-            f"{e['label']} ({y:.1f}%)",
-            xy=(x, y),
-            xytext=(dx, dy),
-            textcoords="offset points",
-            ha=ha,
-            va="center",
-            fontsize=7.6,
-            fontweight="bold" if e["style_key"] == "suprkv" or is_front else "normal",
-            color="#111827",
-            zorder=10,
-        )
-
-    all_x = [
-        float(e["kv_gib_per_hour"])
-        for e in (measured + (pending if show_pending_kv_guides else []))
-        if e.get("kv_gib_per_hour")
-    ]
-    xmin = min(all_x) * 0.65 if all_x else 0.08
-    xmax = max(all_x) * 1.48 if all_x else 25.0
-    ax.set_xlim(xmin, xmax)
-
-    if measured:
-        ys = [float(e["accuracy_pct"]) for e in measured]
-        y_span = max(max(ys) - min(ys), 2.5)
-        ylo = min(ys) - y_span * 0.72
-        yhi = max(ys) + y_span * 0.58
-        ax.set_ylim(ylo, yhi)
-
-    # Show empirically measured 1-hour KV footprints along the bottom axis for methods
-    # whose RVS-ego QA grading is still pending (no fabricated accuracy points).
+    # Unobtrusive top-spine measured-KV ticks for methods whose RVS-ego QA grading is still pending
     if show_pending_kv_guides and pending:
         ylo, yhi = ax.get_ylim()
-        tier_Cycle = [0.055, 0.145, 0.235]
-        for idx, e in enumerate(sorted(pending, key=lambda item: float(item["kv_gib_per_hour"]))):
+        pending_sorted = sorted(pending, key=lambda item: float(item["kv_gib_per_hour"]))
+        # Explicit 3-tier stagger so closely spaced budgets (e.g. 6K=0.31G, InfiniPot=0.32G, 10K=0.52G, LiveVLM=0.64G) never collide
+        tier_cycle = [0.945, 0.862, 0.945, 0.780, 0.862, 0.945, 0.945, 0.862]
+        ha_by_id = {
+            "suprkv_2k": "left",
+            "suprkv_4k": "center",
+            "suprkv_6k": "right",
+            "infinipot": "center",
+            "suprkv_10k": "center",
+            "livevlm": "left",
+            "streamkv": "right",
+            "rekv": "right",
+        }
+        for idx, e in enumerate(pending_sorted):
             st = METHOD_STYLES[e["style_key"]]
             px = float(e["kv_gib_per_hour"])
-            y_frac = tier_Cycle[idx % len(tier_Cycle)]
+            y_frac = tier_cycle[idx % len(tier_cycle)]
             ax.axvline(
                 px,
-                ymin=0.0,
-                ymax=y_frac,
+                ymin=y_frac,
+                ymax=1.0,
                 color=st["color"],
                 linestyle=":",
-                linewidth=1.1,
+                linewidth=1.0,
                 alpha=0.82,
-                zorder=2,
+                zorder=3,
             )
             ax.scatter(
                 [px],
-                [ylo + (yhi - ylo) * 0.028],
+                [ylo + (yhi - ylo) * 0.985],
                 marker="|",
-                s=52,
+                s=40,
                 color=st["color"],
-                linewidths=1.5,
+                linewidths=1.4,
                 zorder=5,
             )
-            short_lbl = f"SuPr {e['short_budget']}" if e.get("short_budget") else e["label"]
+            short_lbl = f"{e['short_budget']}" if e.get("short_budget") else e["label"]
             val_str = f"{px:.2f}G" if px < 2.0 else f"{px:.1f}G"
+            ha_lbl = ha_by_id.get(e["id"], "center")
             ax.text(
                 px,
-                ylo + (yhi - ylo) * (y_frac + 0.01),
+                ylo + (yhi - ylo) * (y_frac - 0.008),
                 f"{short_lbl}\n({val_str})",
-                ha="center",
-                va="bottom",
-                fontsize=6.3,
+                ha=ha_lbl,
+                va="top",
+                fontsize=5.8,
                 color=st["color"],
                 fontweight="bold",
-                bbox={"boxstyle": "round,pad=0.10", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.85},
+                bbox={"boxstyle": "round,pad=0.06", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.88},
             )
-
-    ax.annotate(
-        "Better (Lower KV, Higher Acc.)",
-        xy=(0.04, 0.94),
-        xycoords="axes fraction",
-        fontsize=7.5,
-        fontweight="bold",
-        color="#1E3A8A",
-        bbox={"boxstyle": "round,pad=0.22", "facecolor": "#EFF6FF", "edgecolor": "#93C5FD", "linewidth": 0.7},
-    )
 
     ax.xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:g}"))
     ax.set_xticks([t for t in (0.1, 0.2, 0.5, 1, 2, 5, 10, 20) if xmin <= t <= xmax])
-    ax.set_xlabel("Persistent KV Cache Memory (GiB / hour, Log Scale)")
+    ax.set_xlabel("KV Cache Memory (GiB / hour)")
     ax.set_ylabel("RVS-ego Accuracy (%)")
-    ax.set_title("(a) KV Memory vs. RVS-ego Performance", pad=7)
+    ax.set_title("(a) KV Cache Memory vs. RVS-ego Accuracy", pad=7)
     _bold_ticks(ax)
 
 
-def _plot_peak_memory_panel(ax: plt.Axes, peak_data: dict[str, Any]) -> list[tuple[str, dict[str, Any]]]:
-    _style_spines(ax)
+def _make_partitioned_yscale(
+    y_min: float = 14.4,
+    y_split: float = 20.4,
+    y_max: float = 76.0,
+    low_share: float = 0.56,
+):
+    """Piecewise-linear Y transform: [y_min, y_split] occupies `low_share` of panel height."""
+    high_share = 1.0 - low_share
+
+    def _forward(y):
+        arr = np.asarray(y, dtype=float)
+        low_part = (arr - y_min) / (y_split - y_min) * low_share
+        high_part = low_share + (arr - y_split) / (y_max - y_split) * high_share
+        return np.where(arr <= y_split, low_part, high_part)
+
+    def _inverse(u):
+        arr = np.asarray(u, dtype=float)
+        low_y = y_min + (arr / low_share) * (y_split - y_min)
+        high_y = y_split + ((arr - low_share) / high_share) * (y_max - y_split)
+        return np.where(arr <= low_share, low_y, high_y)
+
+    return _forward, _inverse
+
+
+def _draw_axis_break_slashes(ax: plt.Axes, y_frac: float) -> None:
+    """Draw double-slash `//` scale-partition marks on left and right Y-spines."""
+    dx = 0.014
+    dy = 0.018
+    gap = 0.015
+    for x_center in (0.0, 1.0):
+        # Small white mask over the spine between the two slashes
+        ax.plot(
+            [x_center, x_center],
+            [y_frac - gap, y_frac + gap],
+            transform=ax.transAxes,
+            color="#FFFFFF",
+            linewidth=2.4,
+            clip_on=False,
+            zorder=12,
+        )
+        for offset in (-gap, gap):
+            ax.plot(
+                [x_center - dx, x_center + dx],
+                [y_frac + offset - dy, y_frac + offset + dy],
+                transform=ax.transAxes,
+                color="#111111",
+                linewidth=1.0,
+                clip_on=False,
+                zorder=13,
+            )
+
+
+def _plot_peak_memory_panel(
+    ax: plt.Axes,
+    peak_data: dict[str, Any],
+    *,
+    suprkv_peak_profile: str = "suprkv_6k",
+) -> list[Any]:
+    """Plot Subplot (b) with partitioned Y-axis and CPU-offload RAM bands."""
+    _style_box_grid(ax)
     profiles: dict[str, Any] = peak_data.get("profiles") or {}
 
-    plot_order = [
-        "native",
-        "streamkv",
-        "rekv",
-        "livevlm",
-        "streamingtom",
-        "infinipot",
-        "suprkv_8k",
-    ]
+    max_x = max(
+        [3000]
+        + [
+            int(r["frames"])
+            for prof in profiles.values()
+            if prof.get("curve_in_subplot_b", True)
+            for r in (prof.get("records") or [])
+        ]
+    )
+    max_total_mem = max(
+        [72.0]
+        + [
+            float(r["peak_gpu_gib"]) + float(r.get("persistent_kv", {}).get("cpu_gib", 0.0))
+            for prof in profiles.values()
+            if prof.get("curve_in_subplot_b", True)
+            for r in (prof.get("records") or [])
+        ]
+    )
+
+    y_min, y_split, y_max, low_share = 14.4, 20.8, max(83.5, max_total_mem * 1.12), 0.56
+    fwd, inv = _make_partitioned_yscale(y_min, y_split, y_max, low_share)
+    ax.set_yscale(FuncScale(ax, (fwd, inv)))
+    ax.set_ylim(y_min, y_max)
+    ax.set_yticks([15, 16, 17, 18, 19, 20, 30, 45, 60, 71])
+    ax.minorticks_off()
+
+    # Regime partition divider at y = y_split GiB + spine break slashes `//`
+    ax.axhline(
+        y_split,
+        color="#6B7280",
+        linestyle=(0, (5, 2.5)),
+        linewidth=0.85,
+        alpha=0.8,
+        zorder=2,
+    )
+    _draw_axis_break_slashes(ax, low_share)
+    ax.text(
+        1380,
+        y_split - 0.12,
+        f"Magnified GPU Zone (14.4–{y_split:.1f} GiB)",
+        ha="center",
+        va="top",
+        fontsize=6.5,
+        fontweight="bold",
+        color="#4B5563",
+        bbox={"boxstyle": "round,pad=0.10", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.88},
+        zorder=4,
+    )
 
     static_gib = peak_data.get("median_model_static_gib")
     gpu_cap_gib = peak_data.get("gpu_capacity_gib")
@@ -261,20 +495,29 @@ def _plot_peak_memory_panel(ax: plt.Axes, peak_data: dict[str, Any]) -> list[tup
             float(static_gib),
             color="#6B7280",
             linestyle=(0, (3, 2)),
-            linewidth=1.0,
+            linewidth=0.95,
             zorder=1,
         )
         ax.text(
-            1785,
-            float(static_gib) - 0.9,
+            max_x + 55,
+            float(static_gib) - 0.10,
             f"Model Weights ({static_gib:.1f} GiB)",
             ha="right",
             va="top",
-            fontsize=7.3,
+            fontsize=7.0,
             fontweight="bold",
             color="#4B5563",
         )
 
+    plot_order = [
+        "native",
+        "streamkv",
+        "rekv",
+        "livevlm",
+        "streamingtom",
+        "infinipot",
+        suprkv_peak_profile,
+    ]
     has_oom = any((profiles.get(pid) or {}).get("oom") for pid in plot_order)
     if has_oom and isinstance(gpu_cap_gib, (int, float)):
         ax.axhline(
@@ -282,26 +525,26 @@ def _plot_peak_memory_panel(ax: plt.Axes, peak_data: dict[str, Any]) -> list[tup
             color="#B91C1C",
             linestyle=(0, (4, 2)),
             linewidth=1.0,
-            alpha=0.75,
+            alpha=0.78,
             zorder=1,
         )
         ax.text(
-            1785,
-            float(gpu_cap_gib) - 1.2,
-            f"GPU Limit ({gpu_cap_gib:.1f} GiB)",
-            ha="right",
-            va="top",
-            fontsize=7.3,
+            35,
+            float(gpu_cap_gib) + 1.1,
+            f"GPU Capacity ({gpu_cap_gib:.1f} GiB)",
+            ha="left",
+            va="bottom",
+            fontsize=7.1,
             fontweight="bold",
             color="#B91C1C",
         )
 
-    legend_entries: list[tuple[str, dict[str, Any]]] = []
-    max_y = float(static_gib or 20.0)
+    legend_handles: list[Any] = []
+    has_cpu_offload = False
 
     for pid in plot_order:
         prof = profiles.get(pid)
-        if not prof or not prof.get("curve_in_subplot_b", True):
+        if not prof or (pid != suprkv_peak_profile and not prof.get("curve_in_subplot_b", True)):
             continue
         records = prof.get("records") or []
         st = METHOD_STYLES[prof["style_key"]]
@@ -309,32 +552,110 @@ def _plot_peak_memory_panel(ax: plt.Axes, peak_data: dict[str, Any]) -> list[tup
             continue
 
         xs = [int(r["frames"]) for r in records]
-        ys = [float(r["peak_gpu_gib"]) for r in records]
-        if ys:
-            max_y = max(max_y, max(ys))
+        ys_gpu = [float(r["peak_gpu_gib"]) for r in records]
+        ys_cpu = [float(r.get("persistent_kv", {}).get("cpu_gib", 0.0)) for r in records]
 
+        is_ours = prof["style_key"] == "suprkv"
         ax.plot(
             xs,
-            ys,
+            ys_gpu,
             color=st["color"],
             linestyle=st["linestyle"],
             linewidth=st["linewidth"],
             marker=st["marker"],
-            markersize=st["markersize"] - 1.0,
-            markeredgecolor="#FFFFFF",
-            markeredgewidth=0.65,
+            markersize=7.6 if is_ours else st["markersize"] - 0.8,
+            markeredgecolor="#111111" if is_ours else "#FFFFFF",
+            markeredgewidth=0.7 if is_ours else 0.65,
             zorder=st["zorder"],
         )
-        legend_entries.append((st["display"], st))
+        legend_handles.append(
+            Line2D(
+                [0],
+                [0],
+                color=st["color"],
+                linestyle=st["linestyle"],
+                linewidth=st["linewidth"],
+                marker=st["marker"],
+                markersize=st["markersize"] - 0.8,
+                markeredgecolor="#111111" if is_ours else "#FFFFFF",
+                markeredgewidth=0.65,
+                label=st["display"],
+            )
+        )
+
+        # Overlay GPU + Offloaded CPU KV RAM curve & shaded band for CPU-offload methods (ReKV, StreamKV)
+        if max(ys_cpu, default=0.0) > 0.5:
+            has_cpu_offload = True
+            ys_total = [g + c for g, c in zip(ys_gpu, ys_cpu)]
+            ax.fill_between(
+                xs,
+                ys_gpu,
+                ys_total,
+                color=st["color"],
+                alpha=0.13,
+                hatch="///" if pid == "rekv" else "\\\\\\",
+                edgecolor=st["color"],
+                linewidth=0.0,
+                zorder=st["zorder"] - 2,
+            )
+            ax.plot(
+                xs,
+                ys_total,
+                color=st["color"],
+                linestyle=":",
+                linewidth=1.45,
+                marker=st["marker"],
+                markersize=st["markersize"] - 1.2,
+                markerfacecolor="#FFFFFF",
+                markeredgecolor=st["color"],
+                markeredgewidth=1.15,
+                zorder=st["zorder"] - 1,
+            )
+            # Annotate the exact CPU RAM offload contribution at the final frame checkpoint (3,000 frames)
+            end_x, end_tot, end_cpu = xs[-1], ys_total[-1], ys_cpu[-1]
+            if pid == "streamkv":
+                ax.annotate(
+                    f"{prof['label']} +RAM ({end_tot:.1f}G, +{end_cpu:.1f}G CPU)",
+                    xy=(end_x, end_tot),
+                    xytext=(-4, 7),
+                    textcoords="offset points",
+                    ha="right",
+                    va="bottom",
+                    fontsize=6.5,
+                    fontweight="bold",
+                    color="#B45309",
+                    bbox={"boxstyle": "round,pad=0.10", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.88},
+                    zorder=10,
+                )
+            else:
+                ax.annotate(
+                    f"{prof['label']} +RAM ({end_tot:.1f}G, +{end_cpu:.1f}G CPU)",
+                    xy=(end_x, end_tot),
+                    xytext=(end_x - 130, 25.4),
+                    textcoords="data",
+                    ha="right",
+                    va="center",
+                    fontsize=6.5,
+                    fontweight="bold",
+                    color=st["color"],
+                    arrowprops={
+                        "arrowstyle": "->",
+                        "color": st["color"],
+                        "lw": 0.85,
+                        "shrinkA": 1,
+                        "shrinkB": 3,
+                    },
+                    bbox={"boxstyle": "round,pad=0.12", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.90},
+                    zorder=10,
+                )
 
         oom = prof.get("oom")
         if oom and xs:
             oom_x = int(oom["oom_at_frames"])
-            oom_y = float(gpu_cap_gib or (max(ys) * 1.12))
-            max_y = max(max_y, oom_y)
+            oom_y = float(gpu_cap_gib or (max(ys_gpu) * 1.12))
             ax.plot(
                 [xs[-1], oom_x],
-                [ys[-1], oom_y],
+                [ys_gpu[-1], oom_y],
                 color="#B91C1C",
                 linestyle=":",
                 linewidth=1.4,
@@ -344,32 +665,47 @@ def _plot_peak_memory_panel(ax: plt.Axes, peak_data: dict[str, Any]) -> list[tup
                 [oom_x],
                 [oom_y],
                 marker="X",
-                s=72,
+                s=74,
                 color="#DC2626",
                 edgecolors="#7F1D1D",
-                linewidths=0.7,
+                linewidths=0.75,
                 zorder=10,
             )
             ax.annotate(
-                f"OOM ({oom_x}f)",
+                f"OOM ({oom_x:,}f)",
                 xy=(oom_x, oom_y),
-                xytext=(8, -6),
+                xytext=(-4, 5),
                 textcoords="offset points",
-                fontsize=7.5,
+                ha="center",
+                va="bottom",
+                fontsize=7.2,
                 fontweight="bold",
                 color="#B91C1C",
                 zorder=11,
             )
 
-    ax.set_xlim(-30, 1875)
-    ax.set_xticks([0, 300, 600, 900, 1200, 1500, 1800])
-    y_bottom = max(10.0, float(static_gib or 15.0) - 3.5)
-    ax.set_ylim(y_bottom, max_y * 1.08)
-    ax.set_xlabel("Input Frames (0.5 FPS; 1,800 Frames = 1.0 Hour)")
-    ax.set_ylabel("Peak GPU Memory (GiB)")
-    ax.set_title("(b) Peak GPU Memory vs. Input Frames", pad=7)
+    if has_cpu_offload:
+        legend_handles.append(
+            Patch(
+                facecolor="#E67E22",
+                alpha=0.22,
+                edgecolor="#D55E00",
+                hatch="///",
+                label="+Offloaded CPU KV RAM (GPU+RAM)",
+            )
+        )
+
+    ax.set_xlim(-60, max_x + 125)
+    if max_x >= 2500:
+        ax.set_xticks([0, 500, 1000, 1500, 2000, 2500, 3000])
+        ax.set_xlabel("Input Frames (0.5 FPS; 1,800f = 1.0h, 3,000f = 1.67h)")
+    else:
+        ax.set_xticks([0, 300, 600, 900, 1200, 1500, 1800])
+        ax.set_xlabel("Input Frames (0.5 FPS; 1,800 Frames = 1.0 Hour)")
+    ax.set_ylabel("Peak Memory: GPU VRAM & CPU RAM (GiB)")
+    ax.set_title("(b) Peak Memory vs. Input Frames (Split Y-Scale)", pad=7)
     _bold_ticks(ax)
-    return legend_entries
+    return legend_handles
 
 
 def render_figure(
@@ -378,6 +714,7 @@ def render_figure(
     out_base: Path,
     *,
     show_pending_kv_guides: bool = True,
+    suprkv_peak_profile: str = "suprkv_6k",
 ) -> tuple[Path, Path]:
     configure_publication_style()
     pareto_data = json.loads(pareto_json.read_text(encoding="utf-8"))
@@ -386,56 +723,41 @@ def render_figure(
     fig, (ax_left, ax_right) = plt.subplots(
         1,
         2,
-        figsize=(7.25, 3.25),
-        gridspec_kw={"width_ratios": [1.02, 1.05], "wspace": 0.25},
+        figsize=(7.55, 3.45),
+        gridspec_kw={"width_ratios": [1.0, 1.08], "wspace": 0.24},
     )
 
     _plot_pareto_panel(ax_left, pareto_data, show_pending_kv_guides=show_pending_kv_guides)
-    legend_items = _plot_peak_memory_panel(ax_right, peak_data)
-
-    handles: list[Line2D] = []
-    seen_labels: set[str] = set()
-    ordered_legend = sorted(
-        legend_items,
-        key=lambda item: (0 if "SuPr-KV" in item[0] else 1, -item[1]["zorder"]),
+    legend_handles = _plot_peak_memory_panel(
+        ax_right,
+        peak_data,
+        suprkv_peak_profile=suprkv_peak_profile,
     )
-    for label, st in ordered_legend:
-        if label in seen_labels:
-            continue
-        seen_labels.add(label)
-        handles.append(
-            Line2D(
-                [0],
-                [0],
-                color=st["color"],
-                linestyle=st["linestyle"],
-                linewidth=st["linewidth"],
-                marker=st["marker"],
-                markersize=st["markersize"] - 0.8,
-                markeredgecolor="#FFFFFF",
-                markeredgewidth=0.6,
-                label=label,
-            )
-        )
 
-    if handles:
+    # Put SuPr-KV (Ours) first in the shared legend
+    legend_handles.sort(
+        key=lambda h: (
+            0 if "SuPr-KV" in h.get_label() else (2 if "Offloaded CPU" in h.get_label() else 1)
+        )
+    )
+    if legend_handles:
         leg = fig.legend(
-            handles=handles,
+            handles=legend_handles,
             loc="upper center",
             bbox_to_anchor=(0.5, 1.02),
-            ncol=min(4, len(handles)),
+            ncol=4,
             frameon=True,
             facecolor="#FFFFFF",
             edgecolor="#D1D5DB",
-            framealpha=0.95,
-            columnspacing=1.2,
-            handletextpad=0.5,
-            handlelength=2.2,
+            framealpha=0.96,
+            columnspacing=1.1,
+            handletextpad=0.45,
+            handlelength=2.1,
         )
         for txt in leg.get_texts():
             txt.set_fontweight("bold")
 
-    fig.subplots_adjust(top=0.79, bottom=0.16, left=0.085, right=0.985, wspace=0.24)
+    fig.subplots_adjust(top=0.79, bottom=0.155, left=0.08, right=0.985, wspace=0.235)
 
     out_base.parent.mkdir(parents=True, exist_ok=True)
     pdf_path = out_base.with_suffix(".pdf")
@@ -457,12 +779,18 @@ def main() -> None:
         default=str(THIS_DIR / "outputs" / "fig_pareto_and_peak_memory"),
     )
     parser.add_argument("--hide-pending-kv-guides", action="store_true")
+    parser.add_argument(
+        "--suprkv-peak-profile",
+        default="suprkv_6k",
+        help="SuPr-KV budget profile plotted in Subplot (b) (default: suprkv_6k).",
+    )
     args = parser.parse_args()
     render_figure(
         Path(args.pareto_json).resolve(),
         Path(args.peak_json).resolve(),
         Path(args.out_base).resolve(),
         show_pending_kv_guides=not args.hide_pending_kv_guides,
+        suprkv_peak_profile=args.suprkv_peak_profile,
     )
 
 

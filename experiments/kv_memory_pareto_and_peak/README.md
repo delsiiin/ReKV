@@ -6,17 +6,17 @@
 
 - **统一模型与数据集**：固定为 `--model llava_ov_7b`、`--dataset rvs_ego`。
 - **方法配置**：
-  - `rekv`、`streamkv`、`infinipot`、`streamingtom`、`livevlm` 完全遵循 `run_methods.sh` 中的默认参数（例如 `livevlm --cache_size 12000`、`infinipot --sample_fps 2 --block_size 41 --compress_frame_num 31 --max_frames_num 768`、`streamingtom` 默认无界 OQM 等）。
-  - `suprkv` 除 `budget_tokens`（扫描 `2048 / 4096 / 8192 / 16384`）外，其余参数完全遵循 `run_methods.sh` 中的 `suprkv_args`。
-  - 右子图另含 `native`（无压缩全上下文推理基线，测至实测 OOM 点）。
-- **单卡串行实测**：通过 `--gpu <ID>` 在单张空闲 GPU 上按顺序依次在独立子进程中运行各方法，避免多进程主机内存与 PCIe 带宽争用。
+  - `rekv`、`streamkv`、`infinipot`、`streamingtom`、`livevlm` 完全遵循 `run_methods.sh` 中的默认参数（例如 `livevlm --cache_size 12000`、`infinipot --sample_fps 2 --block_size 31 --compress_frame_num 21 --max_frames_num 768`、`streamingtom` 默认无界 OQM 等）。
+  - `suprkv` 除 `budget_tokens`（扫描 `2048 / 4096 / 6144 / 8192 / 10240`，即 `2K / 4K / 6K / 8K / 10K`）外，其余参数完全遵循 `run_methods.sh` 中的 `suprkv_args`。
+  - 右子图测量全部方法随输入帧数增至 `3,000` 帧（`0.5 FPS`，含 `native` 全上下文推理基线至实测 OOM 点）的峰值显存与 CPU 卸载内存；其中右图 `SuPr-KV` 曲线展示 `budget_tokens = 6144`（`6K`）的实测数据。
+- **双卡隔离实测**：通过 `--gpus 0,1` 在 GPU 0、1 上维护每卡单进程隔离队列（每张 GPU 同时仅运行一个独立子进程），互不干扰显存峰值统计。
 
 ## 2. 复现命令（在仓库根目录 `/home/zmw/ReKV` 执行）
 
 ```bash
-# 1. 在单张空闲 GPU（如 GPU 2）上依次串行实测各方法峰值显存与 1 小时持久 KV 占用
+# 1. 使用 GPU 0, 1 两张卡实测所有方法至 3,000 帧的峰值显存与 1 小时持久 KV 占用
 /home/zmw/miniconda3/envs/rekv/bin/python -m experiments.kv_memory_pareto_and_peak.collect_peak_memory \
-    --gpu 2 --resume
+    --gpus 0,1
 
 # 2. 汇总 RVS-ego 准确率与实测 1 小时持久 KV 内存（GPU + CPU Offload, GiB/hour）
 /home/zmw/miniconda3/envs/rekv/bin/python -m experiments.kv_memory_pareto_and_peak.collect_pareto

@@ -4,7 +4,7 @@
 Model: `llava_ov_7b` ONLY.
 Dataset: `rvs_ego` ONLY.
 Method configs: strictly follow `run_methods.sh` defaults, with `SuPr-KV` multi-budget
-settings (`2048`, `4096`, `8192`, `16384` tokens).
+settings (`2048`, `4096`, `6144`, `8192`, `10240` tokens).
 """
 from __future__ import annotations
 
@@ -155,13 +155,13 @@ def _analytical_kv_1h(entry_id: str, budget_tokens: int | None = None) -> dict[s
             "kv_source": "analytical_1800f_0.5fps_ratio0.6",
         }
     if entry_id == "infinipot":
-        b = (14 + 41 * LLAVA_OV_7B_TOKENS_PER_FRAME) * LLAVA_OV_7B_FP16_TOKEN_BYTES
+        b = (3 + 31 * LLAVA_OV_7B_TOKENS_PER_FRAME) * LLAVA_OV_7B_FP16_TOKEN_BYTES
         return {
             "kv_bytes_per_hour": b,
             "kv_gib_per_hour": b / GIB,
             "gpu_kv_gib_per_hour": b / GIB,
             "cpu_kv_gib_per_hour": 0.0,
-            "kv_source": "analytical_block41_keep31",
+            "kv_source": "analytical_block31_keep21",
         }
     if entry_id == "livevlm":
         b = 12000 * LLAVA_OV_7B_FP16_TOKEN_BYTES
@@ -218,7 +218,8 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
         "livevlm": {"accuracy_pct": None, "average_score": None, "note": ""},
         "suprkv_2k": {"accuracy_pct": None, "average_score": None, "note": ""},
         "suprkv_4k": {"accuracy_pct": None, "average_score": None, "note": ""},
-        "suprkv_16k": {"accuracy_pct": None, "average_score": None, "note": ""},
+        "suprkv_6k": {"accuracy_pct": None, "average_score": None, "note": ""},
+        "suprkv_10k": {"accuracy_pct": None, "average_score": None, "note": ""},
     }
     if not overrides_path.exists():
         overrides_path.write_text(
@@ -267,6 +268,19 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             ],
         },
         {
+            "id": "suprkv_6k",
+            "method": "suprkv",
+            "style_key": "suprkv",
+            "label": "SuPr-KV (6K)",
+            "short_budget": "6K",
+            "budget_tokens": 6144,
+            "profile_id": "suprkv_6k",
+            "result_candidates": [
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_6144/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_6144/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
+            ],
+        },
+        {
             "id": "suprkv_8k",
             "method": "suprkv",
             "style_key": "suprkv",
@@ -281,16 +295,16 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             ],
         },
         {
-            "id": "suprkv_16k",
+            "id": "suprkv_10k",
             "method": "suprkv",
             "style_key": "suprkv",
-            "label": "SuPr-KV (16K)",
-            "short_budget": "16K",
-            "budget_tokens": 16384,
-            "profile_id": "suprkv_16k",
+            "label": "SuPr-KV (10K)",
+            "short_budget": "10K",
+            "budget_tokens": 10240,
+            "profile_id": "suprkv_10k",
             "result_candidates": [
-                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_16384/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
-                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_16384/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_10240/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_10240/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
             ],
         },
         {
@@ -326,8 +340,8 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "budget_tokens": None,
             "profile_id": "infinipot",
             "result_candidates": [
-                local_runs / "results/infinipot/llava_ov_7b/rvs_ego/infinipot-v_block41_keep31_frames768_tar0.5_query0.25_pool0_perframe0_gen300/fps_2/results.json",
-                repo_results / "infinipot/llava_ov_7b/rvs_ego/infinipot-v_block41_keep31_frames768_tar0.5_query0.25_pool0_perframe0_gen300/fps_2/results.json",
+                local_runs / "results/infinipot/llava_ov_7b/rvs_ego/infinipot-v_block31_keep21_frames768_tar0.5_query0.25_pool0_perframe0_gen300/fps_2/results.json",
+                repo_results / "infinipot/llava_ov_7b/rvs_ego/infinipot-v_block31_keep21_frames768_tar0.5_query0.25_pool0_perframe0_gen300/fps_2/results.json",
             ],
         },
         {

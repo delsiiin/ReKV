@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Sequentially profile Peak GPU Memory vs. Input Frames and 1-hour Persistent KV Cache on ONE GPU.
+"""Profile Peak GPU Memory vs. Input Frames (up to 3,000 frames) and 1-hour Persistent KV Cache.
 
 All baseline parameters strictly follow `run_methods.sh` on `llava_ov_7b` + `rvs_ego`.
-Only `suprkv` varies `budget_tokens` (2048, 4096, 8192, 16384).
-Each profile runs sequentially in a fresh isolated subprocess on the selected single GPU
-(`--gpu`), streaming live progress to stdout and `outputs/per_method/<profile>.log`.
+Only `suprkv` varies `budget_tokens` (2048, 4096, 6144, 8192, 10240).
+Supports 1 or more GPUs (`--gpus 0,1`), running at most ONE isolated subprocess per GPU at a time,
+streaming live progress to stdout and `outputs/per_method/<profile>.log`.
 
 Usage (from repository root):
   /home/zmw/miniconda3/envs/rekv/bin/python -m experiments.kv_memory_pareto_and_peak.collect_peak_memory \
-      --gpu 2 --resume
+      --gpus 0,1
 """
 from __future__ import annotations
 
@@ -17,8 +17,10 @@ import gc
 import json
 import os
 from pathlib import Path
+import queue
 import subprocess
 import sys
+import threading
 import time
 from typing import Any
 
@@ -34,11 +36,16 @@ from experiments.kv_memory_pareto_and_peak.methods_spec import (
     unique_tensor_bytes,
 )
 
-DEFAULT_FRAMES = [32, 96, 256, 512, 768, 1024, 1408, 1800]
-NATIVE_FRAMES = [32, 96, 256, 512, 768, 1024, 1280, 1408, 1600, 1800]
+DEFAULT_FRAMES = [32, 96, 256, 512, 768, 1024, 1408, 1800, 2400, 3000]
+NATIVE_FRAMES = [32, 96, 256, 512, 768, 1024, 1280, 1408, 1600, 1800, 2400, 3000]
 
 DEFAULT_VIDEO_ID = "20bc995f-c3de-4789-bd7a-34cf1a313b0c"
 DEFAULT_VIDEO_REL = "data/rvs/ego/videos/20bc995f-c3de-4789-bd7a-34cf1a313b0c.mp4"
+# Same-resolution (1080x1440 @ 30 FPS) real RVS-ego Ego4D videos to extend 0.5-FPS stream beyond 1,800f (1h) up to 3,000f+
+CONTINUATION_VIDEO_RELS = (
+    "data/rvs/ego/videos/0fa75cb3-c4a0-4232-bdc4-15116ed39d88.mp4",
+    "data/rvs/ego/videos/879dd163-7588-45d1-9466-a5deabc59167.mp4",
+)
 DEFAULT_QUESTION = "Did I serve gruel before serving potato balls?"
 
 
@@ -47,10 +54,10 @@ def _suprkv_profile(budget_tokens: int, tag: str, *, in_subplot_b: bool) -> dict
     return {
         "style_key": "suprkv",
         "family": "suprkv",
-        "label": "SuPr-KV" if budget_tokens == 8192 else f"SuPr-KV ({tag})",
+        "label": "SuPr-KV" if in_subplot_b else f"SuPr-KV ({tag})",
         "pareto_label": f"SuPr-KV ({tag})",
         "curve_in_subplot_b": in_subplot_b,
-        "frames": DEFAULT_FRAMES if in_subplot_b else [1800],
+        "frames": DEFAULT_FRAMES,
         "sample_fps": 0.5,
         "qa_max_new_tokens": 256,
         "params": {
@@ -86,7 +93,7 @@ PROFILES: dict[str, dict[str, Any]] = {
             "retrieve_chunk_size": 1,
         },
     },
-    "suprkv_8k": _suprkv_profile(8192, "8K", in_subplot_b=True),
+    "suprkv_8k": _suprkv_profile(8192, "8K", in_subplot_b=False),
     "streamkv": {
         "style_key": "streamkv",
         "family": "streamkv",
@@ -122,8 +129,8 @@ PROFILES: dict[str, dict[str, Any]] = {
         "sample_fps": 2.0,  # Exact run_methods.sh default for infinipot
         "qa_max_new_tokens": 300,
         "params": {
-            "block_size": 41,
-            "compress_frame_num": 31,
+            "block_size": 31,
+            "compress_frame_num": 21,
             "compression_method": "infinipot-v",
             "max_frames_num": 768,
             "tar_ratio": 0.5,
@@ -171,16 +178,30 @@ PROFILES: dict[str, dict[str, Any]] = {
         "qa_max_new_tokens": 256,
         "params": {},
     },
-    # Additional SuPr-KV budget settings for Subplot (a) Pareto budget sweep
+    # Additional SuPr-KV budget settings (2K, 4K, 6K, 8K, 10K; Subplot (b) uses 6K)
     "suprkv_2k": _suprkv_profile(2048, "2K", in_subplot_b=False),
     "suprkv_4k": _suprkv_profile(4096, "4K", in_subplot_b=False),
-    "suprkv_16k": _suprkv_profile(16384, "16K", in_subplot_b=False),
+    "suprkv_6k": _suprkv_profile(6144, "6K", in_subplot_b=True),
+    "suprkv_10k": _suprkv_profile(10240, "10K", in_subplot_b=False),
 }
 
-# Sequential single-GPU execution order
+# Longest tasks scheduled first for balanced 2-GPU execution (`--gpus 0,1`)
 DEFAULT_PROFILE_ORDER = [
+    "streamkv",
+    "infinipot",
     "rekv",
     "suprkv_8k",
+    "streamingtom",
+    "livevlm",
+    "native",
+    "suprkv_2k",
+    "suprkv_4k",
+    "suprkv_6k",
+    "suprkv_10k",
+]
+
+CANONICAL_MERGE_ORDER = [
+    "rekv",
     "streamkv",
     "infinipot",
     "streamingtom",
@@ -188,7 +209,9 @@ DEFAULT_PROFILE_ORDER = [
     "native",
     "suprkv_2k",
     "suprkv_4k",
-    "suprkv_16k",
+    "suprkv_6k",
+    "suprkv_8k",
+    "suprkv_10k",
 ]
 
 
@@ -314,6 +337,44 @@ def _ask_probe_question(family: str, runtime: Any, question: str, qa_max_new_tok
     return ans, 0
 
 
+def _chained_rvs_ego_frames(primary_video: Path, fps: float, max_frames: int):
+    """Yield real RVS-ego frames at `fps` up to `max_frames`.
+
+    Frames 1..1,800 (0..3,600s = 1.0 hour at 0.5 FPS) come exclusively from `primary_video`,
+    preserving exact single-video 1-hour parity. Frames >1,800 continue seamlessly from
+    same-resolution (1080x1440 @ 30 FPS) RVS-ego videos with monotonic timestamps.
+    """
+    from video_qa.sampling import sampled_frames
+
+    video_chain = [primary_video]
+    for rel in CONTINUATION_VIDEO_RELS:
+        cand = (REPO_ROOT / rel).resolve()
+        if cand.is_file() and cand != primary_video.resolve():
+            video_chain.append(cand)
+
+    yielded = 0
+    time_offset = 0.0
+    first_cap = int(round(3600.0 * fps))
+    for v_idx, vpath in enumerate(video_chain):
+        if yielded >= max_frames:
+            break
+        per_video_cap = first_cap if (v_idx == 0 and len(video_chain) > 1) else (max_frames - yielded)
+        taken = 0
+        last_ts = 0.0
+        gen = sampled_frames(str(vpath), fps)
+        try:
+            for ts, frame in gen:
+                yield time_offset + float(ts), frame
+                last_ts = float(ts)
+                yielded += 1
+                taken += 1
+                if yielded >= max_frames or taken >= per_video_cap:
+                    break
+        finally:
+            gen.close()
+        time_offset += max(3600.0, last_ts + (1.0 / fps))
+
+
 def run_single_worker(
     profile_id: str,
     model_name: str,
@@ -325,7 +386,6 @@ def run_single_worker(
     """Isolated single-GPU worker: profiles one method across requested frame counts + 1h KV."""
     import numpy as np
     import torch
-    from video_qa.sampling import sampled_frames
 
     profile = PROFILES[profile_id]
     family = profile["family"]
@@ -333,7 +393,7 @@ def run_single_worker(
     checkpoints = sorted(set(frames_override if frames_override else profile["frames"]))
     max_needed = max(checkpoints)
 
-    # Subplot (b) sweeps controlled Input Frames from the same 0.5 FPS stream (1800 frames = 1.0 hour).
+    # Subplot (b) sweeps controlled Input Frames from the same 0.5 FPS stream (1800f = 1.0h, 3000f = 1.67h).
     stream_fps_for_frames = 0.5
 
     torch.cuda.init()
@@ -362,7 +422,7 @@ def run_single_worker(
 
     if family in ("streamkv", "infinipot"):
         decoded: list[Any] = []
-        gen = sampled_frames(str(video_path), stream_fps_for_frames)
+        gen = _chained_rvs_ego_frames(video_path, stream_fps_for_frames, max_needed)
         try:
             for _, frame in gen:
                 decoded.append(frame)
@@ -503,7 +563,7 @@ def run_single_worker(
         # for 1-hour RVS-ego evaluation! For Subplot (b) ("vs Input Frames"), we feed exact `sampled_frames`
         # at 0.5 FPS so all curves share identical N input frames; then for LiveVLM we also verify 1-hour
         # `livevlm_vqa.frame_source` if rate differs. (Note: LiveVLM cache saturates at 12,000 tokens either way!)
-        gen = sampled_frames(str(video_path), stream_fps_for_frames)
+        gen = _chained_rvs_ego_frames(video_path, stream_fps_for_frames, max_needed)
         try:
             for timestamp, frame in gen:
                 try:
@@ -692,6 +752,19 @@ def run_single_worker(
     print(f"[{profile_id}] Completed -> {out_file.name} ({payload['total_wall_seconds']}s)\n", flush=True)
 
 
+def _parse_gpu_ids(raw: str) -> list[str]:
+    ids: list[str] = []
+    for part in str(raw).split(","):
+        g = part.strip()
+        if not g:
+            continue
+        if g not in ids:
+            ids.append(g)
+    if not ids:
+        raise ValueError("At least one GPU ID is required in --gpus (e.g. --gpus 0,1).")
+    return ids
+
+
 def coordinate(args: argparse.Namespace) -> None:
     if args.model != "llava_ov_7b":
         raise ValueError("This experiment is restricted to --model llava_ov_7b.")
@@ -700,73 +773,116 @@ def coordinate(args: argparse.Namespace) -> None:
     per_method_dir = out_dir / "per_method"
     per_method_dir.mkdir(parents=True, exist_ok=True)
 
-    gpu_id = str(args.gpu).strip()
-    if not gpu_id or "," in gpu_id:
-        raise ValueError("Sequential single-GPU profiling requires exactly one GPU ID in --gpu (e.g. --gpu 2).")
+    # Remove retired profile files (e.g. suprkv_16k) when running full default suite
+    if not args.profiles:
+        for stale in ("suprkv_16k.json", "suprkv_16k.log"):
+            stale_path = per_method_dir / stale
+            if stale_path.exists():
+                stale_path.unlink()
 
+    gpu_ids = _parse_gpu_ids(args.gpus)
     profiles = args.profiles or DEFAULT_PROFILE_ORDER
     for pid in profiles:
         if pid not in PROFILES:
             raise ValueError(f"Unknown profile {pid!r}; available: {sorted(PROFILES)}")
 
     total = len(profiles)
+    task_queue: queue.Queue[tuple[int, str]] = queue.Queue()
     for idx, pid in enumerate(profiles, start=1):
         out_file = per_method_dir / f"{pid}.json"
-        log_file = per_method_dir / f"{pid}.log"
         if args.resume and out_file.exists():
             print(f"[{idx}/{total}] Skip existing {pid} -> {out_file.name}", flush=True)
             continue
+        task_queue.put((idx, pid))
 
-        cmd = [
-            sys.executable,
-            "-u",
-            str(Path(__file__).resolve()),
-            "--worker-profile",
-            pid,
-            "--model",
-            args.model,
-            "--video-path",
-            str(Path(args.video_path).resolve()),
-            "--question",
-            args.question,
-            "--worker-out",
-            str(out_file),
-        ]
-        if args.frames:
-            cmd.extend(["--frames", *(str(f) for f in args.frames)])
+    print_lock = threading.Lock()
+    errors: list[BaseException] = []
+    stop_event = threading.Event()
 
-        env = os.environ.copy()
-        env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-        env["CUDA_VISIBLE_DEVICES"] = gpu_id
-        env.setdefault("HF_HUB_OFFLINE", "1")
-        env.setdefault("TRANSFORMERS_OFFLINE", "1")
-        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    def _gpu_slot_worker(gpu_id: str) -> None:
+        while not stop_event.is_set():
+            try:
+                idx, pid = task_queue.get_nowait()
+            except queue.Empty:
+                return
+            out_file = per_method_dir / f"{pid}.json"
+            log_file = per_method_dir / f"{pid}.log"
+            cmd = [
+                sys.executable,
+                "-u",
+                str(Path(__file__).resolve()),
+                "--worker-profile",
+                pid,
+                "--model",
+                args.model,
+                "--video-path",
+                str(Path(args.video_path).resolve()),
+                "--question",
+                args.question,
+                "--worker-out",
+                str(out_file),
+            ]
+            if args.frames:
+                cmd.extend(["--frames", *(str(f) for f in args.frames)])
 
-        print(f"=== [{idx}/{total}] Running {pid} sequentially on single GPU {gpu_id} ===", flush=True)
-        with log_file.open("w", encoding="utf-8") as log_stream:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=str(REPO_ROOT),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-            )
-            assert proc.stdout is not None
-            for line in proc.stdout:
-                sys.stdout.write(line)
-                sys.stdout.flush()
-                log_stream.write(line)
-                log_stream.flush()
-            ret = proc.wait()
+            env = os.environ.copy()
+            env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            env["CUDA_VISIBLE_DEVICES"] = gpu_id
+            env.setdefault("HF_HUB_OFFLINE", "1")
+            env.setdefault("TRANSFORMERS_OFFLINE", "1")
+            env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
-        if ret != 0:
-            raise RuntimeError(f"Sequential worker {pid} on GPU {gpu_id} exited with code {ret} (see {log_file})")
+            with print_lock:
+                print(f"=== [{idx}/{total}] Launching {pid} on GPU {gpu_id} ===", flush=True)
+
+            try:
+                with log_file.open("w", encoding="utf-8") as log_stream:
+                    proc = subprocess.Popen(
+                        cmd,
+                        cwd=str(REPO_ROOT),
+                        env=env,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        bufsize=1,
+                    )
+                    assert proc.stdout is not None
+                    for line in proc.stdout:
+                        log_stream.write(line)
+                        log_stream.flush()
+                        stripped = line.rstrip("\r\n")
+                        if stripped and not stripped.startswith("Loading weights:"):
+                            with print_lock:
+                                sys.stdout.write(f"[GPU {gpu_id}] {stripped}\n")
+                                sys.stdout.flush()
+                    ret = proc.wait()
+                if ret != 0:
+                    raise RuntimeError(
+                        f"Worker {pid} on GPU {gpu_id} exited with code {ret} (see {log_file})"
+                    )
+            except BaseException as exc:
+                stop_event.set()
+                with print_lock:
+                    errors.append(exc)
+                return
+            finally:
+                task_queue.task_done()
+
+    threads = [
+        threading.Thread(target=_gpu_slot_worker, args=(gid,), daemon=True)
+        for gid in gpu_ids[: max(1, min(len(gpu_ids), total))]
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    if errors:
+        raise errors[0]
 
     # Merge all completed per_method/*.json into canonical peak_memory_vs_frames.json
     merged_profiles: dict[str, Any] = {}
-    for pid in DEFAULT_PROFILE_ORDER:
+    for pid in CANONICAL_MERGE_ORDER:
         pfile = per_method_dir / f"{pid}.json"
         if pfile.exists():
             merged_profiles[pid] = json.loads(pfile.read_text(encoding="utf-8"))
@@ -781,15 +897,25 @@ def coordinate(args: argparse.Namespace) -> None:
         for v in merged_profiles.values()
         if isinstance(v.get("gpu_total_gib"), (int, float))
     ]
+    max_tested_frames = max(
+        (
+            int(r["frames"])
+            for v in merged_profiles.values()
+            for r in (v.get("records") or [])
+        ),
+        default=3000,
+    )
     summary = {
-        "schema_version": 2,
+        "schema_version": 3,
         "experiment": "peak_gpu_memory_vs_input_frames_and_1h_kv_footprint",
-        "execution_mode": "single_gpu_sequential",
-        "gpu_id": gpu_id,
+        "execution_mode": "isolated_per_gpu_pool" if len(gpu_ids) > 1 else "single_gpu_sequential",
+        "gpu_ids": gpu_ids,
         "model": args.model,
         "dataset": "rvs_ego",
         "video_path": args.video_path,
+        "continuation_video_paths": list(CONTINUATION_VIDEO_RELS),
         "one_hour_frames_at_0_5_fps": 1800,
+        "max_input_frames": max_tested_frames,
         "question": args.question,
         "median_model_static_gib": sorted(static_gibs)[len(static_gibs) // 2] if static_gibs else None,
         "gpu_capacity_gib": max(gpu_totals) if gpu_totals else None,
@@ -804,7 +930,13 @@ def coordinate(args: argparse.Namespace) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--gpu", default="2", help="Single physical GPU ID for sequential profiling.")
+    parser.add_argument(
+        "--gpus",
+        "--gpu",
+        dest="gpus",
+        default="0,1",
+        help="Comma-separated GPU IDs (one isolated worker subprocess per GPU, e.g. --gpus 0,1).",
+    )
     parser.add_argument("--model", default="llava_ov_7b", choices=["llava_ov_7b"])
     parser.add_argument("--video-path", default=str(REPO_ROOT / DEFAULT_VIDEO_REL))
     parser.add_argument("--question", default=DEFAULT_QUESTION)
