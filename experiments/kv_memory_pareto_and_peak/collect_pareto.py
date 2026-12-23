@@ -182,6 +182,32 @@ def _analytical_kv_1h(entry_id: str, budget_tokens: int | None = None) -> dict[s
             "cpu_kv_gib_per_hour": 0.0,
             "kv_source": "analytical_1800f_ctr50_oqm4bit",
         }
+    if entry_id == "mukv":
+        total_visual_tokens = ONE_HOUR_FRAMES_0_5_FPS * LLAVA_OV_7B_TOKENS_PER_FRAME
+        n_blocks_49 = total_visual_tokens // 49
+        n_blocks_196 = total_visual_tokens // 196
+        n_blocks_784 = total_visual_tokens // 784
+        kept_tokens = n_blocks_49 * int(49 * 0.1) + n_blocks_196 * int(196 * 0.1) + n_blocks_784 * int(784 * 0.8)
+        repr_bytes = (n_blocks_49 + n_blocks_196 + n_blocks_784) * (4 * 128 * 2)
+        cpu_b = kept_tokens * LLAVA_OV_7B_FP16_TOKEN_BYTES + repr_bytes
+        gpu_b = 14 * LLAVA_OV_7B_FP16_TOKEN_BYTES
+        tot = cpu_b + gpu_b
+        return {
+            "kv_bytes_per_hour": tot,
+            "kv_gib_per_hour": tot / GIB,
+            "gpu_kv_gib_per_hour": gpu_b / GIB,
+            "cpu_kv_gib_per_hour": cpu_b / GIB,
+            "kv_source": "analytical_1800f_0.5fps_g49-196-784_r0.1-0.1-0.8",
+        }
+    if entry_id == "hermes":
+        b = (14 + 6000) * LLAVA_OV_7B_FP16_TOKEN_BYTES
+        return {
+            "kv_bytes_per_hour": b,
+            "kv_gib_per_hour": b / GIB,
+            "gpu_kv_gib_per_hour": b / GIB,
+            "cpu_kv_gib_per_hour": 0.0,
+            "kv_source": "analytical_kv6000",
+        }
     if entry_id == "native":
         b = (14 + ONE_HOUR_FRAMES_0_5_FPS * LLAVA_OV_7B_TOKENS_PER_FRAME) * LLAVA_OV_7B_FP16_TOKEN_BYTES
         return {
@@ -225,6 +251,8 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
         "streamkv": {"accuracy_pct": None, "average_score": None, "note": ""},
         "infinipot": {"accuracy_pct": None, "average_score": None, "note": ""},
         "livevlm": {"accuracy_pct": None, "average_score": None, "note": ""},
+        "mukv": {"accuracy_pct": None, "average_score": None, "note": ""},
+        "hermes": {"accuracy_pct": None, "average_score": None, "note": ""},
         "suprkv_2k": {"accuracy_pct": None, "average_score": None, "note": ""},
         "suprkv_4k": {"accuracy_pct": None, "average_score": None, "note": ""},
         "suprkv_6k": {"accuracy_pct": None, "average_score": None, "note": ""},
@@ -376,6 +404,30 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "result_candidates": [
                 local_runs / "results/llava_ov_7b/rvs_ego/64-0.5/results.json",
                 repo_results / "llava_ov_7b/rvs_ego/64-0.5/results.json",
+            ],
+        },
+        {
+            "id": "mukv",
+            "method": "mukv",
+            "style_key": "mukv",
+            "label": "MuKV",
+            "budget_tokens": None,
+            "profile_id": "mukv",
+            "result_candidates": [
+                local_runs / "results/mukv/llava_ov_7b/rvs_ego/g49-196-784_k20-32-12_comp1_r0.1-0.1-0.8_attention_fft_weighted_fft1-fft_a0.5-0.7-0.8_last_u0_dedup0-0.9_rr1-0.3-0.3-n5_chunk64_gendefault/fps_0.5/results.json",
+                repo_results / "mukv/llava_ov_7b/rvs_ego/g49-196-784_k20-32-12_comp1_r0.1-0.1-0.8_attention_fft_weighted_fft1-fft_a0.5-0.7-0.8_last_u0_dedup0-0.9_rr1-0.3-0.3-n5_chunk64_gendefault/fps_0.5/results.json",
+            ],
+        },
+        {
+            "id": "hermes",
+            "method": "hermes",
+            "style_key": "hermes",
+            "label": "HERMES",
+            "budget_tokens": 6000,
+            "profile_id": "hermes",
+            "result_candidates": [
+                local_runs / "results/hermes/llava_ov_7b/rvs_ego/kv6000_chunk16_st0.1_lt0.3_g0.1-0.3-0.4_rep1.1_temp0_stream1_gendefault/fps_0.5/results.json",
+                repo_results / "hermes/llava_ov_7b/rvs_ego/kv6000_chunk16_st0.1_lt0.3_g0.1-0.3-0.4_rep1.1_temp0_stream1_gendefault/fps_0.5/results.json",
             ],
         },
         {

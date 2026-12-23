@@ -258,8 +258,9 @@ def _plot_pareto_panel(
         "v": 155.0,
         "p": 165.0,
         "P": 160.0,
+        "D": 135.0,
         "X": 150.0,
-        "o": 150.0,
+        "o": 145.0,
     }
     label_offsets_by_id: dict[str, tuple[float, float, str, str]] = {
         "infinipot": (36, -1, "center", "center"),
@@ -267,6 +268,8 @@ def _plot_pareto_panel(
         "streamingtom": (8, -10, "center", "top"),
         "streamkv": (-34, 1, "center", "center"),
         "rekv": (-3, 8, "center", "bottom"),
+        "mukv": (-34, -2, "center", "center"),
+        "hermes": (-6, 10, "center", "bottom"),
         "native": (-12, -10, "center", "top"),
     }
     supr_idx_map = {e["id"]: i for i, e in enumerate(supr_measured)}
@@ -603,8 +606,10 @@ def _plot_peak_memory_panel(
         "native",
         "streamkv",
         "rekv",
+        "mukv",
         "livevlm",
         "streamingtom",
+        "hermes",
         "infinipot",
         suprkv_peak_profile,
     ]
@@ -673,17 +678,22 @@ def _plot_peak_memory_panel(
             )
         )
 
-        # Overlay GPU + Offloaded CPU KV RAM curve & shaded band for CPU-offload methods (ReKV, StreamKV)
+        # Overlay GPU + Offloaded CPU KV RAM curve & shaded band for CPU-offload methods (ReKV, StreamKV, MuKV)
         if max(ys_cpu, default=0.0) > 0.5:
             has_cpu_offload = True
             ys_total = [g + c for g, c in zip(ys_gpu, ys_cpu)]
+            hatch_by_pid = {
+                "rekv": "///",
+                "streamkv": "\\\\\\",
+                "mukv": "...",
+            }
             ax.fill_between(
                 xs,
                 ys_gpu,
                 ys_total,
                 color=st["color"],
-                alpha=0.13,
-                hatch="///" if pid == "rekv" else "\\\\\\",
+                alpha=0.11 if pid == "mukv" else 0.13,
+                hatch=hatch_by_pid.get(pid, "///"),
                 edgecolor=st["color"],
                 linewidth=0.0,
                 zorder=st["zorder"] - 2,
@@ -707,11 +717,11 @@ def _plot_peak_memory_panel(
                 ax.annotate(
                     f"{prof['label']} +RAM ({end_tot:.1f}G, +{end_cpu:.1f}G CPU)",
                     xy=(end_x, end_tot),
-                    xytext=(end_x - 95, 60.8),
+                    xytext=(end_x - 95, 62.5),
                     textcoords="data",
                     ha="right",
                     va="center",
-                    fontsize=6.5,
+                    fontsize=6.4,
                     fontweight="bold",
                     color="#B45309",
                     arrowprops={
@@ -724,15 +734,36 @@ def _plot_peak_memory_panel(
                     bbox={"boxstyle": "round,pad=0.12", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.90},
                     zorder=10,
                 )
+            elif pid == "mukv":
+                ax.annotate(
+                    f"{prof['label']} +RAM ({end_tot:.1f}G, +{end_cpu:.1f}G CPU)",
+                    xy=(end_x, end_tot),
+                    xytext=(end_x - 135, 39.5),
+                    textcoords="data",
+                    ha="right",
+                    va="center",
+                    fontsize=6.4,
+                    fontweight="bold",
+                    color=st["color"],
+                    arrowprops={
+                        "arrowstyle": "->",
+                        "color": st["color"],
+                        "lw": 0.85,
+                        "shrinkA": 1,
+                        "shrinkB": 3,
+                    },
+                    bbox={"boxstyle": "round,pad=0.12", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.90},
+                    zorder=10,
+                )
             else:
                 ax.annotate(
                     f"{prof['label']} +RAM ({end_tot:.1f}G, +{end_cpu:.1f}G CPU)",
                     xy=(end_x, end_tot),
-                    xytext=(end_x - 130, 25.4),
+                    xytext=(end_x - 130, 24.5),
                     textcoords="data",
                     ha="right",
                     va="center",
-                    fontsize=6.5,
+                    fontsize=6.4,
                     fontweight="bold",
                     color=st["color"],
                     arrowprops={
@@ -831,14 +862,16 @@ def render_figure(
         suprkv_peak_profile=suprkv_peak_profile,
     )
 
-    # Desired row-major legend order: Full-KV, ReKV, StreamKV, InfiniPot-V, LiveVLM, StreamingTOM, SuPr-KV (Ours), +Offloaded CPU
+    # Desired row-major legend order across 2 rows of 5
     desired_order = [
         "Full-KV",
         "ReKV",
         "StreamKV",
+        "MuKV",
         "InfiniPot-V",
         "LiveVLM",
         "StreamingTOM",
+        "HERMES",
         "SuPr-KV",
         "Offloaded CPU",
     ]
@@ -852,7 +885,7 @@ def render_figure(
 
     legend_handles.sort(key=_legend_rank)
     if legend_handles:
-        ncol = 4
+        ncol = 5 if len(legend_handles) > 8 else 4
         nrows = (len(legend_handles) + ncol - 1) // ncol
         # Matplotlib fills multi-column legends column-first; transpose so reading order is left-to-right per row.
         transposed_handles = [
@@ -870,9 +903,10 @@ def render_figure(
             facecolor="#FFFFFF",
             edgecolor="#D1D5DB",
             framealpha=0.96,
-            columnspacing=1.1,
-            handletextpad=0.45,
-            handlelength=2.1,
+            fontsize=7.4 if ncol == 5 else 8.0,
+            columnspacing=0.85 if ncol == 5 else 1.1,
+            handletextpad=0.40,
+            handlelength=1.9 if ncol == 5 else 2.1,
         )
         for txt in leg.get_texts():
             txt.set_fontweight("bold")

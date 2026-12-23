@@ -68,6 +68,24 @@ METHOD_STYLES: dict[str, dict[str, Any]] = {
         "markersize": 5.6,
         "zorder": 5,
     },
+    "mukv": {
+        "display": "MuKV",
+        "color": "#6A3D9A",
+        "marker": "D",
+        "linestyle": "--",
+        "linewidth": 1.8,
+        "markersize": 5.6,
+        "zorder": 5,
+    },
+    "hermes": {
+        "display": "HERMES",
+        "color": "#8C564B",
+        "marker": "o",
+        "linestyle": "-",
+        "linewidth": 1.8,
+        "markersize": 5.8,
+        "zorder": 6,
+    },
     "native": {
         "display": "Full-KV",
         "color": "#2B2B2B",
@@ -236,6 +254,43 @@ def measure_persistent_kv(method_family: str, runtime: Any, *, native_last_kv_by
             "gpu_bytes": gpu_bytes,
             "cpu_bytes": 0,
             "cached_tokens_per_layer": seq_tokens,
+        }
+
+    if method_family == "mukv":
+        init_kv = getattr(runtime, "init_kv_cache", None)
+        gpu_bytes = unique_tensor_bytes(init_kv, device_type="cuda")
+        store = getattr(runtime, "multigran_kv_store", None)
+        kv_stores = getattr(store, "kv_stores", None) or {}
+        cpu_payload = [
+            (s.get("keys"), s.get("repr_vectors"))
+            for s in kv_stores.values()
+        ]
+        cpu_bytes = unique_tensor_bytes(cpu_payload, device_type="cpu")
+        blocks_per_gran = {
+            str(gran): len(s.get("keys") or [])
+            for gran, s in kv_stores.items()
+        }
+        return {
+            "total_bytes": cpu_bytes + gpu_bytes,
+            "gpu_bytes": gpu_bytes,
+            "cpu_bytes": cpu_bytes,
+            "blocks_per_granularity": blocks_per_gran,
+        }
+
+    if method_family == "hermes":
+        kv_cache = getattr(runtime, "kv_cache", None)
+        gpu_bytes = unique_tensor_bytes(kv_cache, device_type="cuda")
+        seq_lens = [
+            int(layer.keys.size(2))
+            for layer in getattr(kv_cache, "layers", [])
+            if getattr(layer, "keys", None) is not None
+        ]
+        return {
+            "total_bytes": gpu_bytes,
+            "gpu_bytes": gpu_bytes,
+            "cpu_bytes": 0,
+            "avg_cached_tokens_per_layer": (sum(seq_lens) / len(seq_lens)) if seq_lens else 0.0,
+            "max_cached_tokens_per_layer": max(seq_lens) if seq_lens else 0,
         }
 
     if method_family == "native":

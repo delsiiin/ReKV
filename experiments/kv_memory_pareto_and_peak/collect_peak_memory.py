@@ -167,6 +167,58 @@ PROFILES: dict[str, dict[str, Any]] = {
             "retr_ratio": 0.4,
         },
     },
+    "mukv": {
+        "style_key": "mukv",
+        "family": "mukv",
+        "label": "MuKV",
+        "pareto_label": "MuKV",
+        "curve_in_subplot_b": True,
+        "frames": DEFAULT_FRAMES,
+        "sample_fps": 0.5,
+        "qa_max_new_tokens": 256,
+        "params": {
+            "retrieve_size": 64,
+            "granularities": (49, 196, 784),
+            "granularity_topks": (20, 32, 12),
+            "encode_chunk_size": 64,
+            "enable_compression": True,
+            "keep_ratio_49": 0.1,
+            "keep_ratio_196": 0.1,
+            "keep_ratio_784": 0.8,
+            "importance_method": "attention_fft_weighted",
+            "dedup_enabled": False,
+            "dedup_threshold": 0.90,
+            "fft_enabled": True,
+            "fft_method": "fft",
+            "attention_weight_49": 0.5,
+            "attention_weight_196": 0.7,
+            "attention_weight_784": 0.8,
+            "attention_layer_strategy": "last",
+            "use_unified_layer": False,
+            "enable_rerank": True,
+            "rerank_alpha": 0.3,
+            "rerank_beta": 0.3,
+            "rerank_top_n": 5,
+            "rerank_reverse": False,
+        },
+    },
+    "hermes": {
+        "style_key": "hermes",
+        "family": "hermes",
+        "label": "HERMES",
+        "pareto_label": "HERMES",
+        "curve_in_subplot_b": True,
+        "frames": DEFAULT_FRAMES,
+        "sample_fps": 0.5,
+        "qa_max_new_tokens": 256,
+        "params": {
+            "kv_size": 6000,
+            "encode_chunk_size": 16,
+            "short_term_ratio": 0.1,
+            "long_term_ratio": 0.3,
+            "streaming": "true",
+        },
+    },
     "native": {
         "style_key": "native",
         "family": "native",
@@ -189,8 +241,10 @@ PROFILES: dict[str, dict[str, Any]] = {
 DEFAULT_PROFILE_ORDER = [
     "streamkv",
     "infinipot",
+    "mukv",
     "rekv",
     "suprkv_8k",
+    "hermes",
     "streamingtom",
     "livevlm",
     "native",
@@ -206,6 +260,8 @@ CANONICAL_MERGE_ORDER = [
     "infinipot",
     "streamingtom",
     "livevlm",
+    "mukv",
+    "hermes",
     "native",
     "suprkv_2k",
     "suprkv_4k",
@@ -293,6 +349,28 @@ def _load_runtime(profile: dict[str, Any], model_name: str):
 
         cfg = LiveVLMConfig(**p)
         return LiveVLMRuntime.load(model_path, cfg, max_new_tokens=None)
+
+    if family == "mukv":
+        from model.mukv.config import MuKVConfig
+        from model.mukv.runtime import MuKVRuntime
+
+        torch.manual_seed(0)
+        cfg = MuKVConfig(**p)
+        return MuKVRuntime.load(model_path, cfg, max_new_tokens=None)
+
+    if family == "hermes":
+        from model.hermes.config import HermesConfig
+        from model.hermes.runtime import load_hermes_runtime
+
+        cfg = HermesConfig(**p)
+        return load_hermes_runtime(
+            model_name,
+            model_path,
+            cfg,
+            max_new_tokens=None,
+            sample_fps=float(profile["sample_fps"]),
+            streaming=cfg.resolve_streaming("stream"),
+        )
 
     if family == "native":
         from model.native.runtime import NativeRuntime
@@ -594,7 +672,7 @@ def run_single_worker(
                     checkpoint_idx += 1
                     step_t0 = time.perf_counter()
                     try:
-                        if family in ("streamingtom", "livevlm"):
+                        if family in ("streamingtom", "livevlm", "mukv", "hermes"):
                             runtime.flush()
                         elif family == "suprkv":
                             runtime.close_segment()
