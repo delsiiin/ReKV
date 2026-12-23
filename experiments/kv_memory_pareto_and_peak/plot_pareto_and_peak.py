@@ -179,11 +179,15 @@ def _draw_gradient_block_arrow(
         )
 
 
+def _fmt_kv_gib(val: float) -> str:
+    return f"{val:.2f} GiB"
+
+
 def _plot_pareto_panel(
     ax: plt.Axes,
     pareto_data: dict[str, Any],
     *,
-    show_pending_kv_guides: bool = True,
+    show_pending_kv_guides: bool = False,
 ) -> None:
     """Plot Subplot (a) following the uploaded ThinKV scatter style."""
     entries: list[dict[str, Any]] = pareto_data.get("entries") or []
@@ -193,9 +197,13 @@ def _plot_pareto_panel(
         and e.get("kv_gib_per_hour") is not None
         and e.get("accuracy_pct") is not None
     ]
+    oom_entries = [
+        e for e in entries
+        if e.get("status") == "oom" and e.get("kv_gib_per_hour") is not None
+    ]
     pending = [
         e for e in entries
-        if e.get("status") != "measured" and e.get("kv_gib_per_hour") is not None
+        if e.get("status") not in ("measured", "oom") and e.get("kv_gib_per_hour") is not None
     ]
 
     ax.set_xscale("log")
@@ -204,21 +212,26 @@ def _plot_pareto_panel(
 
     all_x = [
         float(e["kv_gib_per_hour"])
-        for e in (measured + (pending if show_pending_kv_guides else []))
+        for e in (measured + oom_entries + (pending if show_pending_kv_guides else []))
         if e.get("kv_gib_per_hour")
     ]
-    xmin = min(all_x) * 0.58 if all_x else 0.06
-    xmax = max(all_x) * 1.60 if all_x else 30.0
+    xmin = min(min(all_x) * 0.42, 0.088) if all_x else 0.088
+    xmax = max(all_x) * 1.95 if all_x else 36.0
     ax.set_xlim(xmin, xmax)
 
     if measured:
         ys = [float(e["accuracy_pct"]) for e in measured]
-        y_span = max(max(ys) - min(ys), 2.2)
-        ylo = min(ys) - y_span * 1.45
-        yhi = max(ys) + y_span * 1.05
+        y_min_val, y_max_val = min(ys), max(ys)
+        y_span = max(y_max_val - y_min_val, 4.0)
+        if y_span > 12.0:
+            ylo = max(0.0, y_min_val - y_span * 0.30)
+            yhi = y_max_val + y_span * 0.28
+        else:
+            ylo = y_min_val - y_span * 0.62
+            yhi = y_max_val + y_span * 0.44
         ax.set_ylim(ylo, yhi)
     else:
-        ax.set_ylim(50.0, 60.0)
+        ax.set_ylim(44.0, 61.5)
 
     # Connect SuPr-KV multi-budget curve if >= 2 budgets have RVS-ego accuracy
     supr_measured = sorted(
@@ -237,66 +250,161 @@ def _plot_pareto_panel(
             zorder=7,
         )
 
-    # Plot points in reference style: large black-edged star for Ours, black-edged filled circles for baselines
+    # Plot points with marker shapes strictly aligned with METHOD_STYLES / top legend
+    marker_size_by_shape: dict[str, float] = {
+        "*": 300.0,
+        "s": 125.0,
+        "^": 155.0,
+        "v": 155.0,
+        "p": 165.0,
+        "P": 160.0,
+        "X": 150.0,
+        "o": 150.0,
+    }
+    label_offsets_by_id: dict[str, tuple[float, float, str, str]] = {
+        "infinipot": (36, -1, "center", "center"),
+        "livevlm": (8, 8, "center", "bottom"),
+        "streamingtom": (8, -10, "center", "top"),
+        "streamkv": (-34, 1, "center", "center"),
+        "rekv": (-3, 8, "center", "bottom"),
+        "native": (-12, -10, "center", "top"),
+    }
+    supr_idx_map = {e["id"]: i for i, e in enumerate(supr_measured)}
     for e in sorted(measured, key=lambda item: float(item["kv_gib_per_hour"])):
         st = METHOD_STYLES[e["style_key"]]
         x = float(e["kv_gib_per_hour"])
         y = float(e["accuracy_pct"])
+        kv_sub = f"({_fmt_kv_gib(x)})"
         is_ours = e["method"] == "suprkv"
+        m_shape = st["marker"]
 
         if is_ours:
             ax.scatter(
                 [x],
                 [y],
-                s=290,
+                s=300 if len(supr_measured) == 1 else 235,
                 color=st["color"],
-                marker="*",
+                marker=m_shape,
                 edgecolors="#111111",
                 linewidths=1.05,
                 zorder=10,
             )
-            title_txt = (
-                "SuPr-KV\n(Ours)"
-                if len(supr_measured) == 1
-                else f"SuPr-KV ({e.get('short_budget')})"
-            )
-            ax.annotate(
-                title_txt,
-                xy=(x, y),
-                xytext=(11, -3),
-                textcoords="offset points",
-                ha="left",
-                va="center",
-                fontsize=10.0,
-                fontweight="bold",
-                color="#000000",
-                linespacing=1.10,
-                zorder=11,
-            )
+            if len(supr_measured) == 1:
+                ax.annotate(
+                    f"SuPr-KV (Ours)\n{kv_sub}",
+                    xy=(x, y),
+                    xytext=(-10, -12),
+                    textcoords="offset points",
+                    ha="center",
+                    va="top",
+                    fontsize=9.1,
+                    fontweight="bold",
+                    color="#000000",
+                    linespacing=1.12,
+                    zorder=11,
+                )
+            else:
+                s_idx = supr_idx_map[e["id"]]
+                is_anchor = s_idx == len(supr_measured) // 2
+                short_b = e.get("short_budget") or ""
+                dy_b = 8 if (s_idx % 2 == 0) else -10
+                va_b = "bottom" if dy_b > 0 else "top"
+                ax.annotate(
+                    f"{short_b}\n{kv_sub}",
+                    xy=(x, y),
+                    xytext=(0, dy_b),
+                    textcoords="offset points",
+                    ha="center",
+                    va=va_b,
+                    fontsize=7.6,
+                    fontweight="bold",
+                    color=st["color"],
+                    linespacing=1.08,
+                    zorder=11,
+                )
+                if is_anchor:
+                    ax.annotate(
+                        "SuPr-KV (Ours)",
+                        xy=(x, y),
+                        xytext=(0, -28 if dy_b < 0 else -13),
+                        textcoords="offset points",
+                        ha="center",
+                        va="top",
+                        fontsize=9.1,
+                        fontweight="bold",
+                        color="#000000",
+                        zorder=11,
+                    )
         else:
+            is_oom_annotated = e["id"] == "native" and bool(e.get("oom_at_frames"))
             ax.scatter(
                 [x],
                 [y],
-                s=155,
+                s=marker_size_by_shape.get(m_shape, 150.0),
                 color=st["color"],
-                marker="o",
-                edgecolors="#111111",
-                linewidths=0.95,
+                marker=m_shape,
+                edgecolors="#B91C1C" if is_oom_annotated else "#111111",
+                linewidths=1.15 if is_oom_annotated else 0.95,
                 zorder=8,
             )
-            dx, dy, ha = (10, -2, "left")
-            if x > 6.0:
-                dx, ha = -10, "right"
+            dx, dy, ha, va = label_offsets_by_id.get(
+                e["id"],
+                (-8, -9, "center", "top") if x > 6.0 else (9, -2, "left", "center"),
+            )
+            lbl_text = f"{e['label']} (OOM)\n{kv_sub}" if is_oom_annotated else f"{e['label']}\n{kv_sub}"
             ax.annotate(
-                e["label"],
+                lbl_text,
                 xy=(x, y),
                 xytext=(dx, dy),
                 textcoords="offset points",
                 ha=ha,
+                va=va,
+                fontsize=8.5,
+                fontweight="bold" if is_oom_annotated else "normal",
+                color="#991B1B" if is_oom_annotated else "#000000",
+                linespacing=1.12,
+                zorder=11,
+            )
+
+    # Render OOM entries (e.g. Full-KV = 18.84 GiB/h, OOM at 1,600f < 1,800f on 72GB GPU)
+    if oom_entries:
+        ylo_cur, yhi_cur = ax.get_ylim()
+        for e in oom_entries:
+            st = METHOD_STYLES[e["style_key"]]
+            ox = float(e["kv_gib_per_hour"])
+            oy = ylo_cur + 0.16 * (yhi_cur - ylo_cur)
+            kv_sub = f"({_fmt_kv_gib(ox)}, OOM)"
+            ax.axvline(
+                ox,
+                ymin=0.0,
+                ymax=0.30,
+                color="#B91C1C",
+                linestyle=":",
+                linewidth=1.25,
+                alpha=0.82,
+                zorder=4,
+            )
+            ax.scatter(
+                [ox],
+                [oy],
+                s=marker_size_by_shape.get(st["marker"], 150.0),
+                color=st["color"],
+                marker=st["marker"],
+                edgecolors="#B91C1C",
+                linewidths=1.15,
+                zorder=9,
+            )
+            ax.annotate(
+                f"{e['label']}\n{kv_sub}",
+                xy=(ox, oy),
+                xytext=(-9, 2),
+                textcoords="offset points",
+                ha="right",
                 va="center",
-                fontsize=9.4,
-                fontweight="normal",
-                color="#000000",
+                fontsize=8.4,
+                fontweight="bold",
+                color="#991B1B",
+                linespacing=1.12,
                 zorder=11,
             )
 
@@ -304,13 +412,13 @@ def _plot_pareto_panel(
     _draw_gradient_block_arrow(
         ax,
         direction="up",
-        bbox_axes=(0.035, 0.145, 0.125, 0.505),
+        bbox_axes=(0.032, 0.130, 0.112, 0.495),
         label="Accurate",
     )
     _draw_gradient_block_arrow(
         ax,
         direction="left",
-        bbox_axes=(0.130, 0.035, 0.485, 0.145),
+        bbox_axes=(0.120, 0.026, 0.525, 0.120),
         label="Low KV",
     )
 
@@ -318,17 +426,12 @@ def _plot_pareto_panel(
     if show_pending_kv_guides and pending:
         ylo, yhi = ax.get_ylim()
         pending_sorted = sorted(pending, key=lambda item: float(item["kv_gib_per_hour"]))
-        # Explicit 3-tier stagger so closely spaced budgets (e.g. 6K=0.31G, InfiniPot=0.32G, 10K=0.52G, LiveVLM=0.64G) never collide
-        tier_cycle = [0.945, 0.862, 0.945, 0.780, 0.862, 0.945, 0.945, 0.862]
+        tier_cycle = [0.960, 0.895]
         ha_by_id = {
-            "suprkv_2k": "left",
+            "suprkv_2k": "center",
             "suprkv_4k": "center",
-            "suprkv_6k": "right",
-            "infinipot": "center",
+            "suprkv_6k": "center",
             "suprkv_10k": "center",
-            "livevlm": "left",
-            "streamkv": "right",
-            "rekv": "right",
         }
         for idx, e in enumerate(pending_sorted):
             st = METHOD_STYLES[e["style_key"]]
@@ -362,10 +465,9 @@ def _plot_pareto_panel(
                 f"{short_lbl}\n({val_str})",
                 ha=ha_lbl,
                 va="top",
-                fontsize=5.8,
+                fontsize=5.6,
                 color=st["color"],
                 fontweight="bold",
-                bbox={"boxstyle": "round,pad=0.06", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.88},
             )
 
     ax.xaxis.set_major_formatter(mticker.FuncFormatter(lambda v, _: f"{v:g}"))
@@ -474,18 +576,6 @@ def _plot_peak_memory_panel(
         zorder=2,
     )
     _draw_axis_break_slashes(ax, low_share)
-    ax.text(
-        1380,
-        y_split - 0.12,
-        f"Magnified GPU Zone (14.4–{y_split:.1f} GiB)",
-        ha="center",
-        va="top",
-        fontsize=6.5,
-        fontweight="bold",
-        color="#4B5563",
-        bbox={"boxstyle": "round,pad=0.10", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.88},
-        zorder=4,
-    )
 
     static_gib = peak_data.get("median_model_static_gib")
     gpu_cap_gib = peak_data.get("gpu_capacity_gib")
@@ -617,14 +707,21 @@ def _plot_peak_memory_panel(
                 ax.annotate(
                     f"{prof['label']} +RAM ({end_tot:.1f}G, +{end_cpu:.1f}G CPU)",
                     xy=(end_x, end_tot),
-                    xytext=(-4, 7),
-                    textcoords="offset points",
+                    xytext=(end_x - 95, 60.8),
+                    textcoords="data",
                     ha="right",
-                    va="bottom",
+                    va="center",
                     fontsize=6.5,
                     fontweight="bold",
                     color="#B45309",
-                    bbox={"boxstyle": "round,pad=0.10", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.88},
+                    arrowprops={
+                        "arrowstyle": "->",
+                        "color": "#B45309",
+                        "lw": 0.9,
+                        "shrinkA": 1,
+                        "shrinkB": 3,
+                    },
+                    bbox={"boxstyle": "round,pad=0.12", "facecolor": "#FFFFFF", "edgecolor": "none", "alpha": 0.90},
                     zorder=10,
                 )
             else:
@@ -698,12 +795,12 @@ def _plot_peak_memory_panel(
     ax.set_xlim(-60, max_x + 125)
     if max_x >= 2500:
         ax.set_xticks([0, 500, 1000, 1500, 2000, 2500, 3000])
-        ax.set_xlabel("Input Frames (0.5 FPS; 1,800f = 1.0h, 3,000f = 1.67h)")
+        ax.set_xlabel("Input Frames (0.5 FPS)")
     else:
         ax.set_xticks([0, 300, 600, 900, 1200, 1500, 1800])
-        ax.set_xlabel("Input Frames (0.5 FPS; 1,800 Frames = 1.0 Hour)")
+        ax.set_xlabel("Input Frames (0.5 FPS)")
     ax.set_ylabel("Peak Memory: GPU VRAM & CPU RAM (GiB)")
-    ax.set_title("(b) Peak Memory vs. Input Frames (Split Y-Scale)", pad=7)
+    ax.set_title("(b) Peak Memory vs. Input Frames", pad=7)
     _bold_ticks(ax)
     return legend_handles
 
@@ -713,7 +810,7 @@ def render_figure(
     peak_json: Path,
     out_base: Path,
     *,
-    show_pending_kv_guides: bool = True,
+    show_pending_kv_guides: bool = False,
     suprkv_peak_profile: str = "suprkv_6k",
 ) -> tuple[Path, Path]:
     configure_publication_style()
@@ -734,18 +831,41 @@ def render_figure(
         suprkv_peak_profile=suprkv_peak_profile,
     )
 
-    # Put SuPr-KV (Ours) first in the shared legend
-    legend_handles.sort(
-        key=lambda h: (
-            0 if "SuPr-KV" in h.get_label() else (2 if "Offloaded CPU" in h.get_label() else 1)
-        )
-    )
+    # Desired row-major legend order: Full-KV, ReKV, StreamKV, InfiniPot-V, LiveVLM, StreamingTOM, SuPr-KV (Ours), +Offloaded CPU
+    desired_order = [
+        "Full-KV",
+        "ReKV",
+        "StreamKV",
+        "InfiniPot-V",
+        "LiveVLM",
+        "StreamingTOM",
+        "SuPr-KV",
+        "Offloaded CPU",
+    ]
+
+    def _legend_rank(handle: Any) -> int:
+        lbl = handle.get_label()
+        for idx, token in enumerate(desired_order):
+            if token in lbl:
+                return idx
+        return len(desired_order)
+
+    legend_handles.sort(key=_legend_rank)
     if legend_handles:
+        ncol = 4
+        nrows = (len(legend_handles) + ncol - 1) // ncol
+        # Matplotlib fills multi-column legends column-first; transpose so reading order is left-to-right per row.
+        transposed_handles = [
+            legend_handles[r * ncol + c]
+            for c in range(ncol)
+            for r in range(nrows)
+            if r * ncol + c < len(legend_handles)
+        ]
         leg = fig.legend(
-            handles=legend_handles,
+            handles=transposed_handles,
             loc="upper center",
             bbox_to_anchor=(0.5, 1.02),
-            ncol=4,
+            ncol=ncol,
             frameon=True,
             facecolor="#FFFFFF",
             edgecolor="#D1D5DB",
@@ -778,6 +898,7 @@ def main() -> None:
         "--out-base",
         default=str(THIS_DIR / "outputs" / "fig_pareto_and_peak_memory"),
     )
+    parser.add_argument("--show-pending-kv-guides", action="store_true")
     parser.add_argument("--hide-pending-kv-guides", action="store_true")
     parser.add_argument(
         "--suprkv-peak-profile",
@@ -789,7 +910,7 @@ def main() -> None:
         Path(args.pareto_json).resolve(),
         Path(args.peak_json).resolve(),
         Path(args.out_base).resolve(),
-        show_pending_kv_guides=not args.hide_pending_kv_guides,
+        show_pending_kv_guides=bool(args.show_pending_kv_guides and not args.hide_pending_kv_guides),
         suprkv_peak_profile=args.suprkv_peak_profile,
     )
 

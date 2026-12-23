@@ -24,3 +24,13 @@
 # 3. 使用 Matplotlib 生成左右双子图（输出 outputs/fig_pareto_and_peak_memory.pdf 与 .png）
 /home/zmw/miniconda3/envs/rekv/bin/python -m experiments.kv_memory_pareto_and_peak.plot_pareto_and_peak
 ```
+
+## 3. 手动填入或覆盖左图准确率数据
+
+1. 编辑 `experiments/kv_memory_pareto_and_peak/manual_rvs_ego_overrides.json`，将对应键（如 `suprkv_2k`、`suprkv_4k`、`suprkv_6k`、`suprkv_8k`、`suprkv_10k`、`rekv`、`streamkv`、`infinipot`、`streamingtom`、`livevlm`）下的 `"accuracy_pct"` 设为百分数数值（如 `54.80`；保持 `null` 则自动从 `results/` 读取 `results.json`）。
+2. 在仓库根目录执行以下两条命令即可刷新汇总表与图表（无需重跑 GPU）：
+
+```bash
+/home/zmw/miniconda3/envs/rekv/bin/python -m experiments.kv_memory_pareto_and_peak.collect_pareto
+/home/zmw/miniconda3/envs/rekv/bin/python -m experiments.kv_memory_pareto_and_peak.plot_pareto_and_peak
+```

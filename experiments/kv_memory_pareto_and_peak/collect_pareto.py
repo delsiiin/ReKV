@@ -182,6 +182,15 @@ def _analytical_kv_1h(entry_id: str, budget_tokens: int | None = None) -> dict[s
             "cpu_kv_gib_per_hour": 0.0,
             "kv_source": "analytical_1800f_ctr50_oqm4bit",
         }
+    if entry_id == "native":
+        b = (14 + ONE_HOUR_FRAMES_0_5_FPS * LLAVA_OV_7B_TOKENS_PER_FRAME) * LLAVA_OV_7B_FP16_TOKEN_BYTES
+        return {
+            "kv_bytes_per_hour": b,
+            "kv_gib_per_hour": b / GIB,
+            "gpu_kv_gib_per_hour": b / GIB,
+            "cpu_kv_gib_per_hour": 0.0,
+            "kv_source": "analytical_1800f_0.5fps_fp16_full_kv (OOM at 1600f on 72GB GPU)",
+        }
     raise ValueError(f"No analytical fallback for {entry_id}")
 
 
@@ -220,6 +229,7 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
         "suprkv_4k": {"accuracy_pct": None, "average_score": None, "note": ""},
         "suprkv_6k": {"accuracy_pct": None, "average_score": None, "note": ""},
         "suprkv_10k": {"accuracy_pct": None, "average_score": None, "note": ""},
+        "native": {"accuracy_pct": None, "average_score": None, "note": ""},
     }
     if not overrides_path.exists():
         overrides_path.write_text(
@@ -368,6 +378,18 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
                 repo_results / "llava_ov_7b/rvs_ego/64-0.5/results.json",
             ],
         },
+        {
+            "id": "native",
+            "method": "native",
+            "style_key": "native",
+            "label": "Full-KV",
+            "budget_tokens": None,
+            "profile_id": "native",
+            "result_candidates": [
+                local_runs / "results/native/llava_ov_7b/rvs_ego/fps_0.5/results.json",
+                repo_results / "native/llava_ov_7b/rvs_ego/fps_0.5/results.json",
+            ],
+        },
     ]
 
     entries: list[dict[str, Any]] = []
@@ -387,17 +409,26 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
         ci95: tuple[float, float] | None = None
         eval_source: str | None = None
 
-        if rpath is not None:
+        if ov.get("accuracy_pct") is not None:
+            acc_pct = float(ov["accuracy_pct"])
+            avg_score = float(ov["average_score"]) if ov.get("average_score") is not None else None
+            eval_source = f"manual_override ({ov.get('note') or overrides_path.name})"
+        elif rpath is not None:
             rdata = json.loads(rpath.read_text(encoding="utf-8"))
             acc_pct = float(rdata["accuracy"]) * 100.0
             avg_score = float(rdata["average_score"])
             n_questions = sum(1 for k in rdata if k not in ("accuracy", "average_score"))
             ci95 = _video_bootstrap_ci(rpath)
             eval_source = str(rpath.relative_to(REPO_ROOT))
-        elif ov.get("accuracy_pct") is not None:
-            acc_pct = float(ov["accuracy_pct"])
-            avg_score = float(ov["average_score"]) if ov.get("average_score") is not None else None
-            eval_source = f"manual_override ({ov.get('note') or overrides_path.name})"
+
+        prof_meta = (peak_data.get("profiles") or {}).get(sp["profile_id"]) or {}
+        oom_meta = prof_meta.get("oom")
+        if acc_pct is not None:
+            entry_status = "measured"
+        elif eid == "native" and oom_meta:
+            entry_status = "oom"
+        else:
+            entry_status = "pending_eval"
 
         entries.append({
             "id": eid,
@@ -406,7 +437,8 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "label": sp["label"],
             "short_budget": sp.get("short_budget"),
             "budget_tokens": sp.get("budget_tokens"),
-            "status": "measured" if acc_pct is not None else "pending_eval",
+            "status": entry_status,
+            "oom_at_frames": int(oom_meta["oom_at_frames"]) if oom_meta and "oom_at_frames" in oom_meta else None,
             "accuracy_pct": round(acc_pct, 4) if acc_pct is not None else None,
             "average_score": round(avg_score, 4) if avg_score is not None else None,
             "video_bootstrap_ci95_pct": list(ci95) if ci95 is not None else None,

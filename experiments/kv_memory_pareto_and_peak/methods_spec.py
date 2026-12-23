@@ -69,7 +69,7 @@ METHOD_STYLES: dict[str, dict[str, Any]] = {
         "zorder": 5,
     },
     "native": {
-        "display": "Full-Context (Native)",
+        "display": "Full-KV",
         "color": "#2B2B2B",
         "marker": "X",
         "linestyle": ":",
