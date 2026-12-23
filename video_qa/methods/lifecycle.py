@@ -97,3 +97,8 @@ class StreamingTOMLifecycle(NativeLifecycle):
 class MuKVLifecycle(NativeLifecycle):
     def finish_encoding(self):
         self.qa_model.flush()
+
+
+class HermesLifecycle(NativeLifecycle):
+    def finish_encoding(self):
+        self.qa_model.flush()

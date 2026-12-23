@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # 默认执行顺序：可删除不需要的方法，或调整顺序。
-default_methods=(rekv suprkv streamkv infinipot streamingtom livevlm mukv)
+default_methods=(rekv suprkv streamkv infinipot streamingtom livevlm mukv hermes)
 # 默认数据集顺序：可配置一个或多个数据集，按顺序执行。
 # 可用数据集: mlvu qaego4d egoschema activitynet_qa rvs_ego rvs_movie cgbench odvbench ovobench
 #             streamingbench_omni streamingbench_real streamingbench_sqa streamingbench_proactive
@@ -127,11 +127,23 @@ mukv_args=(
     --max_samples 0
 )
 
+hermes_args=(
+    --gpus "${CUDA_VISIBLE_DEVICES:-1}"
+    --model llava_ov_7b
+    --num_chunks 1
+    --sample_fps 0.5
+    --kv_size 6000
+    --encode_chunk_size 16
+    --short_term_ratio 0.1
+    --long_term_ratio 0.3
+    --max_samples 0
+)
+
 usage() {
     cat <<'EOF'
 用法: bash run_methods.sh [--dry-run] [-d|--dataset|--datasets 数据集 ...] [方法 ...] [-- 评估参数 ...]
 
-方法: rekv suprkv streamkv infinipot streamingtom livevlm mukv
+方法: rekv suprkv streamkv infinipot streamingtom livevlm mukv hermes
 数据集: mlvu qaego4d egoschema activitynet_qa rvs_ego rvs_movie cgbench odvbench ovobench
         streamingbench_omni streamingbench_real streamingbench_sqa streamingbench_proactive
 
@@ -215,7 +227,7 @@ while (($#)); do
             add_datasets "${1#-d}"
             ;;
         --) shift; break ;;
-        rekv|suprkv|streamkv|infinipot|streamingtom|livevlm|mukv) methods+=("$1") ;;
+        rekv|suprkv|streamkv|infinipot|streamingtom|livevlm|mukv|hermes) methods+=("$1") ;;
         *) printf '未知方法或选项: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
     shift
@@ -255,7 +267,7 @@ fi
 # 在启动任何评估之前检查完整方法与数据集列表。
 for method in "${methods[@]}"; do
     case "$method" in
-        rekv|suprkv|streamkv|infinipot|streamingtom|livevlm|mukv) ;;
+        rekv|suprkv|streamkv|infinipot|streamingtom|livevlm|mukv|hermes) ;;
         *) printf '未知方法: %s\n' "$method" >&2; exit 2 ;;
     esac
 done
@@ -286,6 +298,7 @@ for dataset in "${datasets[@]}"; do
             livevlm) args=("${livevlm_args[@]}") ;;
             infinipot) args=("${infinipot_args[@]}") ;;
             mukv) args=("${mukv_args[@]}") ;;
+            hermes) args=("${hermes_args[@]}") ;;
         esac
         if [[ -n "$dataset" ]]; then
             command=(python -m video_qa.run_eval --method "$method" "${args[@]}" --dataset "$dataset" "$@")

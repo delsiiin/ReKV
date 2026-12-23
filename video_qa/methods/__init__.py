@@ -1,4 +1,5 @@
 """Register a method here to add loading, CLI, result layout and worker dispatch."""
+from .hermes import HermesMethod
 from .livevlm import LiveVLMMethod
 from .mukv import MuKVMethod
 from .native import NativeMethod
@@ -10,7 +11,7 @@ from .infinipot import InfiniPotMethod
 
 METHODS = {method.name: method for method in (
     ReKVMethod(), SuPrKVMethod(), NativeMethod(), StreamKVMethod(), InfiniPotMethod(), StreamingTOMMethod(),
-    LiveVLMMethod(), MuKVMethod(),
+    LiveVLMMethod(), MuKVMethod(), HermesMethod(),
 )}
 
 

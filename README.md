@@ -25,6 +25,7 @@ Through comprehensive experimentation, we validate the efficacy and practicality
 │   ├── streamkv semantic segments, guided compression, adaptive retrieval
 │   ├── livevlm  clip filtering, VSB cache compression and PaR retrieval
 │   ├── mukv     multi-grained KV cache, dual-signal compression and context reranking
+│   ├── hermes   hierarchical short/mid/long-term KV memory, folding and RoPE re-indexing
 │   ├── streamingtom causal temporal reduction and online quantized memory
 │   ├── infinipot Qwen block prefill and TaR + Value Norm KV compression
 │   └── native original model inference
@@ -227,6 +228,42 @@ python -m video_qa.run_eval --method mukv --model llava_ov_0.5b --dataset rvs_eg
 python -m unittest tests.test_mukv
 ```
 
+### HERMES
+
+Use `--method hermes` with LLaVA-OneVision (`llava_ov_0.5b`, `llava_ov_7b`,
+`llava_ov_72b`) or Qwen2.5-VL (`qwen2_5_vl_3b`, `qwen2_5_vl_7b`, `qwen2_5_vl_72b`)
+presets. The port follows the supplied `HERMES/` source implementation
+(hierarchical short/mid/long-term KV cache memory, top-down cross-layer score
+refinement, long-term summary folding, and 1D RoPE / 3D M-RoPE key re-rotation)
+adapted to the Transformers 5 runtime.
+
+1. Video frames are encoded incrementally in `--encode_chunk_size` (16) frame
+   batches on top of the system/user prompt KV cache. After each chunk (and at
+   each streaming question cutoff), semantic anchor queries (`local`, `global`,
+   and `mixed`) conditioned on the latest conversation history probe layer-wise
+   attention importance once the cache exceeds `--kv_size` (6,000 tokens).
+2. Decoder layers are partitioned by depth (`--short_term_ratio 0.1`,
+   `--long_term_ratio 0.3`) into short-term (exponential recency focus),
+   mid-term (interpolated recency and mixed-query attention), and long-term
+   (global-query attention) memory tiers, refined top-down across layers with
+   tier weights (`--gamma_long 0.4`, `--gamma_mid 0.3`, `--gamma_short 0.1`).
+3. Long-term layers fold pruned visual tokens into a single summary KV token
+   after aligning pruned keys to the summary position via 1D RoPE (OneVision)
+   or 3D M-RoPE (Qwen2.5-VL) delta rotation. Offline benchmarks compact kept
+   positions left after pruning (`--streaming false`), whereas streaming routes
+   preserve logical positions until approaching `max_position_embeddings - 1024`
+   (`--streaming true`, selected automatically via `--streaming auto`). Question
+   and answer tokens are truncated from the KV cache after each turn while
+   conversation history drives subsequent anchor prediction. Results are saved
+   under `results/hermes/<model>/<dataset>/`.
+
+```bash
+bash run_methods.sh hermes -- --dataset rvs_ego --gpus 0 --max_samples 1
+python -m video_qa.run_eval --method hermes --model llava_ov_7b --dataset egoschema --gpus 0 --max_samples 1
+python -m video_qa.run_eval --method hermes --model qwen2_5_vl_7b --dataset rvs_ego --gpus 0 --max_samples 1
+python -m unittest tests.test_hermes
+```
+
 ## Preparation
 
 Our setup: Ubuntu 22.04, CUDA 12.6, 8x Nvidia H800 (80GB)
@@ -279,7 +316,7 @@ Our setup: Ubuntu 22.04, CUDA 12.6, 8x Nvidia H800 (80GB)
 
 ### ODVBench
 
-Use `--dataset odvbench` with `rekv`, `suprkv`, `streamkv`, `streamingtom`, `livevlm`, `mukv`, `infinipot`, or
+Use `--dataset odvbench` with `rekv`, `suprkv`, `streamkv`, `streamingtom`, `livevlm`, `mukv`, `hermes`, `infinipot`, or
 `native`. Place `ODVbench.json`, `TS_Retrieval.zip`, `TOI_Recognition.zip`, and
 `TR_Analysis.zip` in `data/odvbench/`. Workers read extracted MP4s from their
 annotated paths when available, or stage the current video from its ZIP.
@@ -313,7 +350,7 @@ task accuracies by their question counts, following StreamForest's group scorer.
 ### OVO-Bench
 
 Use `--dataset ovobench` with `rekv`, `suprkv`, `streamkv`, `streamingtom`,
-`livevlm`, `mukv`, `infinipot`, or `native`. Place `ovo_bench_new.json` and the
+`livevlm`, `mukv`, `hermes`, `infinipot`, or `native`. Place `ovo_bench_new.json` and the
 unpacked `src_videos/` directory under `data/ovobench/` (for example, concat
 and untar `src_videos.tar.parta*` in `data/ovobench/`). If `src_videos/` is
 absent and pre-chunked clips are unpacked under `data/ovobench/chunked_videos/`,

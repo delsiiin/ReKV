@@ -11,6 +11,7 @@ import numpy as np
 
 from video_qa import run_eval
 from video_qa.eval.eval_proactive import score
+from video_qa.hermes_proactive_vqa import HermesProactiveVQA
 from video_qa.infinipot_proactive_vqa import InfiniPotProactiveVQA
 from video_qa.native_proactive_vqa import NativeProactiveVQA
 from video_qa.rekv_proactive_vqa import ReKVProactiveVQA
@@ -87,7 +88,7 @@ class StreamingBenchTests(unittest.TestCase):
         sample = dict(video_id='v', video_path=str(self.video), conversations=questions)
         for worker in (StreamKVProactiveVQA, ReKVProactiveVQA, NativeProactiveVQA,
                        SuPrKVProactiveVQA, InfiniPotProactiveVQA, StreamingTOMProactiveVQA,
-                       LiveVLMProactiveVQA, MuKVProactiveVQA):
+                       LiveVLMProactiveVQA, MuKVProactiveVQA, HermesProactiveVQA):
             with self.subTest(worker=worker):
                 runtime = Mock()
                 runtime.config = SimpleNamespace(max_frames_num=32)
