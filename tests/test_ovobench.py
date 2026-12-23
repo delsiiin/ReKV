@@ -13,6 +13,7 @@ from video_qa import base, run_eval
 from video_qa.eval.eval_ovobench import score, score_response
 from video_qa.infinipot_ovobench_vqa import InfiniPotOVOBenchVQA
 from video_qa.livevlm_ovobench_vqa import LiveVLMOVOBenchVQA
+from video_qa.mukv_ovobench_vqa import MuKVOVOBenchVQA
 from video_qa.methods import get_method, validate_arguments
 from video_qa.native_ovobench_vqa import NativeOVOBenchVQA
 from video_qa.ovobench import build_prompt, group_videos, ovobench_prefix_length
@@ -137,7 +138,7 @@ class OVOBenchTests(unittest.TestCase):
 
             for cls in (NativeOVOBenchVQA, ReKVOVOBenchVQA, SuPrKVOVOBenchVQA,
                         StreamKVOVOBenchVQA, InfiniPotOVOBenchVQA, StreamingTOMOVOBenchVQA,
-                        LiveVLMOVOBenchVQA):
+                        LiveVLMOVOBenchVQA, MuKVOVOBenchVQA):
                 with self.subTest(worker=cls.__name__):
                     runtime = Mock()
                     runtime.config = SimpleNamespace(max_frames_num=32)
@@ -283,7 +284,7 @@ class OVOBenchTests(unittest.TestCase):
             self.assertTrue(all(q['question'].strip() for q in video['conversations']))
 
     def test_launcher_resume_defaults_and_score_only(self):
-        for method in ('native', 'rekv', 'suprkv', 'streamkv', 'infinipot', 'streamingtom', 'livevlm'):
+        for method in ('native', 'rekv', 'suprkv', 'streamkv', 'infinipot', 'streamingtom', 'livevlm', 'mukv'):
             args = run_eval.build_parser().parse_args(['--method', method, '--dataset', 'ovobench'])
             validate_arguments(args, get_method(method))
             if method in ('native', 'infinipot'):

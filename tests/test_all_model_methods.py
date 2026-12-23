@@ -44,7 +44,8 @@ class AllModelMethodsTests(unittest.TestCase):
                         '--method', method_name, '--model', name, '--dataset', 'rvs_ego'])
                     worker = base.build_parser(method_name).parse_args([
                         '--model', name, '--anno_path', 'unused', '--save_dir', 'unused'])
-                    allowed = {'streamkv': ('onevision',), 'infinipot': ('qwen2_5_vl', 'onevision')}.get(method_name)
+                    allowed = {'streamkv': ('onevision',), 'mukv': ('onevision',),
+                               'infinipot': ('qwen2_5_vl', 'onevision')}.get(method_name)
                     if (allowed and model_family(name) not in allowed) or (method_name in ('streamingtom', 'livevlm') and name != 'llava_ov_7b'):
                         for parsed in (args, worker):
                             with self.assertRaises(ValueError):

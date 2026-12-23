@@ -24,6 +24,7 @@ Through comprehensive experimentation, we validate the efficacy and practicality
 │   ├── suprkv  SuPr-KV runtime, compression, and retrieval
 │   ├── streamkv semantic segments, guided compression, adaptive retrieval
 │   ├── livevlm  clip filtering, VSB cache compression and PaR retrieval
+│   ├── mukv     multi-grained KV cache, dual-signal compression and context reranking
 │   ├── streamingtom causal temporal reduction and online quantized memory
 │   ├── infinipot Qwen block prefill and TaR + Value Norm KV compression
 │   └── native original model inference
@@ -195,6 +196,37 @@ bash run_infinipot.sh --dataset rvs_movie --max_samples 1
 bash run_infinipot.sh --model llava_ov_7b --block_size 41 --compress_frame_num 31
 ```
 
+### MuKV
+
+Use `--method mukv` with the repository's LLaVA-OneVision presets (`llava_ov_0.5b`,
+`llava_ov_7b`, `llava_ov_72b`). The port follows the supplied `MuKV/` source
+implementation (multi-grained KV cache + dual-signal token compression +
+two-stage context-aware reranking) adapted to the Transformers 5 runtime.
+
+1. Visual tokens (196 per frame) are partitioned into patch (`49`), frame (`196`)
+   and segment (`784`) blocks and prefilled independently from the system/user
+   initial prompt KV cache.
+2. Dual-signal token compression scores each block's visual tokens by combining
+   normalized incoming attention importance with temporal variation / high-frequency
+   FFT energy (`--fft_method fft|diff|spectral_entropy`), retaining granularity-specific
+   token ratios (`0.1`, `0.1`, `0.8` in the main experiment profile) in chronological
+   order and storing compressed KV blocks plus last-layer mean key representatives on CPU.
+3. On question answering, stage-1 cosine retrieval over-fetches `2 × topk` blocks per
+   granularity (`20`, `32`, `12` target blocks for `--retrieve_size 64`), extracts a
+   global scene context vector from the top-`N` coarse blocks, and reranks medium- and
+   fine-grained blocks by combining query relevance and scene consistency before
+   concatenating retrieved KV blocks with the initial prompt KV for greedy decoding.
+
+Streaming evaluation incrementally encodes visible video prefixes in 64-frame chunks
+and flushes partial chunks at question cutoffs, reusing the multi-grained CPU archive
+across later questions. Results are saved under `results/mukv/<model>/<dataset>/`.
+
+```bash
+bash run_methods.sh mukv -- --dataset rvs_ego --gpus 0 --max_samples 1
+python -m video_qa.run_eval --method mukv --model llava_ov_0.5b --dataset rvs_ego --gpus 0 --max_samples 1
+python -m unittest tests.test_mukv
+```
+
 ## Preparation
 
 Our setup: Ubuntu 22.04, CUDA 12.6, 8x Nvidia H800 (80GB)
@@ -247,7 +279,7 @@ Our setup: Ubuntu 22.04, CUDA 12.6, 8x Nvidia H800 (80GB)
 
 ### ODVBench
 
-Use `--dataset odvbench` with `rekv`, `suprkv`, `streamkv`, `streamingtom`, `livevlm`, `infinipot`, or
+Use `--dataset odvbench` with `rekv`, `suprkv`, `streamkv`, `streamingtom`, `livevlm`, `mukv`, `infinipot`, or
 `native`. Place `ODVbench.json`, `TS_Retrieval.zip`, `TOI_Recognition.zip`, and
 `TR_Analysis.zip` in `data/odvbench/`. Workers read extracted MP4s from their
 annotated paths when available, or stage the current video from its ZIP.
@@ -281,7 +313,7 @@ task accuracies by their question counts, following StreamForest's group scorer.
 ### OVO-Bench
 
 Use `--dataset ovobench` with `rekv`, `suprkv`, `streamkv`, `streamingtom`,
-`livevlm`, `infinipot`, or `native`. Place `ovo_bench_new.json` and the
+`livevlm`, `mukv`, `infinipot`, or `native`. Place `ovo_bench_new.json` and the
 unpacked `src_videos/` directory under `data/ovobench/` (for example, concat
 and untar `src_videos.tar.parta*` in `data/ovobench/`). If `src_videos/` is
 absent and pre-chunked clips are unpacked under `data/ovobench/chunked_videos/`,

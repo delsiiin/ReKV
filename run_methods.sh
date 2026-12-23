@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-export HF_ENDPOINT=https://hf-mirror.com/
-
 # 默认执行顺序：可删除不需要的方法，或调整顺序。
-default_methods=(rekv suprkv streamkv infinipot streamingtom livevlm)
+default_methods=(rekv suprkv streamkv infinipot streamingtom livevlm mukv)
 # 默认数据集顺序：可配置一个或多个数据集，按顺序执行。
 # 可用数据集: mlvu qaego4d egoschema activitynet_qa rvs_ego rvs_movie cgbench odvbench ovobench
 #             streamingbench_omni streamingbench_real streamingbench_sqa streamingbench_proactive
@@ -98,11 +96,42 @@ infinipot_args=(
     --max_samples 0
 )
 
+mukv_args=(
+    --gpus "${CUDA_VISIBLE_DEVICES:-1}"
+    --model llava_ov_7b
+    --num_chunks 1
+    --sample_fps 0.5
+    --retrieve_size 64
+    --granularities 49,196,784
+    --granularity_topks 20,32,12
+    --encode_chunk_size 64
+    --enable_compression true
+    --keep_ratio_49 0.1
+    --keep_ratio_196 0.1
+    --keep_ratio_784 0.8
+    --importance_method attention_fft_weighted
+    --dedup_enabled false
+    --dedup_threshold 0.90
+    --fft_enabled true
+    --fft_method fft
+    --attention_weight_49 0.5
+    --attention_weight_196 0.7
+    --attention_weight_784 0.8
+    --attention_layer_strategy last
+    --use_unified_layer false
+    --enable_rerank true
+    --rerank_alpha 0.3
+    --rerank_beta 0.3
+    --rerank_top_n 5
+    --rerank_reverse false
+    --max_samples 0
+)
+
 usage() {
     cat <<'EOF'
 用法: bash run_methods.sh [--dry-run] [-d|--dataset|--datasets 数据集 ...] [方法 ...] [-- 评估参数 ...]
 
-方法: rekv suprkv streamkv infinipot streamingtom livevlm
+方法: rekv suprkv streamkv infinipot streamingtom livevlm mukv
 数据集: mlvu qaego4d egoschema activitynet_qa rvs_ego rvs_movie cgbench odvbench ovobench
         streamingbench_omni streamingbench_real streamingbench_sqa streamingbench_proactive
 
@@ -186,7 +215,7 @@ while (($#)); do
             add_datasets "${1#-d}"
             ;;
         --) shift; break ;;
-        rekv|suprkv|streamkv|infinipot|streamingtom|livevlm) methods+=("$1") ;;
+        rekv|suprkv|streamkv|infinipot|streamingtom|livevlm|mukv) methods+=("$1") ;;
         *) printf '未知方法或选项: %s\n' "$1" >&2; usage >&2; exit 2 ;;
     esac
     shift
@@ -226,7 +255,7 @@ fi
 # 在启动任何评估之前检查完整方法与数据集列表。
 for method in "${methods[@]}"; do
     case "$method" in
-        rekv|suprkv|streamkv|infinipot|streamingtom|livevlm) ;;
+        rekv|suprkv|streamkv|infinipot|streamingtom|livevlm|mukv) ;;
         *) printf '未知方法: %s\n' "$method" >&2; exit 2 ;;
     esac
 done
@@ -256,6 +285,7 @@ for dataset in "${datasets[@]}"; do
             streamingtom) args=("${streamingtom_args[@]}") ;;
             livevlm) args=("${livevlm_args[@]}") ;;
             infinipot) args=("${infinipot_args[@]}") ;;
+            mukv) args=("${mukv_args[@]}") ;;
         esac
         if [[ -n "$dataset" ]]; then
             command=(python -m video_qa.run_eval --method "$method" "${args[@]}" --dataset "$dataset" "$@")

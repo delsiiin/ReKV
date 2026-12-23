@@ -50,7 +50,8 @@ class EvalDeviceTests(unittest.TestCase):
     def test_every_method_and_model_assigns_one_selected_gpu_per_worker(self):
         for method_name, method in METHODS.items():
             for model in MODEL_PATHS:
-                allowed = {'streamkv': ('onevision',), 'infinipot': ('qwen2_5_vl', 'onevision')}.get(method_name)
+                allowed = {'streamkv': ('onevision',), 'mukv': ('onevision',),
+                           'infinipot': ('qwen2_5_vl', 'onevision')}.get(method_name)
                 if (allowed and model_family(model) not in allowed) or (method_name in ('streamingtom', 'livevlm') and model != 'llava_ov_7b'):
                     continue
                 args = run_eval.build_parser().parse_args([
@@ -106,7 +107,8 @@ class SingleDeviceLoadingTests(unittest.TestCase):
         }
         for method_name, method in METHODS.items():
             for family, (model_class, processor_class, rekv_class) in backbones.items():
-                allowed = {'streamkv': ('onevision',), 'infinipot': ('qwen2_5_vl', 'onevision')}.get(method_name)
+                allowed = {'streamkv': ('onevision',), 'mukv': ('onevision',),
+                           'infinipot': ('qwen2_5_vl', 'onevision')}.get(method_name)
                 if (allowed and family not in allowed) or (method_name in ('streamingtom', 'livevlm') and family != 'onevision'):
                     continue
                 preset = {'onevision': 'llava_ov_7b', 'video_llava': 'video_llava_7b',
