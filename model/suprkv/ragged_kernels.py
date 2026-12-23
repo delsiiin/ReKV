@@ -26,6 +26,7 @@ def _read(P, S, Z, token, channel, N, D: tl.constexpr, BITS, GROUP, WORDS, GROUP
 @triton.jit
 def _restore(DESC, KOUT, VOUT, FREQ, D: tl.constexpr, HALF: tl.constexpr,
              DISTANCE, DTYPE: tl.constexpr, RANK_STEPS: tl.constexpr,
+             MROPE_T_END: tl.constexpr,
              BT: tl.constexpr, BD: tl.constexpr):
     row = DESC + tl.program_id(1)*23
     kp, ks, kz = tl.load(row), tl.load(row+1), tl.load(row+2)
@@ -55,12 +56,22 @@ def _restore(DESC, KOUT, VOUT, FREQ, D: tl.constexpr, HALF: tl.constexpr,
             lo = tl.where(go_right, mid+1, lo)
         rank += lo
     kval = _read(kp, ks, kz, t[:, None], d[None, :], n, D, bits, group, kw, kg, kt, kd, True, DTYPE)
-    partner = tl.where(d<2*HALF, tl.where(d<HALF, d+HALF, d-HALF), d)
-    other_k = _read(kp, ks, kz, t[:, None], partner[None, :], n, D, bits, group, kw, kg, kt, kd, True, DTYPE)
-    freq = tl.load(FREQ+d%HALF, d<2*HALF, 0).to(tl.float32)
-    angle = (logical+rank-ids-source).to(tl.float32)[:, None]*DISTANCE*freq[None, :]
-    rotated = kval*libdevice.cos(angle) + tl.where(d[None, :]<HALF, -other_k, other_k)*libdevice.sin(angle)
-    kval = tl.where(d[None, :]<2*HALF, rotated, kval)
+    if MROPE_T_END == 0:
+        partner = tl.where(d<2*HALF, tl.where(d<HALF, d+HALF, d-HALF), d)
+        other_k = _read(kp, ks, kz, t[:, None], partner[None, :], n, D, bits, group, kw, kg, kt, kd, True, DTYPE)
+        freq = tl.load(FREQ+d%HALF, d<2*HALF, 0).to(tl.float32)
+        angle = (logical+rank-ids-source).to(tl.float32)[:, None]*DISTANCE*freq[None, :]
+        rotated = kval*libdevice.cos(angle) + tl.where(d[None, :]<HALF, -other_k, other_k)*libdevice.sin(angle)
+        kval = tl.where(d[None, :]<2*HALF, rotated, kval)
+    else:
+        if source != 0:
+            partner = tl.where(d<2*HALF, tl.where(d<HALF, d+HALF, d-HALF), d)
+            other_k = _read(kp, ks, kz, t[:, None], partner[None, :], n, D, bits, group, kw, kg, kt, kd, True, DTYPE)
+            freq = tl.load(FREQ+d%HALF, d<2*HALF, 0).to(tl.float32)
+            angle = source.to(tl.float32)*DISTANCE*freq[None, :]
+            rotated = kval*libdevice.cos(angle) + tl.where(d[None, :]<HALF, -other_k, other_k)*libdevice.sin(angle)
+            in_t = ((d % HALF) < MROPE_T_END) & (d < 2*HALF)
+            kval = tl.where(in_t[None, :], rotated, kval)
     vval = _read(vp, vs, vz, t[:, None], d[None, :], n, D, bits, group, vw, vg, vt, vd, False, DTYPE)
     out = (destination+rank[:, None])*D+d[None, :]
     mask = (t[:, None]<n) & (d[None, :]<D)
@@ -69,7 +80,7 @@ def _restore(DESC, KOUT, VOUT, FREQ, D: tl.constexpr, HALF: tl.constexpr,
 
 
 @triton.jit(do_not_specialize=['M', 'GENERATED'])
-def _append(Q, K, V, QOUT, KOUT, VOUT, OFFSETS, LENGTHS, FREQ,
+def _append(Q, K, V, QOUT, KOUT, VOUT, OFFSETS, LENGTHS, ROPE_BASES, FREQ,
             M, GENERATED, D: tl.constexpr, G: tl.constexpr, HALF: tl.constexpr,
             DISTANCE, BT: tl.constexpr, BD: tl.constexpr):
     h = tl.program_id(1)
@@ -77,8 +88,9 @@ def _append(Q, K, V, QOUT, KOUT, VOUT, OFFSETS, LENGTHS, FREQ,
     t = tl.program_id(0)*BT+tl.arange(0, BT)
     d = tl.arange(0, BD)
     partner = tl.where(d<2*HALF, tl.where(d<HALF, d+HALF, d-HALF), d)
-    base = tl.load(LENGTHS+hk)+GENERATED
-    angle = (base+t).to(tl.float32)[:, None]*DISTANCE*tl.load(FREQ+d%HALF, d<2*HALF, 0)[None, :]
+    seq_base = tl.load(LENGTHS+hk)+GENERATED
+    rope_base = tl.load(ROPE_BASES+hk)+GENERATED
+    angle = (rope_base+t).to(tl.float32)[:, None]*DISTANCE*tl.load(FREQ+d%HALF, d<2*HALF, 0)[None, :]
     cos, sin = libdevice.cos(angle), libdevice.sin(angle)
     mask = (t[:, None]<M) & (d[None, :]<D)
     q = tl.load(Q+(h*M+t[:, None])*D+d[None, :], mask, 0).to(tl.float32)
@@ -91,7 +103,7 @@ def _append(Q, K, V, QOUT, KOUT, VOUT, OFFSETS, LENGTHS, FREQ,
         kp = tl.load(K+(hk*M+t[:, None])*D+partner[None, :], mask, 0).to(tl.float32)
         kr = k*cos + tl.where(d[None, :]<HALF, -kp, kp)*sin
         v = tl.load(V+(hk*M+t[:, None])*D+d[None, :], mask, 0)
-        out = (tl.load(OFFSETS+hk)+base+t[:, None])*D+d[None, :]
+        out = (tl.load(OFFSETS+hk)+seq_base+t[:, None])*D+d[None, :]
         tl.store(KOUT+out, tl.where(d[None, :]<2*HALF, kr, k), mask)
         tl.store(VOUT+out, v, mask)
 
@@ -143,14 +155,15 @@ def _merge(ACC, MAX, SUM, OUT, ROWS, SPLITS, D: tl.constexpr, BS: tl.constexpr, 
     tl.store(OUT+row*D+d, out, d<D)
 
 
-def materialize(cache, descriptors, max_tokens, rope, source_dtype):
+def materialize(cache, descriptors, max_tokens, rope, source_dtype, *, mrope_t_end=0):
     desc = torch.tensor(descriptors, dtype=torch.int64, device='cpu').to(cache.key.device, non_blocking=True)
     dim = cache.key.shape[-1]
     dtype = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[source_dtype]
     with torch.cuda.device(cache.key.device):
         _restore[(triton.cdiv(max_tokens, 16), len(descriptors))](
             desc, cache.key, cache.value, rope.inv_freq, dim, rope.inv_freq.numel(), rope.distance_scale,
-            dtype, max_tokens.bit_length(), 16, triton.next_power_of_2(dim), enable_fp_fusion=False)
+            dtype, max_tokens.bit_length(), int(mrope_t_end), 16, triton.next_power_of_2(dim),
+            enable_fp_fusion=False)
 
 
 def append_and_attend(cache, query, key, value, rope):
@@ -168,9 +181,10 @@ def append_and_attend(cache, query, key, value, rope):
     else:
         acc, mx, den = cache.scratch
     rotated, out = torch.empty_like(query), torch.empty_like(query)
+    rope_bases = cache.base_lengths if cache.rope_bases is None else cache.rope_bases
     with torch.cuda.device(query.device):
         _append[(triton.cdiv(m, 16), h)](query, key, value, rotated, cache.key, cache.value,
-            cache.offsets, cache.base_lengths, rope.inv_freq, m, cache.generated, d, group,
+            cache.offsets, cache.base_lengths, rope_bases, rope.inv_freq, m, cache.generated, d, group,
             rope.inv_freq.numel(), rope.distance_scale, 16, max(16, triton.next_power_of_2(d)), enable_fp_fusion=False)
         _attend[(triton.cdiv(m, 16), h, splits)](rotated, cache.key, cache.value,
             cache.offsets, cache.base_lengths, acc, mx, den, m, cache.generated, h, group, d,

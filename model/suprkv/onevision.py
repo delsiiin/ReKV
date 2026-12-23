@@ -78,11 +78,12 @@ class OneVisionEngine:
         self.tokenizer = self.processor.tokenizer
         self.prefix = self.tokenizer(INITIAL_PROMPTS[self.family], return_tensors='pt').input_ids.to(self.device)
         self.sink_tokens = self.prefix.shape[1]
-        local = config['recent_frames']*self.frame_tokens
+        local = config['recent_frames'] * (self.frame_tokens or 196)
         patch_hf(self.decoder, attention_factory=streaming_attention_forward,
                  n_local=local, n_init=self.sink_tokens,
                  packed_attention=config.get('packed_attention', False),
                  fattn=str(device).startswith('cuda') and self.dtype != torch.float32)
+        self._configure_position_bias()
         self.main_summarizer = self.summarizer_class(self.model, self.processor,
             config.get('model_path', 'main'), partial(native_decoder, self.decoder))
         path = validate_summarizer_path(config.get('summarizer_model_path')) if self.scoring_strategy == 'summary' else None
@@ -107,8 +108,33 @@ class OneVisionEngine:
             attn_implementation='sdpa').eval()
         return model, processor
 
+    def _configure_position_bias(self):
+        """Hook for backbones that attach extra RoPE metadata (e.g. Qwen2.5-VL M-RoPE)."""
+
     def _frame_token_count(self):
         return self.frame_tokens
+
+    def _window_frame_tokens(self):
+        if self.frame_tokens is not None:
+            return self.frame_tokens
+        if self.cache is not None and self.cache.frames:
+            return max(f.token_count for f in self.cache.frames.values())
+        return 196
+
+    def _stop_token_ids(self):
+        ids = set()
+        tok_eos = getattr(self.tokenizer, 'eos_token_id', None)
+        if isinstance(tok_eos, int):
+            ids.add(tok_eos)
+        elif isinstance(tok_eos, (list, tuple, set)):
+            ids.update(int(x) for x in tok_eos if x is not None)
+        if not (isinstance(tok_eos, int) and tok_eos < 0):
+            gen_eos = getattr(getattr(self.model, 'generation_config', None), 'eos_token_id', None)
+            if isinstance(gen_eos, int):
+                ids.add(gen_eos)
+            elif isinstance(gen_eos, (list, tuple, set)):
+                ids.update(int(x) for x in gen_eos if x is not None)
+        return ids
 
     def _question_ids(self, text):
         ids = self.tokenizer(text, return_tensors='pt').input_ids
@@ -117,11 +143,11 @@ class OneVisionEngine:
 
     def _set_window(self, mode, max_new_tokens=None, *, qa_prefix_tokens=None):
         if mode == 'encode':
-            window = self.config['recent_frames'] * self.frame_tokens
+            window = self.config['recent_frames'] * self._window_frame_tokens()
         else:
             limit = self.config.get('max_new_tokens', 256) if max_new_tokens is None else max_new_tokens
             if qa_prefix_tokens is None:
-                qa_prefix_tokens = self.config['topk'] * self.frame_tokens + 1024
+                qa_prefix_tokens = self.config['topk'] * self._window_frame_tokens() + 1024
             window = qa_prefix_tokens + limit
         for layer in self.decoder.layers:
             layer.self_attn._streaming_n_local = window
@@ -360,17 +386,25 @@ class OneVisionEngine:
         adaptive = self.config.get('adaptive_retrieval', False)
         rotary_tables = {} if adaptive else None
         hits = set()
-        contexts = [RetrieveLayer(snapshot, layer, self.config['topk'], hits, getattr(self, 'profiler', None),
-                                  adaptive_retrieval=adaptive, rotary_tables=rotary_tables)
-                    for layer in range(len(self.decoder.layers))]
         ids = self._question_ids(question).to(self.device)
         prompt_ids = self._question_ids(question_prompt(self.family, question) if prompt is None else prompt)
+        max_pos = getattr(self.decoder.config, 'max_position_embeddings', None)
+        qa_reserved = max(ids.shape[-1], prompt_ids.shape[-1]) + limit
+        contexts = [RetrieveLayer(snapshot, layer, self.config['topk'], hits, getattr(self, 'profiler', None),
+                                  adaptive_retrieval=adaptive, rotary_tables=rotary_tables,
+                                  max_position_embeddings=max_pos, qa_reserved_tokens=qa_reserved)
+                    for layer in range(len(self.decoder.layers))]
         qa_prefix_tokens = None
+        heads, sink_length, _ = snapshot.sink[0][0].shape
         if adaptive:
-            heads, sink_length, _ = snapshot.sink[0][0].shape
             recent = len(snapshot.recent_ids)
             max_frames = min(len(snapshot.frames), recent + heads * (self.config['topk'] - recent))
-            qa_prefix_tokens = sink_length + max_frames * self.frame_tokens + max(ids.shape[-1], prompt_ids.shape[-1])
+            largest = sorted((f.token_count for f in snapshot.frames), reverse=True)[:max_frames]
+            qa_prefix_tokens = sink_length + sum(largest) + max(ids.shape[-1], prompt_ids.shape[-1])
+        elif self.frame_tokens is None:
+            max_frames = min(len(snapshot.frames), self.config['topk'])
+            largest = sorted((f.token_count for f in snapshot.frames), reverse=True)[:max_frames]
+            qa_prefix_tokens = sink_length + sum(largest) + max(ids.shape[-1], prompt_ids.shape[-1]) + 1024
         self._set_window('qa', max_new_tokens=limit, qa_prefix_tokens=qa_prefix_tokens)
         with measure(getattr(self, 'profiler', None), 'retrieval'):
             result = self.decoder(input_ids=ids, past_key_values=contexts, use_cache=True, return_dict=True)
@@ -381,7 +415,7 @@ class OneVisionEngine:
                               past_key_values=past, use_cache=True, return_dict=True)
         del past
         tokens, reason = greedy_token_ids(self.decoder, self.model.lm_head, output,
-                         limit, {self.tokenizer.eos_token_id}, getattr(self, 'check_cancel', lambda: None))
+                         limit, self._stop_token_ids(), getattr(self, 'check_cancel', lambda: None))
         answer = self.tokenizer.decode(
             tokens,
             skip_special_tokens=True,

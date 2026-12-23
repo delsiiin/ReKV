@@ -153,6 +153,9 @@ class StreamingRuntime:
         cutoff = self.last_timestamp if cutoff is None else float(cutoff)
         if cutoff < self.last_timestamp:
             raise ValueError('Question cutoff precedes encoded frames; historical snapshots are unavailable')
+        if hasattr(self.model, 'flush_pending_frames'):
+            # Encode any buffered tail frame (e.g., Qwen2.5-VL odd frame before QA) without lookahead.
+            self._call('flush_pending_frames')
         if self.config.scoring_scope == 'frame':
             # Commit a partial scoring batch before taking the question's view.
             self._call('close_segment')

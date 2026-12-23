@@ -8,12 +8,14 @@ from unittest.mock import patch
 
 import torch
 from transformers import Qwen2_5_VLConfig, Qwen2_5_VLForConditionalGeneration, Qwen2VLVideoProcessor
+from transformers.models.qwen2_5_vl.modeling_qwen2_5_vl import apply_multimodal_rotary_pos_emb
 
 from model.rekv.qwen2_5_vl_vision import frame_features
 from model.rekv.patch import patch_hf
 from model.rekv.qwen2_5_vl_rekv import Qwen2_5_VL_ReKV
 from model.suprkv.onevision import native_decoder
 from model.suprkv.qwen2_5_vl import Qwen2_5_VLEngine, Qwen2_5_VLSummarizer
+from model.suprkv.rotary import build_video_mrope_positions, rotate_at, rotate_at_3d, rotate_temporal_delta
 from model.suprkv.runtime import StreamingConfig, StreamingRuntime
 from video_qa import base, run_eval
 from video_qa.methods.rekv import ReKVMethod
@@ -51,7 +53,8 @@ def tiny_config():
 
 def processor():
     return SimpleNamespace(tokenizer=Tokenizer(), video_processor=Qwen2VLVideoProcessor(
-        patch_size=2, temporal_patch_size=2, merge_size=2))
+        patch_size=2, temporal_patch_size=2, merge_size=2,
+        size=dict(shortest_edge=64, longest_edge=256)))
 
 
 class QwenSupportTests(unittest.TestCase):
@@ -116,12 +119,148 @@ class QwenSupportTests(unittest.TestCase):
         self.assertTrue(model.get_prompt('which?', mc=True).endswith('Best option: ('))
 
     @torch.inference_mode()
+    def test_3d_mrope_rotary_matches_huggingface_apply_multimodal_rotary_pos_emb(self):
+        model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
+        decoder = model.model.language_model
+        rope = SimpleNamespace(inv_freq=decoder.rotary_emb.inv_freq.clone(),
+                               distance_scale=1.0, mrope_section=(1, 1, 2))
+        positions_3d = build_video_mrope_positions(t_pos=7, grid_h=3, grid_w=4, spatial_start=3, device='cpu')
+        q = torch.randn(1, 4, 12, 8)
+        k = torch.randn(1, 2, 12, 8)
+        cos, sin = decoder.rotary_emb(torch.empty(1, 12, 32), positions_3d.unsqueeze(1))
+        ref_q, ref_k = apply_multimodal_rotary_pos_emb(q, k, cos, sin, [1, 1, 2])
+        got_q = rotate_at_3d(q, positions_3d, rope)
+        got_k = rotate_at_3d(k, positions_3d, rope)
+        torch.testing.assert_close(got_q, ref_q, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(got_k, ref_k, atol=1e-5, rtol=1e-5)
+        # Temporal delta must match rotating directly to t_pos + delta_t and leave spatial dims unchanged.
+        shifted_pos = positions_3d.clone()
+        shifted_pos[0] += -4
+        expected_shifted = rotate_at_3d(k, shifted_pos, rope)
+        actual_shifted = rotate_temporal_delta(got_k, -4, rope)
+        torch.testing.assert_close(actual_shifted, expected_shifted, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(actual_shifted[..., 1:4], got_k[..., 1:4], atol=0, rtol=0)
+        torch.testing.assert_close(actual_shifted[..., 5:8], got_k[..., 5:8], atol=0, rtol=0)
+        # Text tokens (t == h == w): 1D rotate_at matches 3D M-RoPE identically.
+        text_pos = torch.arange(20, 25)
+        torch.testing.assert_close(
+            rotate_at(q[:, :, :5], text_pos, rope),
+            rotate_at_3d(q[:, :, :5], text_pos.unsqueeze(0).expand(3, -1), rope),
+            atol=1e-6, rtol=1e-6,
+        )
+
+    @torch.inference_mode()
+    def test_suprkv_qwen2_5_vl_uncompressed_matches_native_decoder_with_3d_mrope(self):
+        frames = torch.randint(0, 256, (4, 16, 24, 3), dtype=torch.uint8)
+        native_model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
+        suprkv_model = copy.deepcopy(native_model)
+        proc = processor()
+        config = StreamingConfig(model_family='qwen2_5_vl', device='cpu',
+            budget_tokens=4096, recent_frames=1, topk=8, group_size=8,
+            scoring_strategy='frame_mean_query', max_new_tokens=3)
+        raw_cfg = asdict(config)
+        raw_cfg['compression_enabled'] = False
+        engine = Qwen2_5_VLEngine(raw_cfg, model=suprkv_model, processor=proc)
+
+        # Stream 4 frames at 0.5 fps (timestamps 0, 2, 4, 6 -> 2 temporal patches).
+        for idx in range(4):
+            engine.append_frame(frames[idx].numpy(), float(idx * 2))
+        self.assertEqual(engine.cache.next_id, 2)
+        self.assertEqual(len(engine._pending_frames), 0)
+        f0, f1 = engine.cache.frames[0], engine.cache.frames[1]
+        t_step = int(round(4.0 * engine.tokens_per_second))
+        self.assertEqual(f0.rope_start, engine.sink_tokens + 0)
+        self.assertEqual(f1.rope_start, engine.sink_tokens + t_step)
+        self.assertIsNotNone(f0.grid_hw)
+        self.assertLess(f0.grid_hw[0], f0.grid_hw[1])  # 16x24 landscape aspect ratio preserved.
+
+        # Build the exact native decoder input with the same 2 temporal patches and 3D M-RoPE positions.
+        feat0, _, hw0 = engine._encode_clip_features([frames[0], frames[1]])
+        feat1, _, hw1 = engine._encode_clip_features([frames[2], frames[3]])
+        self.assertEqual(hw0, hw1)
+        sink_len = engine.prefix.shape[1]
+        prompt_ids = engine._question_ids('<|vision_end|>\nwhat?<|im_end|>\n<|im_start|>assistant\n')
+        embed = native_model.model.language_model.get_input_embeddings()
+        native_embeds = torch.cat([embed(engine.prefix), feat0, feat1, embed(prompt_ids)], dim=1)
+        pos_prefix = torch.arange(sink_len).view(1, -1).expand(3, -1)
+        pos_f0 = build_video_mrope_positions(sink_len + 0, hw0[0], hw0[1], sink_len, 'cpu')
+        pos_f1 = build_video_mrope_positions(sink_len + t_step, hw1[0], hw1[1], sink_len, 'cpu')
+        qa_start = max(sink_len + t_step, sink_len + max(hw0) - 1) + 1
+        pos_prompt = torch.arange(qa_start, qa_start + prompt_ids.shape[1]).view(1, -1).expand(3, -1)
+        native_pos = torch.cat([pos_prefix, pos_f0, pos_f1, pos_prompt], dim=1).unsqueeze(1)
+        native_out = native_model.model.language_model(
+            inputs_embeds=native_embeds, position_ids=native_pos, use_cache=True, return_dict=True)
+        native_logits = native_model.lm_head(native_out.last_hidden_state[:, -1:])
+
+        # Run SuPr-KV QA retrieval + prompt prefill and compare final-token logits directly.
+        snapshot = engine.cache.acquire_snapshot(1)
+        hits = set()
+        from model.suprkv.attention import RetrieveLayer
+        q_ids = engine._question_ids('what?')
+        contexts = [RetrieveLayer(snapshot, layer, 8, hits,
+                                  max_position_embeddings=engine.decoder.config.max_position_embeddings,
+                                  qa_reserved_tokens=prompt_ids.shape[1] + 3)
+                    for layer in range(len(engine.decoder.layers))]
+        ret = engine.decoder(input_ids=q_ids, past_key_values=contexts, use_cache=True, return_dict=True)
+        supr_out = engine.decoder(input_ids=prompt_ids, past_key_values=ret.past_key_values,
+                                  use_cache=True, return_dict=True)
+        supr_logits = engine.model.lm_head(supr_out.last_hidden_state[:, -1:])
+        engine.cache.release_snapshot(1)
+        torch.testing.assert_close(supr_logits, native_logits, atol=1e-4, rtol=1e-4)
+
+    @torch.inference_mode()
+    def test_suprkv_qwen2_5_vl_dynamic_aspect_ratio_odd_flush_and_overflow_compaction(self):
+        model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
+        proc = processor()
+        config = StreamingConfig(model_family='qwen2_5_vl', device='cpu',
+            budget_tokens=4096, recent_frames=1, topk=4, group_size=8,
+            scoring_strategy='frame_mean_query', scoring_scope='frame',
+            compression_granularity='head', max_new_tokens=2)
+        engine = Qwen2_5_VLEngine(asdict(config), model=model, processor=proc)
+        with StreamingRuntime(config, lambda _: engine) as runtime:
+            # Landscape video (16x24): 3 frames -> 1 full pair + 1 buffered until ask().
+            landscape = torch.randint(0, 256, (3, 16, 24, 3), dtype=torch.uint8)
+            runtime.append_frame(landscape[0].numpy(), 0.0)
+            self.assertEqual(engine.cache.next_id, 0)
+            self.assertEqual(runtime.memory_stats()['pending_frames'], 1)
+            runtime.append_frame(landscape[1].numpy(), 2.0)
+            self.assertEqual(engine.cache.next_id, 1)
+            self.assertEqual(runtime.memory_stats()['pending_frames'], 0)
+            runtime.append_frame(landscape[2].numpy(), 4.0)
+            self.assertEqual(engine.cache.next_id, 1)
+            self.assertEqual(runtime.memory_stats()['pending_frames'], 1)
+            # Asking with an odd buffered tail flushes without lookahead.
+            ans = runtime.ask('what?')
+            self.assertEqual(ans['answer'], 'a person walks')
+            self.assertEqual(engine.cache.next_id, 2)
+            self.assertEqual(runtime.memory_stats()['pending_frames'], 0)
+            hw_land = engine.cache.frames[0].grid_hw
+            self.assertLess(hw_land[0], hw_land[1])
+
+            # Reset and feed a portrait video (24x16) with huge timestamps to exercise overflow t-compaction.
+            runtime.reset()
+            engine.decoder.config.max_position_embeddings = 64
+            portrait = torch.randint(0, 256, (4, 24, 16, 3), dtype=torch.uint8)
+            for idx, ts in enumerate((0.0, 2.0, 100.0, 102.0)):
+                runtime.append_frame(portrait[idx].numpy(), ts)
+            hw_port = engine.cache.frames[0].grid_hw
+            self.assertGreater(hw_port[0], hw_port[1])
+            self.assertEqual(hw_port, (hw_land[1], hw_land[0]))
+            self.assertEqual(runtime.ask('describe')['answer'], 'a person walks')
+            snapshot = engine.cache.acquire_snapshot(99)
+            deltas, qa_start = snapshot._mrope_layout(
+                engine.sink_tokens, snapshot.frames, max_position_embeddings=64, reserved_tokens=10)
+            engine.cache.release_snapshot(99)
+            self.assertNotEqual(deltas[1], 0)
+            self.assertLessEqual(qa_start + 10, 64)
+
+    @torch.inference_mode()
     def test_native_summary_preserves_spatial_positions_and_decode_offset(self):
         model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
         proc = processor()
         summary = Qwen2_5_VLSummarizer(model, proc, 'tiny')
         features = list(frame_features(model, proc, self.frames).split(1))
-        frames = [dict(index=i, timestamp=float(i)) for i in range(3)]
+        frames = [dict(index=i, timestamp=float(i * 2), t_start=float(i * 2), grid_hw=(14, 14)) for i in range(3)]
         inputs, positions = summary._inputs_and_positions(features, frames)
         self.assertEqual(inputs.shape[1], summary.context_length(features, frames))
         self.assertFalse(torch.equal(positions[0], positions[1]))
@@ -142,33 +281,132 @@ class QwenSupportTests(unittest.TestCase):
 
     @torch.inference_mode()
     def test_suprkv_summary_and_frame_query_compress_answer_resume_reset(self):
+        frames = torch.randint(0, 256, (6, 16, 24, 3), dtype=torch.uint8)
         for strategy in ('summary', 'frame_mean_query'):
             for granularity in ('layer', 'head'):
-                with self.subTest(strategy=strategy, granularity=granularity):
-                    config = StreamingConfig(model_family='qwen2_5_vl', device='cpu',
-                        budget_tokens=1200, recent_frames=1, topk=2, group_size=8,
-                        min_segment_frames=2, max_segment_frames=2,
-                        summary_max_new_tokens=2, max_new_tokens=2,
-                        scoring_strategy=strategy, compression_granularity=granularity)
-                    model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
-                    proc = processor()
-                    engine = Qwen2_5_VLEngine(asdict(config), model=model, processor=proc)
-                    with StreamingRuntime(config, lambda _: engine) as runtime:
-                        for i in range(2):
-                            runtime.append_frame(self.frames[i].numpy(), float(i))
-                        stats = runtime.close_segment()
-                        self.assertEqual(stats['summary_failures'], 0)
-                        self.assertEqual(engine.cache.next_id, 2)
-                        self.assertLessEqual(stats['persistent_bytes'], stats['budget_bytes'])
-                        self.assertEqual(runtime.ask('what happens?')['answer'], 'a person walks')
-                        self.assertIn(runtime.get_prompt('what happens?'), proc.tokenizer.texts)
-                        self.assertFalse(engine.cache.snapshots)
-                        runtime.append_frame(self.frames[2].numpy(), 2.)
-                        runtime.close_segment()
-                        self.assertEqual(engine.cache.next_id, 3)
-                        runtime.reset()
-                        self.assertEqual(engine.cache.next_id, 0)
-                        self.assertEqual(runtime.memory_stats()['retained_frames'], 0)
+                for adaptive in (False, True):
+                    with self.subTest(strategy=strategy, granularity=granularity, adaptive=adaptive):
+                        config = StreamingConfig(model_family='qwen2_5_vl', device='cpu',
+                            budget_tokens=1200, recent_frames=1, topk=2, group_size=8,
+                            min_segment_frames=2, max_segment_frames=2,
+                            summary_max_new_tokens=2, max_new_tokens=2,
+                            scoring_strategy=strategy, compression_granularity=granularity,
+                            adaptive_retrieval=adaptive)
+                        model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
+                        proc = processor()
+                        engine = Qwen2_5_VLEngine(asdict(config), model=model, processor=proc)
+                        with StreamingRuntime(config, lambda _: engine) as runtime:
+                            for i in range(4):
+                                runtime.append_frame(frames[i].numpy(), float(i * 2))
+                            stats = runtime.close_segment()
+                            self.assertEqual(stats['summary_failures'], 0)
+                            self.assertEqual(engine.cache.next_id, 2)
+                            self.assertLessEqual(stats['persistent_bytes'], stats['budget_bytes'])
+                            self.assertEqual(runtime.ask('what happens?')['answer'], 'a person walks')
+                            self.assertIn(runtime.get_prompt('what happens?'), proc.tokenizer.texts)
+                            self.assertFalse(engine.cache.snapshots)
+                            runtime.append_frame(frames[4].numpy(), 8.)
+                            runtime.close_segment()
+                            self.assertEqual(engine.cache.next_id, 3)
+                            runtime.reset()
+                            self.assertEqual(engine.cache.next_id, 0)
+                            self.assertEqual(runtime.memory_stats()['retained_frames'], 0)
+
+    @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required for ragged/packed M-RoPE parity')
+    @torch.inference_mode()
+    def test_suprkv_qwen2_5_vl_cuda_ragged_packed_and_dense_parity(self):
+        frames = torch.randint(0, 256, (6, 16, 24, 3), dtype=torch.uint8)
+        for dtype in (torch.float16, torch.bfloat16):
+            for overflow in (False, True):
+                for adaptive in (False, True):
+                    with self.subTest(dtype=dtype, overflow=overflow, adaptive=adaptive):
+                        torch.manual_seed(11)
+                        # head_dim=16 (64 // 4) matches Triton tl.dot minimum K=16 for packed_kernels.
+                        cfg = Qwen2_5_VLConfig(
+                            text_config=dict(vocab_size=64, hidden_size=64, intermediate_size=96,
+                                num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2,
+                                eos_token_id=63, max_position_embeddings=64 if overflow else 4096,
+                                rope_parameters=dict(rope_type='default', rope_theta=1000000., mrope_section=[2, 3, 3])),
+                            vision_config=dict(depth=2, hidden_size=16, intermediate_size=32, num_heads=2,
+                                patch_size=2, spatial_merge_size=2, temporal_patch_size=2, window_size=8,
+                                out_hidden_size=64, fullatt_block_indexes=[1]),
+                            image_token_id=60, video_token_id=61, vision_start_token_id=58, vision_end_token_id=59)
+                        model = Qwen2_5_VLForConditionalGeneration(cfg).to(device='cuda:0', dtype=dtype).eval()
+                        proc = processor()
+                        config = StreamingConfig(model_family='qwen2_5_vl', device='cuda:0',
+                            budget_tokens=1600, recent_frames=1, topk=2, group_size=8,
+                            scoring_strategy='frame_mean_query', scoring_scope='frame',
+                            frame_score_batch_size=1, compression_granularity='head',
+                            adaptive_retrieval=adaptive, max_new_tokens=2)
+                        engine = Qwen2_5_VLEngine(asdict(config), model=model, processor=proc)
+                        timestamps = (0.0, 2.0, 50.0, 52.0, 100.0, 102.0) if overflow else (0.0, 2.0, 4.0, 6.0, 8.0, 10.0)
+                        for idx, ts in enumerate(timestamps):
+                            engine.append_frame(frames[idx].numpy(), ts)
+                        engine.close_segment()
+                        # Trigger quantization so packed/ragged/dense all exercise low-bit M-RoPE materialization.
+                        engine.cache.budget = max(engine.cache.persistent_bytes() // 2, 1)
+                        try:
+                            engine.cache._enforce_budget()
+                        except MemoryError:
+                            pass
+
+                        snapshot = engine.cache.acquire_snapshot(1)
+                        q_ids = engine._question_ids('what?').to('cuda:0')
+                        p_ids = engine._question_ids(engine.tokenizer.texts[-1] if False else '<|vision_end|>\nwhat?<|im_end|>\n<|im_start|>assistant\n').to('cuda:0')
+                        max_pos = engine.decoder.config.max_position_embeddings
+                        reserved = max(q_ids.shape[-1], p_ids.shape[-1]) + 2
+
+                        def run_qa(mode):
+                            from model.suprkv.attention import RetrieveLayer
+                            hits = set()
+                            contexts = [RetrieveLayer(snapshot, layer, 2, hits,
+                                                      adaptive_retrieval=adaptive,
+                                                      max_position_embeddings=max_pos,
+                                                      qa_reserved_tokens=reserved)
+                                        for layer in range(len(engine.decoder.layers))]
+                            if mode == 'ragged':
+                                ctx = patch('model.suprkv.attention.ragged_supported', return_value=True)
+                                pack_flag = False
+                            elif mode == 'packed':
+                                ctx = patch('model.suprkv.attention.ragged_supported', return_value=False)
+                                pack_flag = True
+                            else:
+                                ctx = patch('model.suprkv.attention.ragged_supported', return_value=False)
+                                pack_flag = False
+                            # Temporarily re-patch packed_attention flag on layer forward via separate closure check.
+                            if pack_flag:
+                                from model.suprkv.attention import streaming_attention_forward
+                                from model.rekv.patch import huggingface_forward
+                                old_fwds = [l.self_attn.forward for l in engine.decoder.layers]
+                                packed_fwd = huggingface_forward(streaming_attention_forward(
+                                    engine.decoder.layers[0].self_attn._streaming_n_local,
+                                    engine.sink_tokens, fattn=True, packed_attention=True))
+                                for l in engine.decoder.layers:
+                                    l.self_attn.forward = packed_fwd.__get__(l.self_attn, type(l.self_attn))
+                            try:
+                                with ctx:
+                                    ret = engine.decoder(input_ids=q_ids, past_key_values=contexts, use_cache=True, return_dict=True)
+                                    out = engine.decoder(input_ids=p_ids, past_key_values=ret.past_key_values, use_cache=True, return_dict=True)
+                                    step1 = engine.decoder(input_ids=torch.tensor([[4]], device='cuda:0'),
+                                                           past_key_values=out.past_key_values, use_cache=True, return_dict=True)
+                                    return out.last_hidden_state, step1.last_hidden_state, hits
+                            finally:
+                                if pack_flag:
+                                    for l, fwd in zip(engine.decoder.layers, old_fwds):
+                                        l.self_attn.forward = fwd
+
+                        engine._set_window('qa', max_new_tokens=2, qa_prefix_tokens=4096)
+                        dense_h0, dense_h1, dense_hits = run_qa('dense')
+                        ragged_h0, ragged_h1, ragged_hits = run_qa('ragged')
+                        packed_h0, packed_h1, packed_hits = run_qa('packed')
+                        engine.cache.release_snapshot(1)
+                        self.assertEqual(dense_hits, ragged_hits)
+                        self.assertEqual(dense_hits, packed_hits)
+                        tol = dict(atol=2e-2, rtol=2e-2) if dtype == torch.bfloat16 else dict(atol=5e-3, rtol=5e-3)
+                        torch.testing.assert_close(ragged_h0, dense_h0, **tol)
+                        torch.testing.assert_close(ragged_h1, dense_h1, **tol)
+                        torch.testing.assert_close(packed_h0, dense_h0, **tol)
+                        torch.testing.assert_close(packed_h1, dense_h1, **tol)
 
     def test_cli_routes_presets_and_custom_paths_to_both_backbones(self):
         for name in (name for name in MODEL_PATHS if model_family(name) == 'qwen2_5_vl'):

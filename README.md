@@ -580,19 +580,24 @@ python -m video_qa.run_eval --method suprkv --model qwen2_5_vl_7b \
     --dataset rvs_ego --max_samples 5 --budget_tokens 8192
 ```
 
-The ReKV/SuPr-KV adapters use fixed 392×392 RGB frames and 196 visual tokens per sampled frame.
-Each frame is independently padded to one temporal patch by the Qwen video processor;
-adjacent sampled frames are never merged. This keeps retrieval indices, recent-frame
-protection and memory accounting aligned with the existing frame-based algorithms.
+The ReKV adapter uses fixed 392×392 RGB frames and 196 visual tokens per sampled frame:
+each frame is independently padded to one temporal patch by the Qwen video processor, and
+retrieval/QA use ReKV's 1D RoPE relocation with Qwen's checkpoint frequencies.
 ReKV requires `n_local >= 196` and automatically bounds encoding chunks by this window.
 
-**Position encoding:** retrieval encoding and QA use the existing ReKV/SuPr-KV
-one-dimensional RoPE relocation, with Qwen's checkpoint frequencies. They do not
-reproduce native full-video temporal/spatial MRoPE. SuPr-KV's isolated main-model
-summaries use native spatial MRoPE with each sampled frame represented as an image,
-and continue decoding at the corresponding RoPE offset. Both scoring strategies
-(`summary`, `frame_mean_query`) and compression granularities (`layer`, `head`) are supported.
-An optional independent summary model still uses the OneVision loader.
+**Native SuPr-KV Qwen2.5-VL:** `suprkv` natively adapts Qwen2.5-VL's multimodal pipeline.
+It uses the checkpoint's default `Qwen2_5_VLProcessor` (preserving dynamic aspect ratio and
+default pixel limits) and merges consecutive pairs of sampled frames into native temporal patches
+(`temporal_patch_size=2`; an odd trailing frame is flushed with single-frame padding at QA or
+segment close without lookahead). On CUDA it loads in native `bfloat16` when supported and stops on
+all checkpoint EOS token IDs. Video encoding, retrieval, QA (across dense, CUDA ragged, and packed
+attention paths), and main-model summaries all use 3D M-RoPE with absolute timestamps on the
+temporal axis (`tokens_per_second`) and native 2D `(h, w)` spatial coordinates; retrieved keys keep
+their original 3D M-RoPE coordinates with zero re-rotation unless exceeding `max_position_embeddings`,
+in which case only the temporal axis is compacted while spatial `(h, w)` remain unchanged. Both
+scoring strategies (`summary`, `frame_mean_query`), compression granularities (`layer`, `head`),
+`adaptive_retrieval`, and CPU offload are supported. An optional independent summary model still
+uses the OneVision loader.
 
 **Native Qwen2.5-VL:** `--method native` loads the original
 `Qwen2_5_VLForConditionalGeneration` and calls its processor and `generate()`.

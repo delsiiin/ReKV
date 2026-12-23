@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from .quantization import PackedKV
-from .rotary import rotate_at
+from .rotary import mrope_section_of, rotate_at, rotate_temporal_delta, temporal_delta_cos_sin
 
 
 @dataclass(frozen=True)
@@ -31,6 +31,17 @@ class AttentionChunk:
             value = value.contiguous()
         return cls(key, value, ranks.contiguous(), angles.cos().contiguous(), angles.sin().contiguous())
 
+    @classmethod
+    def create_mrope(cls, key, value, ranks, delta_t, rope):
+        cos, sin = temporal_delta_cos_sin(delta_t, ranks.numel(), rope, ranks.device)
+        if not isinstance(key, PackedKV):
+            if delta_t != 0:
+                key = rotate_temporal_delta(key, delta_t, rope)
+            else:
+                key = key.contiguous()
+            value = value.contiguous()
+        return cls(key, value, ranks.contiguous(), cos, sin)
+
 
 @dataclass(frozen=True)
 class PackedRotaryCache:
@@ -39,6 +50,8 @@ class PackedRotaryCache:
     dtype: torch.dtype
     # Generated tokens share one dense tail, instead of one kernel per token.
     generated: int = 0
+    # When set (3D M-RoPE QA), text tokens rotate from rope_base + generated.
+    rope_base: int | None = None
 
     def append(self, key, value, rope):
         count = key.shape[-2]
@@ -55,7 +68,8 @@ class PackedRotaryCache:
                                    torch.cat((tail.ranks, ranks)),
                                    dummy, dummy)
             chunks = chunks[:-1]
-        return PackedRotaryCache((*chunks, chunk), self.length + count, self.dtype, self.generated + count)
+        return PackedRotaryCache((*chunks, chunk), self.length + count, self.dtype,
+                                 self.generated + count, self.rope_base)
 
     def materialize(self):
         """Fallback for window rollover; all returned keys are rotated at ranks."""
@@ -84,7 +98,8 @@ class PackedRotaryCache:
     def attend(self, query, rope):
         from .packed_kernels import attention_chunks
         past = self.length - query.shape[-2]
-        q = rotate_at(query, torch.arange(past, self.length, device=query.device), rope)
+        rope_start = past if self.rope_base is None else self.rope_base + self.generated - query.shape[-2]
+        q = rotate_at(query, torch.arange(rope_start, rope_start + query.shape[-2], device=query.device), rope)
         return attention_chunks(q, self.chunks, past)
 
 
@@ -139,12 +154,17 @@ def coalesce(chunks):
     return tuple(merged)
 
 
-def from_frames(sink, frames, layer, rope, dtype, *, head=None):
+def from_frames(sink, frames, layer, rope, dtype, *, head=None, mrope_deltas=None, qa_rope_base=None):
     key, value = sink
     if head is not None:
         key, value = key[head:head+1], value[head:head+1]
+    is_mrope = mrope_section_of(rope) is not None
     ranks = torch.arange(key.shape[1], device=key.device)
-    chunks = [AttentionChunk.create(key, value, ranks, ranks, rope)] if ranks.numel() else []
+    if ranks.numel():
+        chunks = [AttentionChunk.create_mrope(key, value, ranks, 0, rope) if is_mrope
+                  else AttentionChunk.create(key, value, ranks, ranks, rope)]
+    else:
+        chunks = []
     length = key.shape[1]
     for frame in frames:
         entry = frame.layers[layer]
@@ -156,10 +176,14 @@ def from_frames(sink, frames, layer, rope, dtype, *, head=None):
         # causal positions as materialize(). Storage itself need not be sorted.
         ranks = indices.argsort().argsort() + length
         offset = 0
+        delta_t = 0 if (not is_mrope or mrope_deltas is None) else int(mrope_deltas.get(frame.frame_id, 0))
         for k, v, ids in parts:
             rank = ranks[offset:offset+ids.numel()]
             offset += ids.numel()
             if ids.numel():
-                chunks.append(AttentionChunk.create(k, v, rank, ids.long()+frame.rope_start, rope))
+                if is_mrope:
+                    chunks.append(AttentionChunk.create_mrope(k, v, rank, delta_t, rope))
+                else:
+                    chunks.append(AttentionChunk.create(k, v, rank, ids.long()+frame.rope_start, rope))
         length += indices.numel()
-    return PackedRotaryCache(coalesce(chunks), length, dtype)
+    return PackedRotaryCache(coalesce(chunks), length, dtype, rope_base=qa_rope_base)

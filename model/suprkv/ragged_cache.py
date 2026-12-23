@@ -9,6 +9,7 @@ import importlib.util
 import torch
 
 from .quantization import PackedKV, CompactPackedKV
+from .rotary import mrope_section_of
 
 
 def supported(query):
@@ -28,17 +29,25 @@ class RaggedKVCache:
     host_lengths: tuple
     generated: int = 0
     scratch: object = field(default=None, repr=False)
+    rope_bases: torch.Tensor | None = None
+    host_rope_bases: tuple | None = None
 
     @classmethod
-    def allocate(cls, lengths, dim, dtype, device, reserve=1024):
+    def allocate(cls, lengths, dim, dtype, device, reserve=1024, rope_bases=None):
         offsets = [0]
         for length in lengths:
             offsets.append(offsets[-1] + length + reserve)
         key = torch.empty((offsets[-1], dim), dtype=dtype, device=device)
+        rope_bases_tensor = (
+            None if rope_bases is None else
+            torch.tensor(rope_bases, dtype=torch.int32, device='cpu').to(device, non_blocking=True)
+        )
+        host_rope_bases = None if rope_bases is None else tuple(int(x) for x in rope_bases)
         return cls(key, torch.empty_like(key),
                    torch.tensor(offsets[:-1], dtype=torch.int64, device='cpu').to(device, non_blocking=True),
                    torch.tensor(lengths, dtype=torch.int32, device='cpu').to(device, non_blocking=True),
-                   tuple(offsets), tuple(lengths))
+                   tuple(offsets), tuple(lengths),
+                   rope_bases=rope_bases_tensor, host_rope_bases=host_rope_bases)
 
     @property
     def max_length(self):
@@ -80,11 +89,13 @@ class RaggedKVCache:
         from .attention import RotaryCache
         from .packed_attention import HeadwiseRotaryCache
         heads = []
-        for start, n in zip(self.host_offsets, self.host_lengths):
+        for idx, (start, n) in enumerate(zip(self.host_offsets, self.host_lengths)):
             length = n + self.generated
+            qa_base = None if self.host_rope_bases is None else self.host_rope_bases[idx] + self.generated
             heads.append(RotaryCache(self.key[start:start+length][None, None],
                                      self.value[start:start+length][None, None],
-                                     torch.arange(length, device=self.key.device)))
+                                     torch.arange(length, device=self.key.device),
+                                     qa_rope_base=qa_base))
         return HeadwiseRotaryCache(tuple(heads))
 
 
@@ -113,17 +124,20 @@ def _payload(payload, head, start, compact):
             payload.stride(-2), payload.stride(-1))
 
 
-def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_head=None):
+def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_head=None,
+                mrope_deltas=None, qa_rope_bases=None):
     """One batched kernel decodes, orders and rebases all selected head regions."""
     sk, sv = sink
     heads, sink_length, dim = sk.shape
     sequences = [frames] * heads if frames_by_head is None else frames_by_head
     if len(sequences) != heads:
         raise ValueError('Expected one frame sequence per KV head')
+    mrope_section = mrope_section_of(rope)
+    mrope_t_end = 0 if mrope_section is None else mrope_section[0]
     lengths, head_start = [], 0
     descriptors, max_tokens = [], 1
     # Fields: K/KS/KZ/V/VS/VZ, indices/other indices/other count/count,
-    # output offset/logical start/source RoPE start/bits/group,
+    # output offset/logical start/source RoPE start (or M-RoPE delta_t)/bits/group,
     # K words/groups/V words/groups, dense K and V token/channel strides.
     for head, sequence in enumerate(sequences):
         logical = 0
@@ -137,6 +151,10 @@ def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_hea
         for frame in sequence:
             entry = frame.layers[layer]
             ranges = [_range(entry, True, head), _range(entry, False, head)]
+            source_value = (
+                (0 if mrope_deltas is None else int(mrope_deltas[head].get(frame.frame_id, 0)))
+                if mrope_t_end > 0 else frame.rope_start
+            )
             for part, high in enumerate((True, False)):
                 start, n = ranges[part]
                 if not n:
@@ -152,7 +170,7 @@ def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_hea
                 descriptors.append([kp, ks, kz, vp, vs, vz,
                     ids.data_ptr()+start*ids.element_size(),
                     other_ids.data_ptr()+other_start*other_ids.element_size() if other_n else 0,
-                    other_n, n, head_start+logical, logical, frame.rope_start, bits, group,
+                    other_n, n, head_start+logical, logical, source_value, bits, group,
                     ((n+7)//8*8)//(16//bits) if packed else 0, (n+group-1)//group,
                     ((dim+7)//8*8)//(16//bits) if packed else 0, (dim+group-1)//group,
                     kt, kd, vt, vd])
@@ -160,8 +178,8 @@ def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_hea
             logical += ranges[0][1] + ranges[1][1]
         lengths.append(logical)
         head_start += logical + reserve
-    result = RaggedKVCache.allocate(lengths, dim, dtype, sk.device, reserve)
+    result = RaggedKVCache.allocate(lengths, dim, dtype, sk.device, reserve, rope_bases=qa_rope_bases)
     if descriptors:
         from .ragged_kernels import materialize
-        materialize(result, descriptors, max_tokens, rope, sk.dtype)
+        materialize(result, descriptors, max_tokens, rope, sk.dtype, mrope_t_end=mrope_t_end)
     return result

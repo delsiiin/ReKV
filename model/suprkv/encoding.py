@@ -109,7 +109,7 @@ class EncodingPrefix:
                 size = sum(t.untyped_storage().nbytes() for part in parts for t in part)
                 self._install(frame, layer, parts, size)
 
-    def contexts(self, cache, *, capture_scores, capture_frame_query):
+    def contexts(self, cache, *, capture_scores, capture_frame_query, positions=None):
         self.prune(cache.frames)
         frames = sorted(cache.frames.values(), key=lambda f: f.frame_id)
         self._prepare(frames)
@@ -137,7 +137,11 @@ class EncodingPrefix:
 
             past = (HeadwiseRotaryCache(tuple(assemble(h) for h in range(sink_k.shape[0])))
                     if headwise else assemble())
-            contexts.append(EncodeLayer(past, capture_scores=capture_scores,
-                capture_frame_query=capture_frame_query,
-                next_position=sink_k.shape[1] + cache.next_id * cache.frame_tokens))
+            if positions is not None:
+                contexts.append(EncodeLayer(past, capture_scores=capture_scores,
+                    capture_frame_query=capture_frame_query, positions=positions))
+            else:
+                contexts.append(EncodeLayer(past, capture_scores=capture_scores,
+                    capture_frame_query=capture_frame_query,
+                    next_position=sink_k.shape[1] + cache.next_id * cache.frame_tokens))
         return contexts

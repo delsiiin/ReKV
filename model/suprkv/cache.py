@@ -13,7 +13,7 @@ from .quantization import PackedKV, CompactPackedKV
 from .segments import summary_scores, segment_summary_scores, segment_frame_query_scores, frame_local_query_scores
 from .profiling import measure
 from .accounting import MemoryLedger, TrackedDict, fp16_kv_bytes_per_token
-from .rotary import rotate_at
+from .rotary import mrope_section_of, rotate_at, rotate_temporal_delta
 
 
 def footprint(value, seen=None, storages=None):
@@ -295,6 +295,7 @@ class Frame:
     score_error: str = ''
     rope_start: int = 0
     token_count: int = 0
+    grid_hw: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -317,8 +318,24 @@ class CacheSnapshot:
                  for group in ordered]
         return [f for group in ordered for f in group], (parts[0] if len(parts) == 1 else torch.cat(parts))
 
+    def _mrope_layout(self, sink_length, frames, max_position_embeddings=None, reserved_tokens=0):
+        """Preserve original 3D M-RoPE positions; compact only the t-axis on overflow."""
+        if not frames:
+            return {}, sink_length
+        max_spatial = max((sink_length + max(f.grid_hw) - 1 for f in frames if f.grid_hw is not None),
+                          default=sink_length - 1)
+        max_t = max(f.rope_start for f in frames)
+        qa_start = max(max_t, max_spatial) + 1
+        if max_position_embeddings is None or qa_start + reserved_tokens <= max_position_embeddings:
+            return {f.frame_id: 0 for f in frames}, qa_start
+        unique_ts = sorted({f.rope_start for f in frames})
+        compact_map = {t: sink_length + idx for idx, t in enumerate(unique_ts)}
+        deltas = {f.frame_id: compact_map[f.rope_start] - f.rope_start for f in frames}
+        qa_start = max(sink_length + len(unique_ts) - 1, max_spatial) + 1
+        return deltas, qa_start
+
     def _history_inputs(self, layer, query, position_bias, *, shift_keys=False, include_recent=False,
-                        mean_query=True, rotary_tables=None):
+                        mean_query=True, rotary_tables=None, max_position_embeddings=None):
         protected = set(self.recent_ids)
         available = [f for f in self.frames if f.frame_id not in protected]
         if query.device != self.sink[layer][0].device:
@@ -337,6 +354,19 @@ class CacheSnapshot:
             raise ValueError('Invalid GQA heads')
         q = query.detach()
         offsets = None
+        if position_bias is not None and mrope_section_of(position_bias) is not None:
+            sink_length = self.sink[layer][0].shape[1]
+            _, qa_pos = self._mrope_layout(sink_length, self.frames, max_position_embeddings,
+                                           reserved_tokens=q.shape[-2])
+            q_positions = torch.arange(qa_pos, qa_pos + q.shape[-2], device=q.device)
+            q = rotate_at(q.float(), q_positions, position_bias)
+            # Align every frame's temporal section right before qa_pos so all candidates
+            # are scored at equal temporal distance while preserving trained (h, w) offsets.
+            delta_t = torch.tensor([(qa_pos - 1) - f.rope_start for f in frames],
+                                   dtype=torch.int64, device=q.device)
+            keys = rotate_temporal_delta(keys.float(), delta_t[:, None], position_bias)
+            q = q.float().mean(-2, keepdim=True) if mean_query else q.float()
+            return (available, keys.float(), q, (frames, qa_pos) if include_recent else None)
         if position_bias is not None:
             ends = tuple(f.rope_start + f.token_count for f in frames)
             if shift_keys and _fused_retrieval_rotary_supported(q, keys, position_bias):
@@ -350,9 +380,10 @@ class CacheSnapshot:
         q = q.float().mean(-2, keepdim=True) if mean_query else q.float()
         return (available, keys.float(), q, frames if include_recent else offsets)
 
-    def rank_history(self, layer, query, position_bias, *, per_head=False):
+    def rank_history(self, layer, query, position_bias, *, per_head=False, max_position_embeddings=None):
         """Rank historical candidates; optionally expose unscaled Q-head logits."""
-        available, keys, q, offsets = self._history_inputs(layer, query, position_bias)
+        available, keys, q, offsets = self._history_inputs(
+            layer, query, position_bias, max_position_embeddings=max_position_embeddings)
         if not available:
             empty = query.new_empty((query.shape[1], 0), dtype=torch.float32)
             return available, [], empty if per_head else None
@@ -363,7 +394,8 @@ class CacheSnapshot:
         ranking = products.sum((1, 2)).argsort(descending=True, stable=True).tolist()
         return available, ranking, products.sum(-1).T if per_head else None
 
-    def history_probabilities(self, layer, query, position_bias, *, question_key=None, rotary_tables=None):
+    def history_probabilities(self, layer, query, position_bias, *, question_key=None, rotary_tables=None,
+                              max_position_embeddings=None):
         """Full-prompt softmax over [history, recent, sink, causal question], sliced to history.
 
         Frame representatives stand for `token_count` tokens (`+log(token_count)`) so
@@ -371,13 +403,19 @@ class CacheSnapshot:
         same token-level scale. Returns `(available, probabilities[Hkv, F_hist], hist_logits[Hq, F_hist])`.
         """
         heads = self.sink[layer][0].shape[0]
-        available, frame_keys, q, frames = self._history_inputs(
+        is_mrope = position_bias is not None and mrope_section_of(position_bias) is not None
+        available, frame_keys, q, extra = self._history_inputs(
             layer, query, position_bias, shift_keys=True, include_recent=True,
-            mean_query=False, rotary_tables=rotary_tables)
+            mean_query=False, rotary_tables=rotary_tables,
+            max_position_embeddings=max_position_embeddings)
         if not available:
             return (available,
                     query.new_empty((heads, 0), dtype=torch.float32),
                     query.new_empty((query.shape[1], 0), dtype=torch.float32))
+        if is_mrope:
+            frames, qa_pos = extra
+        else:
+            frames, qa_pos = extra, None
         if query.shape[0] != 1:
             raise ValueError('Adaptive retrieval requires batch size 1')
         hist_count = len(available)
@@ -390,7 +428,7 @@ class CacheSnapshot:
             sink_k = self.sink[layer][0]
             if sink_k.shape[1]:
                 sk = sink_k.float()
-                if position_bias is not None:
+                if position_bias is not None and not is_mrope:
                     prefix_length = sink_k.shape[1] + sum(max(1, f.token_count) for f in self.frames)
                     sk = rotate_at(sk, torch.tensor(-prefix_length, dtype=torch.int64, device=device), position_bias)
                 key_parts.append(sk.transpose(1, 2))
@@ -401,7 +439,8 @@ class CacheSnapshot:
                     raise ValueError('question_key must match [1, kv_heads, query_len, head_dim] on query device')
                 qk = question_key.detach().float()
                 if position_bias is not None:
-                    qk = rotate_at(qk, torch.arange(nq, device=device), position_bias)
+                    q_pos = torch.arange(qa_pos, qa_pos + nq, device=device) if is_mrope else torch.arange(nq, device=device)
+                    qk = rotate_at(qk, q_pos, position_bias)
                 key_parts.append(qk[0].transpose(1, 2))
             all_keys = key_parts[0] if len(key_parts) == 1 else torch.cat(key_parts, dim=-1)
             raw = torch.bmm(q[0].reshape(heads, group * nq, dim), all_keys).view(heads, group, nq, -1)
@@ -420,10 +459,12 @@ class CacheSnapshot:
             probabilities = scores.softmax(-1)[..., :hist_count].mean((1, 2))
         return available, probabilities, hist_logits
 
-    def _adaptive_history(self, layer, query, position_bias, slots, rotary_tables, question_key=None):
+    def _adaptive_history(self, layer, query, position_bias, slots, rotary_tables, question_key=None,
+                          max_position_embeddings=None):
         """Select from the flattened KV-head × history probability matrix on device."""
         available, prob_matrix, head_scores = self.history_probabilities(
-            layer, query, position_bias, question_key=question_key, rotary_tables=rotary_tables)
+            layer, query, position_bias, question_key=question_key, rotary_tables=rotary_tables,
+            max_position_embeddings=max_position_embeddings)
         heads, frames = prob_matrix.shape
         probabilities = prob_matrix.contiguous().flatten()
         # Nonnegative FP32 bit patterns preserve order. Use the flat index as a
@@ -437,7 +478,8 @@ class CacheSnapshot:
             rows[head].append(available[frame])
         return rows, available, head_scores
 
-    def _select_frames(self, layer, query, topk, position_bias, adaptive, rotary_tables=None, question_key=None):
+    def _select_frames(self, layer, query, topk, position_bias, adaptive, rotary_tables=None, question_key=None,
+                       max_position_embeddings=None):
         protected = set(self.recent_ids)
         recent = [f for f in self.frames if f.frame_id in protected]
         k = topk - len(protected)
@@ -452,7 +494,8 @@ class CacheSnapshot:
         if adaptive and 0 < k < history_count:
             heads = self.sink[layer][0].shape[0]
             rows, available, head_scores = self._adaptive_history(
-                layer, query, position_bias, heads * k, rotary_tables, question_key=question_key)
+                layer, query, position_bias, heads * k, rotary_tables, question_key=question_key,
+                max_position_embeddings=max_position_embeddings)
             unique = {f.frame_id: f for f in recent}
             ids_by_head = []
             for row in rows:
@@ -461,7 +504,8 @@ class CacheSnapshot:
             selected = list(unique.values())
         else:
             available, ranking, head_scores = self.rank_history(
-                layer, query, position_bias, per_head=self.on_retrieval is not None)
+                layer, query, position_bias, per_head=self.on_retrieval is not None,
+                max_position_embeddings=max_position_embeddings)
             selected = recent + [available[i] for i in ranking[:k]]
         selected.sort(key=chronological)
         if self.on_retrieval is not None:
@@ -470,7 +514,8 @@ class CacheSnapshot:
 
     def retrieve_layer(self, layer, query, topk=64, profiler=None, *,
                        position_bias=None, with_rope_positions=False, packed=False, headwise=False,
-                       batched=False, adaptive_retrieval=False, rotary_tables=None, question_key=None):
+                       batched=False, adaptive_retrieval=False, rotary_tables=None, question_key=None,
+                       max_position_embeddings=None, qa_reserved_tokens=0):
         """Select frames, optionally pooling the historical budget across heads.
 
         Headwise and adaptive retrieval return the per-head KV cache and the
@@ -481,8 +526,10 @@ class CacheSnapshot:
         device = query.device
         if device != self.sink[layer][0].device:
             raise ValueError('Query and resident cache must be on the same device')
+        is_mrope = position_bias is not None and mrope_section_of(position_bias) is not None
         selected, ids_by_head = self._select_frames(
-            layer, query, topk, position_bias, adaptive_retrieval, rotary_tables, question_key=question_key)
+            layer, query, topk, position_bias, adaptive_retrieval, rotary_tables, question_key=question_key,
+            max_position_embeddings=max_position_embeddings)
         headwise = headwise or adaptive_retrieval
         with measure(profiler, 'cache_materialization'):
             # Only selected frames and this decoder layer are loaded. The CPU
@@ -494,12 +541,31 @@ class CacheSnapshot:
             if ids_by_head is not None:
                 loaded = {f.frame_id: f for f in selected}
                 sequences = [[loaded[i] for i in row] for row in ids_by_head]
+            mrope_deltas_by_head = None
+            qa_bases_by_head = None
+            if is_mrope:
+                sink_length = self.sink[layer][0].shape[1]
+                num_heads = self.sink[layer][0].shape[0]
+                if sequences is None:
+                    deltas, qa_start = self._mrope_layout(
+                        sink_length, selected, max_position_embeddings, qa_reserved_tokens)
+                    mrope_deltas_by_head = [deltas] * num_heads
+                    qa_bases_by_head = [qa_start] * num_heads
+                else:
+                    mrope_deltas_by_head, qa_bases_by_head = [], []
+                    for seq in sequences:
+                        deltas, qa_start = self._mrope_layout(
+                            sink_length, seq, max_position_embeddings, qa_reserved_tokens)
+                        mrope_deltas_by_head.append(deltas)
+                        qa_bases_by_head.append(qa_start)
             if batched:
                 if position_bias is None or packed:
                     raise ValueError('Batched dense retrieval requires RoPE and packed=False')
                 from .ragged_cache import from_frames
                 return (from_frames(self.sink[layer], selected, layer, position_bias, query.dtype,
-                                    frames_by_head=sequences),
+                                    frames_by_head=sequences,
+                                    mrope_deltas=mrope_deltas_by_head,
+                                    qa_rope_bases=qa_bases_by_head),
                         tuple(f.frame_id for f in selected))
             compact = any(f.layers[layer].high_offsets is not None for f in selected)
             if headwise or compact:
@@ -513,17 +579,35 @@ class CacheSnapshot:
                     if packed:
                         if position_bias is None:
                             raise ValueError('Packed retrieval requires explicit RoPE')
-                        heads.append(from_frames(self.sink[layer], sequence, layer, position_bias, query.dtype, head=head))
+                        heads.append(from_frames(
+                            self.sink[layer], sequence, layer, position_bias, query.dtype, head=head,
+                            mrope_deltas=None if mrope_deltas_by_head is None else mrope_deltas_by_head[head],
+                            qa_rope_base=None if qa_bases_by_head is None else qa_bases_by_head[head]))
                     else:
                         parts = [f.layers[layer].materialize_head(head) for f in sequence]
                         if not headwise:
                             for indices, part in zip(frame_indices, parts):
                                 indices.append(part[2])
-                        keys = torch.cat([sink_k[head:head+1]] + [p[0] for p in parts], 1)[None]
-                        values = torch.cat([sink_v[head:head+1]] + [p[1] for p in parts], 1)[None]
-                        positions = torch.cat([torch.arange(sink_k.shape[1], device=device)] +
-                                              [p[2].long()+f.rope_start for f, p in zip(sequence, parts)])
-                        heads.append(RotaryCache(keys, values, positions))
+                        if is_mrope:
+                            deltas_h = mrope_deltas_by_head[head]
+                            frame_ks = [
+                                rotate_temporal_delta(p[0], deltas_h[f.frame_id], position_bias)
+                                if deltas_h[f.frame_id] else p[0]
+                                for f, p in zip(sequence, parts)
+                            ]
+                            keys = torch.cat([sink_k[head:head+1]] + frame_ks, 1)[None]
+                            values = torch.cat([sink_v[head:head+1]] + [p[1] for p in parts], 1)[None]
+                            positions = torch.cat([torch.arange(sink_k.shape[1], device=device)] +
+                                                  [torch.full((p[2].numel(),), f.rope_start + deltas_h[f.frame_id],
+                                                              dtype=torch.long, device=device)
+                                                   for f, p in zip(sequence, parts)])
+                            heads.append(RotaryCache(keys, values, positions, qa_rope_base=qa_bases_by_head[head]))
+                        else:
+                            keys = torch.cat([sink_k[head:head+1]] + [p[0] for p in parts], 1)[None]
+                            values = torch.cat([sink_v[head:head+1]] + [p[1] for p in parts], 1)[None]
+                            positions = torch.cat([torch.arange(sink_k.shape[1], device=device)] +
+                                                  [p[2].long()+f.rope_start for f, p in zip(sequence, parts)])
+                            heads.append(RotaryCache(keys, values, positions))
                 ids = tuple(f.frame_id for f in selected)
                 if headwise or packed:
                     return HeadwiseRotaryCache(tuple(heads)), ids
@@ -539,18 +623,27 @@ class CacheSnapshot:
                 if position_bias is None:
                     raise ValueError('Packed retrieval requires explicit RoPE')
                 from .packed_attention import from_frames
-                return (from_frames(self.sink[layer], selected, layer, position_bias, query.dtype),
+                return (from_frames(self.sink[layer], selected, layer, position_bias, query.dtype,
+                                    mrope_deltas=None if mrope_deltas_by_head is None else mrope_deltas_by_head[0],
+                                    qa_rope_base=None if qa_bases_by_head is None else qa_bases_by_head[0]),
                         tuple(f.frame_id for f in selected))
             keys, values = [self.sink[layer][0].to(device)], [self.sink[layer][1].to(device)]
             positions = []
             rope_positions = [torch.arange(keys[0].shape[1], device=device)] if with_rope_positions else None
+            deltas = None if mrope_deltas_by_head is None else mrope_deltas_by_head[0]
             for frame in selected:
                 key, value, ids = frame.layers[layer].materialize(device)
+                if is_mrope and deltas[frame.frame_id]:
+                    key = rotate_temporal_delta(key, deltas[frame.frame_id], position_bias)
                 keys.append(key)
                 values.append(value)
                 positions.append((frame.frame_id, ids))
                 if with_rope_positions:
-                    rope_positions.append(ids.long()+frame.rope_start)
+                    if is_mrope:
+                        rope_positions.append(torch.full((ids.numel(),), frame.rope_start + deltas[frame.frame_id],
+                                                         dtype=torch.long, device=device))
+                    else:
+                        rope_positions.append(ids.long()+frame.rope_start)
             return (torch.cat(keys, 1)[None], torch.cat(values, 1)[None],
                     tuple(f.frame_id for f in selected),
                     torch.cat(rope_positions) if with_rope_positions else positions)
@@ -569,7 +662,7 @@ class StreamingKVCache:
         if scoring_scope not in ('segment', 'frame'):
             raise ValueError('Invalid scoring_scope')
         self.scoring_scope = scoring_scope
-        if budget_tokens <= 0 or recent_frames < 1 or frame_tokens < 1:
+        if budget_tokens <= 0 or recent_frames < 1 or (frame_tokens is not None and frame_tokens < 1):
             raise ValueError('Budget, recent_frames and frame_tokens must be positive')
         if group_size < 1 or group_size % 8:
             raise ValueError('group_size must be a positive multiple of eight')
@@ -597,17 +690,20 @@ class StreamingKVCache:
         self.counts = dict(compressions=0, dropped_low_frames=0, evicted_frames=0, offloaded_frames=0, scoring_failures=0)
         self.last_event = {}
         # Conservative protected-region reserve, including split-frame tensor metadata.
-        layers = tuple(LayerFrame.full(torch.zeros(k.shape[0], frame_tokens, k.shape[-1], dtype=dtype),
-                                      torch.zeros(k.shape[0], frame_tokens, k.shape[-1], dtype=dtype), dtype)
-                       for k, _ in self.sink)
-        if self.compression_granularity == 'head':
-            layers = tuple(x.classify_scores(torch.zeros(x.heads, frame_tokens)) for x in layers)
-        reserve = tuple(Frame(i, float(i), 0, tuple(replace(x,
-            low_k=torch.empty((*x.high_k.shape[:-2], 0, x.high_k.shape[-1]), dtype=dtype),
-            low_v=torch.empty((*x.high_v.shape[:-2], 0, x.high_v.shape[-1]), dtype=dtype))
-            for x in layers), True) for i in range(recent_frames))
-        # Each recent frame owns separate storage; the prototype above shares it.
-        protected = footprint((self.sink, reserve)) + (recent_frames-1)*footprint(layers) + 4096
+        if frame_tokens is not None:
+            layers = tuple(LayerFrame.full(torch.zeros(k.shape[0], frame_tokens, k.shape[-1], dtype=dtype),
+                                          torch.zeros(k.shape[0], frame_tokens, k.shape[-1], dtype=dtype), dtype)
+                           for k, _ in self.sink)
+            if self.compression_granularity == 'head':
+                layers = tuple(x.classify_scores(torch.zeros(x.heads, frame_tokens)) for x in layers)
+            reserve = tuple(Frame(i, float(i), 0, tuple(replace(x,
+                low_k=torch.empty((*x.high_k.shape[:-2], 0, x.high_k.shape[-1]), dtype=dtype),
+                low_v=torch.empty((*x.high_v.shape[:-2], 0, x.high_v.shape[-1]), dtype=dtype))
+                for x in layers), True) for i in range(recent_frames))
+            # Each recent frame owns separate storage; the prototype above shares it.
+            protected = footprint((self.sink, reserve)) + (recent_frames-1)*footprint(layers) + 4096
+        else:
+            protected = footprint(self.sink) + 4096
         if self.budget < protected:
             raise ValueError(f'Budget {self.budget} bytes cannot hold sink/recent metadata; need at least {protected}')
         self._reset_accounting()
@@ -800,7 +896,7 @@ class StreamingKVCache:
             self._recent_ids = tuple(sorted(self.frames)[-self.recent_frames:])
         return self._recent_ids
 
-    def append_frame(self, timestamp, layers, *, score_keys=None, frame_queries=None, rope_start=0):
+    def append_frame(self, timestamp, layers, *, score_keys=None, frame_queries=None, rope_start=0, grid_hw=None):
         """Append post-RoPE KV; supply pre-RoPE keys only when partitioning is needed."""
         if not math.isfinite(timestamp) or timestamp < self.last_timestamp:
             raise ValueError('Frame timestamps must be finite and nondecreasing')
@@ -809,11 +905,17 @@ class StreamingKVCache:
         if any(k.device != self.device or v.device != self.device for k, v in layers):
             raise ValueError('Frame KV must already be on the cache device')
         records = tuple(LayerFrame.full(k, v, self.dtype) for k, v in layers)
-        if any(x.high_k.shape != (self.sink[i][0].shape[0], self.frame_tokens,
-                                  self.sink[i][0].shape[-1]) for i, x in enumerate(records)):
+        token_count = records[0].high_k.shape[1]
+        expected_tokens = token_count if self.frame_tokens is None else self.frame_tokens
+        if token_count < 1 or any(x.high_k.shape != (self.sink[i][0].shape[0], expected_tokens,
+                                                     self.sink[i][0].shape[-1]) for i, x in enumerate(records)):
             raise ValueError('Frame KV shape mismatch')
         if not isinstance(rope_start, int) or rope_start < 0:
             raise ValueError('Frame RoPE start must be a nonnegative integer')
+        if grid_hw is not None:
+            grid_hw = (int(grid_hw[0]), int(grid_hw[1]))
+            if grid_hw[0] * grid_hw[1] != token_count:
+                raise ValueError('grid_hw product must equal frame token count')
         if score_keys is not None:
             if len(score_keys) != len(records) or any(
                     key.device != self.device or key.shape != record.high_k.shape
@@ -828,7 +930,7 @@ class StreamingKVCache:
                 raise ValueError('Frame Query means must match layer heads, dimensions and device')
             frame_queries = tuple(q.detach().float().clone() for q in frame_queries)
         frame = Frame(self.next_id, float(timestamp), self.segment_id, records,
-                      rope_start=rope_start, token_count=self.frame_tokens)
+                      rope_start=rope_start, token_count=token_count, grid_hw=grid_hw)
         self.frames[frame.frame_id] = frame
         if score_keys is not None:
             self._score_keys[frame.frame_id] = score_keys
