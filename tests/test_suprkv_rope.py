@@ -124,7 +124,7 @@ class PostRoPETests(unittest.TestCase):
         torch.testing.assert_close(snapshot.frames[0].layers[0].high_k, post, rtol=0, atol=0)
         cache.audit_accounting()
 
-    def test_pruned_retrieval_rebases_from_original_positions_and_decode_continues(self):
+    def test_pruned_retrieval_preserves_original_positions_and_decode_continues(self):
         cache, raw, post, value = self.make_partitioned()
         cache.close_segment([torch.ones(2, 4, 8)])
         frame = cache.frames[0]
@@ -136,19 +136,34 @@ class PostRoPETests(unittest.TestCase):
         hits = set()
         context = RetrieveLayer(snapshot, 0, 2, hits)
         actual, past = self.forward(q, k, v, context, window=64)
-        # Invert the stored rotation only in the reference, then apply the old path.
-        raw_cached = reference_rotate(keys, -positions, self.rope)
-        expected = legacy_attention(q, torch.cat((raw_cached, k), -2), torch.cat((values, v), -2), self.rope, 64, 2)
+
+        def absolute_attention(q_in, cached_k, cached_v, new_k, new_v, qa_base):
+            nq = q_in.shape[-2]
+            text_pos = torch.arange(qa_base, qa_base + nq, device=q_in.device)
+            rq = reference_rotate(q_in.float(), text_pos, self.rope)
+            rk = torch.cat((cached_k.float(), reference_rotate(new_k.float(), text_pos, self.rope)), -2)
+            rv = torch.cat((cached_v.float(), new_v.float()), -2)
+            rk = rk.repeat_interleave(q_in.shape[1] // rk.shape[1], 1)
+            rv = rv.repeat_interleave(q_in.shape[1] // rv.shape[1], 1)
+            scores = (rq @ rk.transpose(-1, -2)) / (q_in.shape[-1] ** 0.5)
+            if nq > 1:
+                future = torch.triu(torch.ones((nq, nq), dtype=torch.bool, device=q_in.device), diagonal=1)
+                scores[..., -nq:].masked_fill_(future, float('-inf'))
+            return (scores.softmax(-1) @ rv).to(q_in.dtype)
+
+        # Frame 0 starts at 10 with 4 tokens -> qa_rope_base = 14; surviving keys keep [0, 1, 10, 12].
+        expected = absolute_attention(q, keys, values, k, v, qa_base=14)
         torch.testing.assert_close(actual, expected, rtol=.004, atol=.003)
         self.assertEqual(hits, {0})
         torch.testing.assert_close(torch.cat([h.key for h in past.heads], 1), keys, rtol=0, atol=0)
         self.assertTrue(all(h.key.shape[-2] == 4 for h in past.heads))  # Query isn't persisted.
+        self.assertTrue(all(h.qa_rope_base == 14 for h in past.heads))
         actual, decoded = self.forward(q[:, :, :1], k[:, :, :1], v[:, :, :1], past, window=64)
-        expected = legacy_attention(q[:, :, :1], torch.cat((raw_cached, k[:, :, :1]), -2),
-                                    torch.cat((values, v[:, :, :1]), -2), self.rope, 64, 2)
+        expected = absolute_attention(q[:, :, :1], keys, values, k[:, :, :1], v[:, :, :1], qa_base=14)
         torch.testing.assert_close(actual, expected, rtol=.004, atol=.003)
         for head in decoded.heads:
-            self.assertEqual(head.positions.tolist(), [0, 1, 10, 12, 4])
+            self.assertEqual(head.positions.tolist(), [0, 1, 10, 12, 14])
+            self.assertEqual(head.qa_rope_base, 15)
 
     def test_scoring_failure_and_uncompressed_commit_release_raw_keys(self):
         for mode in ('missing_summary', 'invalid_query', 'uncompressed'):

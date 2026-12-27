@@ -430,6 +430,58 @@ class QwenSupportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'n_local >= 196'):
             ReKVMethod().validate(args)
 
+    @torch.inference_mode()
+    def test_mrope_history_probabilities_compacts_with_topk_and_reserved_tokens(self):
+        from model.suprkv.cache import StreamingKVCache
+        model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
+        decoder = model.model.language_model
+        rope = SimpleNamespace(inv_freq=decoder.rotary_emb.inv_freq.clone(),
+                               distance_scale=1.0, mrope_section=(1, 1, 2))
+        sink_len = 3
+        sink_k = rotate_at(torch.randn(2, sink_len, 8), torch.arange(sink_len), rope)
+        sink_v = torch.zeros_like(sink_k)
+        cache = StreamingKVCache([(sink_k, sink_v)], 10**9, None, recent_frames=1,
+                                 group_size=8, dtype=torch.float32,
+                                 compression_granularity='head', position_bias=rope)
+        # 3D M-RoPE must preserve post-RoPE representatives (do NOT enable 1D pre-RoPE mode).
+        self.assertIsNone(cache._prerope_bias)
+        # 40 frames with huge timestamps exceeding max_position_embeddings=32; topk=4, reserved=10.
+        for f in range(40):
+            t_pos = sink_len + 20 * f
+            pos_3d = build_video_mrope_positions(t_pos, 4, 4, sink_len, 'cpu')
+            raw = torch.randn(2, 16, 8)
+            post = rotate_at_3d(raw, pos_3d, rope)
+            cache.append_frame(float(f), [(post, torch.zeros_like(post))], rope_start=t_pos, grid_hw=(4, 4))
+            self.assertFalse(cache.frames[f].layers[0].representative_is_prerope)
+        snapshot = cache.acquire_snapshot(1)
+        # Actual QA only holds topk=4 frames, so compacted qa_start is max(sink_len+4-1, sink_len+4-1)+1 = 7.
+        _, qa_actual = snapshot._mrope_layout(
+            sink_len, snapshot.frames[:4], max_position_embeddings=32, reserved_tokens=10)
+        _, qa_est = snapshot._mrope_layout(
+            sink_len, snapshot.frames, max_position_embeddings=32, reserved_tokens=10, max_frames=4)
+        self.assertEqual(qa_est, qa_actual)
+        self.assertLessEqual(qa_est + 10, 32)
+        # Verify history_probabilities matches an independent reference at qa_est (not overflowing to 40+3).
+        q = torch.randn(1, 4, 2, 8)
+        qk = torch.randn(1, 2, 2, 8)
+        avail, probs, _ = snapshot.history_probabilities(
+            0, q, rope, question_key=qk, max_position_embeddings=32, topk=4, qa_reserved_tokens=10)
+        self.assertEqual(len(avail), 39)
+        q_rot = rotate_at(q, torch.arange(qa_est, qa_est + 2), rope)
+        qk_rot = rotate_at(qk, torch.arange(qa_est, qa_est + 2), rope)
+        frames = list(snapshot.frames)
+        reps = torch.stack([f.layers[0].representative for f in frames])
+        delta_t = torch.tensor([(qa_est - 1) - f.rope_start for f in frames], dtype=torch.int64)
+        reps_rot = rotate_temporal_delta(reps, delta_t[:, None], rope)
+        ref_probs = []
+        for h in range(2):
+            keys_h = torch.cat([reps_rot[:, h], sink_k[h], qk_rot[0, h]], dim=0)
+            scores_h = (q_rot[0, 2*h:2*h+2] @ keys_h.T) / (8 ** 0.5)
+            scores_h[..., :40] += float(torch.tensor(16.0).log())
+            scores_h[..., -2:].masked_fill_(torch.triu(torch.ones((2, 2), dtype=torch.bool), diagonal=1), float('-inf'))
+            ref_probs.append(scores_h.softmax(-1)[..., :39].mean((0, 1)))
+        torch.testing.assert_close(probs, torch.stack(ref_probs), rtol=1e-5, atol=1e-5)
+
     @unittest.skipUnless(torch.cuda.is_available(), 'ReKV ContextManager requires CUDA')
     @torch.inference_mode()
     def test_rekv_real_cache_encode_retrieve_and_resume(self):

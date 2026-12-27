@@ -32,6 +32,23 @@ class AttentionChunk:
         return cls(key, value, ranks.contiguous(), angles.cos().contiguous(), angles.sin().contiguous())
 
     @classmethod
+    def create_delta(cls, key, value, ranks, delta, rope):
+        half = rope.inv_freq.numel()
+        if delta == 0:
+            cos = torch.ones((ranks.numel(), half), dtype=torch.float32, device=ranks.device)
+            sin = torch.zeros((ranks.numel(), half), dtype=torch.float32, device=ranks.device)
+            if not isinstance(key, PackedKV):
+                key = key.contiguous()
+                value = value.contiguous()
+            return cls(key, value, ranks.contiguous(), cos, sin)
+        angles = torch.full((ranks.numel(), 1), float(delta), dtype=torch.float32, device=ranks.device)
+        angles = angles * rope.distance_scale * rope.inv_freq.to(ranks.device)
+        if not isinstance(key, PackedKV):
+            key = rotate_at(key, torch.tensor(delta, dtype=torch.long, device=key.device), rope)
+            value = value.contiguous()
+        return cls(key, value, ranks.contiguous(), angles.cos().contiguous(), angles.sin().contiguous())
+
+    @classmethod
     def create_mrope(cls, key, value, ranks, delta_t, rope):
         cos, sin = temporal_delta_cos_sin(delta_t, ranks.numel(), rope, ranks.device)
         if not isinstance(key, PackedKV):
@@ -154,15 +171,19 @@ def coalesce(chunks):
     return tuple(merged)
 
 
-def from_frames(sink, frames, layer, rope, dtype, *, head=None, mrope_deltas=None, qa_rope_base=None):
+def from_frames(sink, frames, layer, rope, dtype, *, head=None, mrope_deltas=None, rope_deltas=None, qa_rope_base=None):
     key, value = sink
     if head is not None:
         key, value = key[head:head+1], value[head:head+1]
     is_mrope = mrope_section_of(rope) is not None
     ranks = torch.arange(key.shape[1], device=key.device)
     if ranks.numel():
-        chunks = [AttentionChunk.create_mrope(key, value, ranks, 0, rope) if is_mrope
-                  else AttentionChunk.create(key, value, ranks, ranks, rope)]
+        if is_mrope:
+            chunks = [AttentionChunk.create_mrope(key, value, ranks, 0, rope)]
+        elif rope_deltas is not None:
+            chunks = [AttentionChunk.create_delta(key, value, ranks, 0, rope)]
+        else:
+            chunks = [AttentionChunk.create(key, value, ranks, ranks, rope)]
     else:
         chunks = []
     length = key.shape[1]
@@ -179,12 +200,15 @@ def from_frames(sink, frames, layer, rope, dtype, *, head=None, mrope_deltas=Non
         ranks = indices.argsort().argsort() + length
         offset = 0
         delta_t = 0 if (not is_mrope or mrope_deltas is None) else int(mrope_deltas.get(frame.frame_id, 0))
+        delta_1d = 0 if (is_mrope or rope_deltas is None) else int(rope_deltas.get(frame.frame_id, 0))
         for k, v, ids in parts:
             rank = ranks[offset:offset+ids.numel()]
             offset += ids.numel()
             if ids.numel():
                 if is_mrope:
                     chunks.append(AttentionChunk.create_mrope(k, v, rank, delta_t, rope))
+                elif rope_deltas is not None:
+                    chunks.append(AttentionChunk.create_delta(k, v, rank, delta_1d, rope))
                 else:
                     chunks.append(AttentionChunk.create(k, v, rank, ids.long()+frame.rope_start, rope))
         length += indices.numel()

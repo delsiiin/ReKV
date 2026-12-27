@@ -125,7 +125,7 @@ def _payload(payload, head, start, compact):
 
 
 def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_head=None,
-                mrope_deltas=None, qa_rope_bases=None):
+                mrope_deltas=None, rope_deltas=None, qa_rope_bases=None):
     """One batched kernel decodes, orders and rebases all selected head regions."""
     sk, sv = sink
     heads, sink_length, dim = sk.shape
@@ -134,10 +134,11 @@ def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_hea
         raise ValueError('Expected one frame sequence per KV head')
     mrope_section = mrope_section_of(rope)
     mrope_t_end = 0 if mrope_section is None else mrope_section[0]
+    rebase_mode = 2 if mrope_t_end > 0 else (1 if rope_deltas is not None else 0)
     lengths, head_start = [], 0
     descriptors, max_tokens = [], 1
     # Fields: K/KS/KZ/V/VS/VZ, indices/other indices/other count/count,
-    # output offset/logical start/source RoPE start (or M-RoPE delta_t)/bits/group,
+    # output offset/logical start/source RoPE start (or frame delta)/bits/group,
     # K words/groups/V words/groups, dense K and V token/channel strides.
     for head, sequence in enumerate(sequences):
         logical = 0
@@ -151,10 +152,12 @@ def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_hea
         for frame in sequence:
             entry = frame.layers[layer]
             ranges = [_range(entry, True, head), _range(entry, False, head)]
-            source_value = (
-                (0 if mrope_deltas is None else int(mrope_deltas[head].get(frame.frame_id, 0)))
-                if mrope_t_end > 0 else frame.rope_start
-            )
+            if mrope_t_end > 0:
+                source_value = 0 if mrope_deltas is None else int(mrope_deltas[head].get(frame.frame_id, 0))
+            elif rope_deltas is not None:
+                source_value = int(rope_deltas[head].get(frame.frame_id, 0))
+            else:
+                source_value = frame.rope_start
             for part, high in enumerate((True, False)):
                 start, n = ranges[part]
                 if not n:
@@ -181,5 +184,6 @@ def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_hea
     result = RaggedKVCache.allocate(lengths, dim, dtype, sk.device, reserve, rope_bases=qa_rope_bases)
     if descriptors:
         from .ragged_kernels import materialize
-        materialize(result, descriptors, max_tokens, rope, sk.dtype, mrope_t_end=mrope_t_end)
+        materialize(result, descriptors, max_tokens, rope, sk.dtype,
+                    mrope_t_end=mrope_t_end, rebase_mode=rebase_mode)
     return result

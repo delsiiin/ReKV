@@ -135,15 +135,24 @@ class LayerFrame:
     # payloads are [sum(head_lengths), D], with head-major flat token indices.
     high_offsets: tuple | None = None
     low_offsets: tuple | None = None
+    # True when representative averages pre-RoPE keys (1D RoPE), eliminating
+    # intra-frame phase cancellation and post-pruning spatial RoPE skew.
+    representative_is_prerope: bool = False
 
     @classmethod
-    def full(cls, key, value, dtype=torch.float16):
+    def full(cls, key, value, dtype=torch.float16, *, representative=None, representative_is_prerope=False):
         key, value = resident_copy(key, dtype), resident_copy(value, dtype)
         if key.shape != value.shape or key.ndim != 3:
             raise ValueError('Expected matching [kv_heads, tokens, head_dim] tensors')
+        if representative is None:
+            rep = key.float().mean(1).to(dtype)
+        else:
+            rep = resident_copy(representative, dtype)
+            if rep.shape != (key.shape[0], key.shape[2]) or rep.device != key.device:
+                raise ValueError('Representative must match [kv_heads, head_dim] on key device')
         return cls(torch.arange(key.shape[1], dtype=torch.int32, device=key.device), key, value,
                    torch.empty(0, dtype=torch.int32, device=key.device), None, None,
-                   key.float().mean(1).to(dtype), dtype=dtype)
+                   rep, dtype=dtype, representative_is_prerope=representative_is_prerope)
 
     def classify(self, query, score_key, *, headwise=False):
         """Use pre-RoPE scores to select rows from the post-RoPE KV payload."""
@@ -214,25 +223,42 @@ class LayerFrame:
             key, value = self.high_k.shrink(), self.high_v.shrink()
         return replace(self, high_k=key, high_v=value, bits=key.bits)
 
-    def _high_representative(self):
-        """Mean of surviving unquantized high-score keys per KV head."""
+    def _high_representative(self, *, position_bias=None, rope_start=0):
+        """Mean of surviving unquantized high-score keys per KV head.
+
+        When `representative_is_prerope` is set (1D RoPE), surviving post-RoPE keys
+        are un-rotated back to pre-RoPE coordinates using `rope_start + high_indices`
+        before averaging so neither phase cancellation nor top/bottom spatial skew
+        corrupts frame retrieval scores. Direct callers omitting `position_bias`
+        retain the existing pre-RoPE representative instead of mixing coordinates.
+        """
         if not isinstance(self.high_k, torch.Tensor):
             return self.representative
+        if self.representative_is_prerope and position_bias is None:
+            return self.representative
         if self.high_offsets is not None:
-            rows = [self.high_k[a:b].float().mean(0) if b > a else self.representative[h].float()
+            if not self.high_k.shape[0]:
+                return self.representative
+            high_k = self.high_k.float()
+            if self.representative_is_prerope:
+                high_k = rotate_at(high_k, -(int(rope_start) + self.high_indices.long()), position_bias)
+            rows = [high_k[a:b].mean(0) if b > a else self.representative[h].float()
                     for h, (a, b) in enumerate(zip(self.high_offsets, self.high_offsets[1:]))]
             return torch.stack(rows).to(self.dtype).contiguous()
         if not self.high_k.shape[1]:
             return self.representative
-        return self.high_k.float().mean(1).to(self.dtype).contiguous()
+        high_k = self.high_k.float()
+        if self.representative_is_prerope:
+            high_k = rotate_at(high_k, -(int(rope_start) + self.high_indices.long()), position_bias)
+        return high_k.mean(1).to(self.dtype).contiguous()
 
-    def drop_low(self):
+    def drop_low(self, *, position_bias=None, rope_start=0):
         if not self.low_indices.numel():
             return self
         return replace(self, low_indices=torch.empty(0, dtype=torch.int32, device=self.high_indices.device),
                        low_k=None, low_v=None,
                        low_offsets=None if self.low_offsets is None else (0,) * len(self.low_offsets),
-                       representative=self._high_representative())
+                       representative=self._high_representative(position_bias=position_bias, rope_start=rope_start))
 
     def to(self, device, *, pin_memory=False):
         """Move compressed payloads intact, including indices and quantizer metadata.
@@ -459,7 +485,50 @@ class CacheSnapshot:
                  for group in ordered]
         return [f for group in ordered for f in group], (parts[0] if len(parts) == 1 else torch.cat(parts))
 
-    def _mrope_layout(self, sink_length, frames, max_position_embeddings=None, reserved_tokens=0):
+    def _rope1d_layout(self, sink_length, frames, max_position_embeddings=None, reserved_tokens=0, *, max_frames=None):
+        """Preserve encoding-time 1D RoPE positions; compact with cross-head aligned frame slots on overflow.
+
+        Returns `(deltas_by_frame_id, qa_start)` where each surviving token `i` of frame `f`
+        is placed at `f.rope_start + deltas[f.frame_id] + i` (so `delta == 0` keeps exact
+        encoding-time RoPE coordinates without re-rotation, preserving both cross-head
+        phase alignment and intra-frame/inter-frame spacing).
+        """
+        if not frames:
+            return {}, sink_length
+        ordered = sorted(frames, key=attrgetter('timestamp', 'frame_id'))
+        max_end = max(f.rope_start + max(1, f.token_count) for f in ordered)
+        qa_start = max(sink_length, max_end)
+        if max_position_embeddings is None or qa_start + reserved_tokens <= max_position_embeddings:
+            return {f.frame_id: 0 for f in ordered}, qa_start
+        eff = ordered[-max_frames:] if (max_frames is not None and len(ordered) > max_frames) else ordered
+        total_tokens = sum(max(1, f.token_count) for f in eff)
+        if sink_length + total_tokens + reserved_tokens <= max_position_embeddings:
+            cursor = sink_length
+            deltas = {}
+            for f in eff:
+                deltas[f.frame_id] = cursor - f.rope_start
+                cursor += max(1, f.token_count)
+            return deltas, cursor
+        # Extreme short-window fallback (e.g., 4k window with many selected frames):
+        # distribute cross-head shared frame starts within [sink_length, max_last_start]
+        # so every token sits strictly before qa_start <= max_position_embeddings - reserved_tokens.
+        last_tokens = max(1, eff[-1].token_count)
+        max_last_start = max(sink_length, max_position_embeddings - reserved_tokens - last_tokens)
+        deltas = {}
+        if len(eff) == 1:
+            deltas[eff[0].frame_id] = sink_length - eff[0].rope_start
+            qa_start = sink_length + last_tokens
+        else:
+            span = max_last_start - sink_length
+            denom = len(eff) - 1
+            qa_start = sink_length
+            for idx, f in enumerate(eff):
+                target_start = sink_length + (idx * span) // denom
+                deltas[f.frame_id] = target_start - f.rope_start
+                qa_start = max(qa_start, target_start + max(1, f.token_count))
+        return deltas, qa_start
+
+    def _mrope_layout(self, sink_length, frames, max_position_embeddings=None, reserved_tokens=0, *, max_frames=None):
         """Preserve original 3D M-RoPE positions; compact only the t-axis on overflow."""
         if not frames:
             return {}, sink_length
@@ -472,11 +541,15 @@ class CacheSnapshot:
         unique_ts = sorted({f.rope_start for f in frames})
         compact_map = {t: sink_length + idx for idx, t in enumerate(unique_ts)}
         deltas = {f.frame_id: compact_map[f.rope_start] - f.rope_start for f in frames}
-        qa_start = max(sink_length + len(unique_ts) - 1, max_spatial) + 1
+        effective_t = len(unique_ts) if max_frames is None else min(len(unique_ts), max_frames)
+        qa_start = max(sink_length + effective_t - 1, max_spatial) + 1
+        if max_frames is not None and max_position_embeddings is not None:
+            qa_start = min(qa_start, max(sink_length + 1, max_position_embeddings - reserved_tokens))
         return deltas, qa_start
 
     def _history_inputs(self, layer, query, position_bias, *, shift_keys=False, include_recent=False,
-                        mean_query=True, rotary_tables=None, max_position_embeddings=None):
+                        mean_query=True, rotary_tables=None, max_position_embeddings=None,
+                        topk=None, qa_reserved_tokens=0):
         protected = set(self.recent_ids)
         available = [f for f in self.frames if f.frame_id not in protected]
         if query.device != self.sink[layer][0].device:
@@ -497,8 +570,11 @@ class CacheSnapshot:
         offsets = None
         if position_bias is not None and mrope_section_of(position_bias) is not None:
             sink_length = self.sink[layer][0].shape[1]
-            _, qa_pos = self._mrope_layout(sink_length, self.frames, max_position_embeddings,
-                                           reserved_tokens=q.shape[-2])
+            _, qa_pos = self._mrope_layout(
+                sink_length, self.frames, max_position_embeddings,
+                reserved_tokens=max(q.shape[-2], qa_reserved_tokens),
+                max_frames=topk,
+            )
             q_positions = torch.arange(qa_pos, qa_pos + q.shape[-2], device=q.device)
             q = rotate_at(q.float(), q_positions, position_bias)
             # Align every frame's temporal section right before qa_pos so all candidates
@@ -509,7 +585,14 @@ class CacheSnapshot:
             q = q.float().mean(-2, keepdim=True) if mean_query else q.float()
             return (available, keys.float(), q, (frames, qa_pos) if include_recent else None)
         if position_bias is not None:
-            ends = tuple(f.rope_start + f.token_count for f in frames)
+            # Pre-RoPE 1D representatives sit at position 0 and are placed at the
+            # canonical frame center `-ceil(N/2)` before `q` (no phase cancellation or
+            # post-pruning spatial skew); legacy post-RoPE representatives shift by `-end`.
+            ends = tuple(
+                max(1, (f.token_count + 1) // 2) if f.layers[layer].representative_is_prerope
+                else f.rope_start + f.token_count
+                for f in frames
+            )
             if shift_keys and _fused_retrieval_rotary_supported(q, keys, position_bias):
                 from .retrieval_kernels import rotate_retrieval_inputs
                 q, keys = rotate_retrieval_inputs(q, keys, ends, position_bias, rotary_tables)
@@ -521,10 +604,12 @@ class CacheSnapshot:
         q = q.float().mean(-2, keepdim=True) if mean_query else q.float()
         return (available, keys.float(), q, frames if include_recent else offsets)
 
-    def rank_history(self, layer, query, position_bias, *, per_head=False, max_position_embeddings=None):
+    def rank_history(self, layer, query, position_bias, *, per_head=False, max_position_embeddings=None,
+                     topk=None, qa_reserved_tokens=0):
         """Rank historical candidates; optionally expose unscaled Q-head logits."""
         available, keys, q, offsets = self._history_inputs(
-            layer, query, position_bias, max_position_embeddings=max_position_embeddings)
+            layer, query, position_bias, max_position_embeddings=max_position_embeddings,
+            topk=topk, qa_reserved_tokens=qa_reserved_tokens)
         if not available:
             empty = query.new_empty((query.shape[1], 0), dtype=torch.float32)
             return available, [], empty if per_head else None
@@ -536,20 +621,22 @@ class CacheSnapshot:
         return available, ranking, products.sum(-1).T if per_head else None
 
     def history_probabilities(self, layer, query, position_bias, *, question_key=None, rotary_tables=None,
-                              max_position_embeddings=None):
+                              max_position_embeddings=None, topk=None, qa_reserved_tokens=0):
         """Full-prompt softmax over [history, recent, sink, causal question], sliced to history.
 
         Frame representatives stand for their surviving tokens per KV head
         (`+log(retained_tokens)`) so historical/recent frames compete with individual
-        sink and question tokens on the same token-level scale. Returns
-        `(available, probabilities[Hkv, F_hist], hist_logits[Hq, F_hist])`.
+        sink and question tokens on the same token-level scale. Sink keys use the
+        effective QA prefix distance per KV head rather than unbounded total video
+        length. Returns `(available, probabilities[Hkv, F_hist], hist_logits[Hq, F_hist])`.
         """
         heads = self.sink[layer][0].shape[0]
         is_mrope = position_bias is not None and mrope_section_of(position_bias) is not None
         available, frame_keys, q, extra = self._history_inputs(
             layer, query, position_bias, shift_keys=True, include_recent=True,
             mean_query=False, rotary_tables=rotary_tables,
-            max_position_embeddings=max_position_embeddings)
+            max_position_embeddings=max_position_embeddings,
+            topk=topk, qa_reserved_tokens=qa_reserved_tokens)
         if not available:
             return (available,
                     query.new_empty((heads, 0), dtype=torch.float32),
@@ -565,14 +652,19 @@ class CacheSnapshot:
         nq = q.shape[-2]
         group = query.shape[1] // heads
         device = query.device
+        counts_by_frame = [f.layers[layer].head_token_counts() for f in frames]
         with torch.autocast(device_type=device.type, enabled=False):
             key_parts = [frame_keys.permute(1, 2, 0)]
             sink_k = self.sink[layer][0]
             if sink_k.shape[1]:
                 sk = sink_k.float()
                 if position_bias is not None and not is_mrope:
-                    prefix_length = sink_k.shape[1] + sum(max(1, f.token_count) for f in self.frames)
-                    sk = rotate_at(sk, torch.tensor(-prefix_length, dtype=torch.int64, device=device), position_bias)
+                    _, qa_pos_1d = self._rope1d_layout(
+                        sink_k.shape[1], self.frames, max_position_embeddings,
+                        reserved_tokens=max(nq, qa_reserved_tokens),
+                        max_frames=topk,
+                    )
+                    sk = rotate_at(sk, torch.tensor(-qa_pos_1d, dtype=torch.int64, device=device), position_bias)
                 key_parts.append(sk.transpose(1, 2))
             has_question = question_key is not None
             if has_question:
@@ -588,7 +680,6 @@ class CacheSnapshot:
             raw = torch.bmm(q[0].reshape(heads, group * nq, dim), all_keys).view(heads, group, nq, -1)
             hist_logits = raw[..., :hist_count].mean(2).flatten(0, 1)
             scores = raw / math.sqrt(dim)
-            counts_by_frame = [f.layers[layer].head_token_counts() for f in frames]
             has_empty = any(c == 0 for row in counts_by_frame for c in row)
             first_count = counts_by_frame[0][0]
             if not has_empty and all(c == first_count for row in counts_by_frame for c in row):
@@ -617,7 +708,7 @@ class CacheSnapshot:
         return available, probabilities, hist_logits
 
     def _adaptive_history(self, layer, query, position_bias, slots, rotary_tables, question_key=None,
-                          max_position_embeddings=None, max_per_head=None):
+                          max_position_embeddings=None, max_per_head=None, topk=None, qa_reserved_tokens=0):
         """Select from the flattened KV-head × history probability matrix on device.
 
         Excludes evicted (0-token) head-frames and caps each KV head at
@@ -625,7 +716,7 @@ class CacheSnapshot:
         """
         available, prob_matrix, head_scores = self.history_probabilities(
             layer, query, position_bias, question_key=question_key, rotary_tables=rotary_tables,
-            max_position_embeddings=max_position_embeddings)
+            max_position_embeddings=max_position_embeddings, topk=topk, qa_reserved_tokens=qa_reserved_tokens)
         heads, frames = prob_matrix.shape
         valid_rows = [[available[f].layers[layer].head_token_counts()[h] > 0 for f in range(frames)]
                       for h in range(heads)]
@@ -662,7 +753,7 @@ class CacheSnapshot:
         return rows, available, head_scores
 
     def _select_frames(self, layer, query, topk, position_bias, adaptive, rotary_tables=None, question_key=None,
-                       max_position_embeddings=None):
+                       max_position_embeddings=None, qa_reserved_tokens=0):
         protected = set(self.recent_ids)
         recent = [f for f in self.frames if f.frame_id in protected]
         k = topk - len(protected)
@@ -678,7 +769,8 @@ class CacheSnapshot:
             heads = self.sink[layer][0].shape[0]
             rows, available, head_scores = self._adaptive_history(
                 layer, query, position_bias, heads * k, rotary_tables, question_key=question_key,
-                max_position_embeddings=max_position_embeddings, max_per_head=2 * k)
+                max_position_embeddings=max_position_embeddings, max_per_head=2 * k,
+                topk=topk, qa_reserved_tokens=qa_reserved_tokens)
             unique = {f.frame_id: f for f in recent}
             ids_by_head = []
             for row in rows:
@@ -688,7 +780,8 @@ class CacheSnapshot:
         else:
             available, ranking, head_scores = self.rank_history(
                 layer, query, position_bias, per_head=self.on_retrieval is not None,
-                max_position_embeddings=max_position_embeddings)
+                max_position_embeddings=max_position_embeddings,
+                topk=topk, qa_reserved_tokens=qa_reserved_tokens)
             selected = recent + [available[i] for i in ranking[:k]]
         selected.sort(key=chronological)
         if self.on_retrieval is not None:
@@ -712,7 +805,7 @@ class CacheSnapshot:
         is_mrope = position_bias is not None and mrope_section_of(position_bias) is not None
         selected, ids_by_head = self._select_frames(
             layer, query, topk, position_bias, adaptive_retrieval, rotary_tables, question_key=question_key,
-            max_position_embeddings=max_position_embeddings)
+            max_position_embeddings=max_position_embeddings, qa_reserved_tokens=qa_reserved_tokens)
         if head_activations is not None:
             protected = set(self.recent_ids)
             num_heads = self.sink[layer][0].shape[0]
@@ -739,11 +832,20 @@ class CacheSnapshot:
                 loaded = {f.frame_id: f for f in selected}
                 sequences = [[loaded[i] for i in row] for row in ids_by_head]
             mrope_deltas_by_head = None
+            rope_deltas_by_head = None
             qa_bases_by_head = None
+            sink_length = self.sink[layer][0].shape[1]
+            num_heads = self.sink[layer][0].shape[0]
             if is_mrope:
-                sink_length = self.sink[layer][0].shape[1]
-                num_heads = self.sink[layer][0].shape[0]
-                if sequences is None:
+                # Prefer one cross-head shared M-RoPE layout across `selected` so shared frames
+                # (including recent) keep identical (t, h, w) coordinates across all KV heads
+                # even during overflow compaction; fall back per-head only if the union exceeds max_pos.
+                union_fits = (
+                    max_position_embeddings is None
+                    or sink_length + len({f.rope_start for f in selected}) + qa_reserved_tokens
+                    <= max_position_embeddings
+                )
+                if sequences is None or union_fits:
                     deltas, qa_start = self._mrope_layout(
                         sink_length, selected, max_position_embeddings, qa_reserved_tokens)
                     mrope_deltas_by_head = [deltas] * num_heads
@@ -755,6 +857,14 @@ class CacheSnapshot:
                             sink_length, seq, max_position_embeddings, qa_reserved_tokens)
                         mrope_deltas_by_head.append(deltas)
                         qa_bases_by_head.append(qa_start)
+            elif position_bias is not None:
+                # 1D RoPE: compute one cross-head shared frame layout across `selected`
+                # so every KV head preserves encoding-time positions (or identical
+                # compacted frame slots on overflow) and shares the same qa_rope_base.
+                deltas, qa_start = self._rope1d_layout(
+                    sink_length, selected, max_position_embeddings, qa_reserved_tokens)
+                rope_deltas_by_head = [deltas] * num_heads
+                qa_bases_by_head = [qa_start] * num_heads
             if batched:
                 if position_bias is None or packed:
                     raise ValueError('Batched dense retrieval requires RoPE and packed=False')
@@ -762,6 +872,7 @@ class CacheSnapshot:
                 return (from_frames(self.sink[layer], selected, layer, position_bias, query.dtype,
                                     frames_by_head=sequences,
                                     mrope_deltas=mrope_deltas_by_head,
+                                    rope_deltas=rope_deltas_by_head,
                                     qa_rope_bases=qa_bases_by_head),
                         tuple(f.frame_id for f in selected))
             compact = any(f.layers[layer].high_offsets is not None for f in selected)
@@ -779,6 +890,7 @@ class CacheSnapshot:
                         heads.append(from_frames(
                             self.sink[layer], sequence, layer, position_bias, query.dtype, head=head,
                             mrope_deltas=None if mrope_deltas_by_head is None else mrope_deltas_by_head[head],
+                            rope_deltas=None if rope_deltas_by_head is None else rope_deltas_by_head[head],
                             qa_rope_base=None if qa_bases_by_head is None else qa_bases_by_head[head]))
                     else:
                         parts = [f.layers[layer].materialize_head(head) for f in sequence]
@@ -797,6 +909,20 @@ class CacheSnapshot:
                             positions = torch.cat([torch.arange(sink_k.shape[1], device=device)] +
                                                   [torch.full((p[2].numel(),), f.rope_start + deltas_h[f.frame_id],
                                                               dtype=torch.long, device=device)
+                                                   for f, p in zip(sequence, parts)])
+                            heads.append(RotaryCache(keys, values, positions, qa_rope_base=qa_bases_by_head[head]))
+                        elif rope_deltas_by_head is not None:
+                            deltas_h = rope_deltas_by_head[head]
+                            frame_ks = [
+                                rotate_at(p[0], torch.tensor(deltas_h[f.frame_id], dtype=torch.long, device=device),
+                                          position_bias)
+                                if deltas_h[f.frame_id] else p[0]
+                                for f, p in zip(sequence, parts)
+                            ]
+                            keys = torch.cat([sink_k[head:head+1]] + frame_ks, 1)[None]
+                            values = torch.cat([sink_v[head:head+1]] + [p[1] for p in parts], 1)[None]
+                            positions = torch.cat([torch.arange(sink_k.shape[1], device=device)] +
+                                                  [p[2].long() + f.rope_start + deltas_h[f.frame_id]
                                                    for f, p in zip(sequence, parts)])
                             heads.append(RotaryCache(keys, values, positions, qa_rope_base=qa_bases_by_head[head]))
                         else:
@@ -822,16 +948,21 @@ class CacheSnapshot:
                 from .packed_attention import from_frames
                 return (from_frames(self.sink[layer], selected, layer, position_bias, query.dtype,
                                     mrope_deltas=None if mrope_deltas_by_head is None else mrope_deltas_by_head[0],
+                                    rope_deltas=None if rope_deltas_by_head is None else rope_deltas_by_head[0],
                                     qa_rope_base=None if qa_bases_by_head is None else qa_bases_by_head[0]),
                         tuple(f.frame_id for f in selected))
             keys, values = [self.sink[layer][0].to(device)], [self.sink[layer][1].to(device)]
             positions = []
             rope_positions = [torch.arange(keys[0].shape[1], device=device)] if with_rope_positions else None
-            deltas = None if mrope_deltas_by_head is None else mrope_deltas_by_head[0]
+            deltas = (None if mrope_deltas_by_head is None else mrope_deltas_by_head[0]) if is_mrope else (
+                None if rope_deltas_by_head is None else rope_deltas_by_head[0])
             for frame in selected:
                 key, value, ids = frame.layers[layer].materialize(device)
                 if is_mrope and deltas[frame.frame_id]:
                     key = rotate_temporal_delta(key, deltas[frame.frame_id], position_bias)
+                elif not is_mrope and deltas is not None and deltas[frame.frame_id]:
+                    key = rotate_at(key, torch.tensor(deltas[frame.frame_id], dtype=torch.long, device=device),
+                                    position_bias)
                 keys.append(key)
                 values.append(value)
                 positions.append((frame.frame_id, ids))
@@ -840,7 +971,8 @@ class CacheSnapshot:
                         rope_positions.append(torch.full((ids.numel(),), frame.rope_start + deltas[frame.frame_id],
                                                          dtype=torch.long, device=device))
                     else:
-                        rope_positions.append(ids.long()+frame.rope_start)
+                        shift = 0 if deltas is None else deltas[frame.frame_id]
+                        rope_positions.append(ids.long() + frame.rope_start + shift)
             return (torch.cat(keys, 1)[None], torch.cat(values, 1)[None],
                     tuple(f.frame_id for f in selected),
                     torch.cat(rope_positions) if with_rope_positions else positions)
@@ -848,8 +980,16 @@ class CacheSnapshot:
 
 class StreamingKVCache:
     def __init__(self, sink, budget_tokens, frame_tokens, recent_frames=2, group_size=128, profiler=None,
-                 dtype=torch.float16, compression_granularity='layer', scoring_scope='segment', offload_enabled=False):
+                 dtype=torch.float16, compression_granularity='layer', scoring_scope='segment',
+                 offload_enabled=False, position_bias=None):
         self.profiler = profiler
+        # For 1D RoPE models, average pre-RoPE keys for frame representatives so
+        # intra-frame high-frequency phase cancellation and post-pruning spatial
+        # RoPE skew are eliminated. 3D M-RoPE shares constant t within a frame and
+        # preserves spatial (h, w) offsets in post-RoPE representatives.
+        self._prerope_bias = (
+            position_bias if (position_bias is not None and mrope_section_of(position_bias) is None) else None
+        )
         if type(offload_enabled) is not bool:
             raise ValueError('offload_enabled must be a boolean')
         self.offload_enabled = offload_enabled
@@ -890,7 +1030,8 @@ class StreamingKVCache:
         # Conservative protected-region reserve, including split-frame tensor metadata.
         if frame_tokens is not None:
             layers = tuple(LayerFrame.full(torch.zeros(k.shape[0], frame_tokens, k.shape[-1], dtype=dtype),
-                                          torch.zeros(k.shape[0], frame_tokens, k.shape[-1], dtype=dtype), dtype)
+                                          torch.zeros(k.shape[0], frame_tokens, k.shape[-1], dtype=dtype), dtype,
+                                          representative_is_prerope=self._prerope_bias is not None)
                            for k, _ in self.sink)
             if self.compression_granularity == 'head':
                 layers = tuple(x.classify_scores(torch.zeros(x.heads, frame_tokens)) for x in layers)
@@ -1102,11 +1243,12 @@ class StreamingKVCache:
             raise ValueError('Layer count mismatch')
         if any(k.device != self.device or v.device != self.device for k, v in layers):
             raise ValueError('Frame KV must already be on the cache device')
-        records = tuple(LayerFrame.full(k, v, self.dtype) for k, v in layers)
-        token_count = records[0].high_k.shape[1]
+        if any(k.shape != v.shape or k.ndim != 3 for k, v in layers):
+            raise ValueError('Expected matching [kv_heads, tokens, head_dim] tensors')
+        token_count = layers[0][0].shape[1]
         expected_tokens = token_count if self.frame_tokens is None else self.frame_tokens
-        if token_count < 1 or any(x.high_k.shape != (self.sink[i][0].shape[0], expected_tokens,
-                                                     self.sink[i][0].shape[-1]) for i, x in enumerate(records)):
+        if token_count < 1 or any(k.shape != (self.sink[i][0].shape[0], expected_tokens,
+                                              self.sink[i][0].shape[-1]) for i, (k, _) in enumerate(layers)):
             raise ValueError('Frame KV shape mismatch')
         if not isinstance(rope_start, int) or rope_start < 0:
             raise ValueError('Frame RoPE start must be a nonnegative integer')
@@ -1115,18 +1257,37 @@ class StreamingKVCache:
             if grid_hw[0] * grid_hw[1] != token_count:
                 raise ValueError('grid_hw product must equal frame token count')
         if score_keys is not None:
-            if len(score_keys) != len(records) or any(
-                    key.device != self.device or key.shape != record.high_k.shape
-                    for key, record in zip(score_keys, records)):
+            if len(score_keys) != len(layers) or any(
+                    key.device != self.device or key.shape != k.shape
+                    for key, (k, _) in zip(score_keys, layers)):
                 raise ValueError('Pre-RoPE scoring keys must match frame KV shapes and device')
             score_keys = tuple(resident_copy(key, self.dtype) for key in score_keys)
         if frame_queries is not None:
-            if len(frame_queries) != len(records) or any(
+            if len(frame_queries) != len(layers) or any(
                     q is None or q.ndim != 2 or q.device != self.device or q.shape[0] < 1
-                    or q.shape[0] % record.high_k.shape[0] or q.shape[-1] != record.high_k.shape[-1]
-                    for q, record in zip(frame_queries, records)):
+                    or q.shape[0] % k.shape[0] or q.shape[-1] != k.shape[-1]
+                    for q, (k, _) in zip(frame_queries, layers)):
                 raise ValueError('Frame Query means must match layer heads, dimensions and device')
             frame_queries = tuple(q.detach().float().clone() for q in frame_queries)
+        if self._prerope_bias is not None:
+            if score_keys is not None:
+                records = tuple(
+                    LayerFrame.full(k, v, self.dtype, representative=sk.float().mean(1),
+                                    representative_is_prerope=True)
+                    for (k, v), sk in zip(layers, score_keys)
+                )
+            else:
+                unrot_pos = -torch.arange(rope_start, rope_start + token_count, dtype=torch.long, device=self.device)
+                records = tuple(
+                    LayerFrame.full(
+                        k, v, self.dtype,
+                        representative=rotate_at(k.detach().float(), unrot_pos, self._prerope_bias).mean(1),
+                        representative_is_prerope=True,
+                    )
+                    for k, v in layers
+                )
+        else:
+            records = tuple(LayerFrame.full(k, v, self.dtype) for k, v in layers)
         frame = Frame(self.next_id, float(timestamp), self.segment_id, records,
                       rope_start=rope_start, token_count=token_count, grid_hw=grid_hw)
         self.frames[frame.frame_id] = frame
@@ -1320,7 +1481,11 @@ class StreamingKVCache:
                 frame = self.frames[old.frame_id]
                 if not any(x.low_indices.numel() for x in frame.layers):
                     continue
-                self.frames[frame.frame_id] = replace(frame, layers=tuple(x.drop_low() for x in frame.layers))
+                self.frames[frame.frame_id] = replace(
+                    frame,
+                    layers=tuple(x.drop_low(position_bias=self._prerope_bias, rope_start=frame.rope_start)
+                                 for x in frame.layers),
+                )
                 self.counts['dropped_low_frames'] += 1
                 self.last_event['dropped_low'] += 1
         if self.persistent_bytes() < self.budget:

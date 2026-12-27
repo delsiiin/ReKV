@@ -188,6 +188,8 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
             packed_past, ids = past_key_value.snapshot.retrieve_layer(
                 past_key_value.layer, q, past_key_value.topk, past_key_value.profiler,
                 position_bias=position_bias, packed=True,
+                max_position_embeddings=past_key_value.max_position_embeddings,
+                qa_reserved_tokens=past_key_value.qa_reserved_tokens,
                 head_activations=past_key_value.head_activations)
             past_key_value.hits.update(ids)
         if packed_past is not None:
@@ -204,9 +206,26 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
             if not retrieving:
                 next_base = None if packed_past.rope_base is None else packed_past.rope_base + packed_past.generated
                 past_key_value = RotaryCache(pk, pv, positions, qa_rope_base=next_base)
+        if retrieving and packed_past is None and position_bias is not None and not is_mrope:
+            pk, pv, ids, positions = past_key_value.snapshot.retrieve_layer(
+                past_key_value.layer, q, past_key_value.topk, past_key_value.profiler,
+                position_bias=position_bias, with_rope_positions=True,
+                max_position_embeddings=past_key_value.max_position_embeddings,
+                qa_reserved_tokens=past_key_value.qa_reserved_tokens,
+                head_activations=past_key_value.head_activations)
+            past_key_value.hits.update(ids)
+            selected_ids = set(ids)
+            selected_frames = [f for f in past_key_value.snapshot.frames if f.frame_id in selected_ids]
+            _, qa_base = past_key_value.snapshot._rope1d_layout(
+                past_key_value.snapshot.sink[past_key_value.layer][0].shape[1],
+                selected_frames,
+                past_key_value.max_position_embeddings,
+                past_key_value.qa_reserved_tokens,
+            )
+            past_key_value = RotaryCache(pk, pv, positions, qa_rope_base=qa_base)
         if isinstance(past_key_value, RotaryCache) and past_key_value.qa_rope_base is not None:
-            # 3D M-RoPE QA path: cached keys already carry their target 3D rotations;
-            # QA text tokens have equal (t, h, w) coordinates starting at qa_rope_base.
+            # Preserved/frame-aligned RoPE QA path (3D M-RoPE or 1D RoPE): cached keys
+            # already carry their target rotations; QA text tokens rotate at qa_rope_base + arange(length).
             pk, pv = past_key_value
             base = past_key_value.qa_rope_base
             text_positions = torch.arange(base, base + length, device=q.device)
@@ -219,7 +238,10 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
             attn.append(lq, keys, values, sliding_window=keys.shape[-2], end=True)
             result, _ = attn.get_result()
             result = result.transpose(1, 2).reshape(batch, length, num_heads*dim_head)
-            updated = RotaryCache(keys, values, past_key_value.positions, qa_rope_base=base + length)
+            if retrieving:
+                return attention_out(result), past_key_value
+            updated_positions = torch.cat((past_key_value.positions, text_positions))
+            updated = RotaryCache(keys, values, updated_positions, qa_rope_base=base + length)
             return attention_out(result), updated
         if retrieving:
             if packed_past is None:

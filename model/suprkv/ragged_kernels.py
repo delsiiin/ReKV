@@ -26,7 +26,7 @@ def _read(P, S, Z, token, channel, N, D: tl.constexpr, BITS, GROUP, WORDS, GROUP
 @triton.jit
 def _restore(DESC, KOUT, VOUT, FREQ, D: tl.constexpr, HALF: tl.constexpr,
              DISTANCE, DTYPE: tl.constexpr, RANK_STEPS: tl.constexpr,
-             MROPE_T_END: tl.constexpr,
+             MROPE_T_END: tl.constexpr, REBASE_MODE: tl.constexpr,
              BT: tl.constexpr, BD: tl.constexpr):
     row = DESC + tl.program_id(1)*23
     kp, ks, kz = tl.load(row), tl.load(row+1), tl.load(row+2)
@@ -56,13 +56,21 @@ def _restore(DESC, KOUT, VOUT, FREQ, D: tl.constexpr, HALF: tl.constexpr,
             lo = tl.where(go_right, mid+1, lo)
         rank += lo
     kval = _read(kp, ks, kz, t[:, None], d[None, :], n, D, bits, group, kw, kg, kt, kd, True, DTYPE)
-    if MROPE_T_END == 0:
+    if REBASE_MODE == 0:
         partner = tl.where(d<2*HALF, tl.where(d<HALF, d+HALF, d-HALF), d)
         other_k = _read(kp, ks, kz, t[:, None], partner[None, :], n, D, bits, group, kw, kg, kt, kd, True, DTYPE)
         freq = tl.load(FREQ+d%HALF, d<2*HALF, 0).to(tl.float32)
         angle = (logical+rank-ids-source).to(tl.float32)[:, None]*DISTANCE*freq[None, :]
         rotated = kval*libdevice.cos(angle) + tl.where(d[None, :]<HALF, -other_k, other_k)*libdevice.sin(angle)
         kval = tl.where(d[None, :]<2*HALF, rotated, kval)
+    elif REBASE_MODE == 1:
+        if source != 0:
+            partner = tl.where(d<2*HALF, tl.where(d<HALF, d+HALF, d-HALF), d)
+            other_k = _read(kp, ks, kz, t[:, None], partner[None, :], n, D, bits, group, kw, kg, kt, kd, True, DTYPE)
+            freq = tl.load(FREQ+d%HALF, d<2*HALF, 0).to(tl.float32)
+            angle = source.to(tl.float32)*DISTANCE*freq[None, :]
+            rotated = kval*libdevice.cos(angle) + tl.where(d[None, :]<HALF, -other_k, other_k)*libdevice.sin(angle)
+            kval = tl.where(d[None, :]<2*HALF, rotated, kval)
     else:
         if source != 0:
             partner = tl.where(d<2*HALF, tl.where(d<HALF, d+HALF, d-HALF), d)
@@ -155,14 +163,15 @@ def _merge(ACC, MAX, SUM, OUT, ROWS, SPLITS, D: tl.constexpr, BS: tl.constexpr, 
     tl.store(OUT+row*D+d, out, d<D)
 
 
-def materialize(cache, descriptors, max_tokens, rope, source_dtype, *, mrope_t_end=0):
+def materialize(cache, descriptors, max_tokens, rope, source_dtype, *, mrope_t_end=0, rebase_mode=None):
     desc = torch.tensor(descriptors, dtype=torch.int64, device='cpu').to(cache.key.device, non_blocking=True)
     dim = cache.key.shape[-1]
     dtype = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[source_dtype]
+    mode = (2 if mrope_t_end > 0 else 0) if rebase_mode is None else int(rebase_mode)
     with torch.cuda.device(cache.key.device):
         _restore[(triton.cdiv(max_tokens, 16), len(descriptors))](
             desc, cache.key, cache.value, rope.inv_freq, dim, rope.inv_freq.numel(), rope.distance_scale,
-            dtype, max_tokens.bit_length(), int(mrope_t_end), 16, triton.next_power_of_2(dim),
+            dtype, max_tokens.bit_length(), int(mrope_t_end), mode, 16, triton.next_power_of_2(dim),
             enable_fp_fusion=False)
 
 

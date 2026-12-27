@@ -125,9 +125,14 @@ class RetrievalProbe:
 
     def retrieve_layer(self, layer, query, topk, profiler, *, position_bias, batched=False, question_key=None, **kwargs):
         self.batched[layer] = batched
-        available, native_order, _ = self.snapshot.rank_history(layer, query, position_bias, per_head=False)
+        max_pos = kwargs.get('max_position_embeddings')
+        qa_reserved = kwargs.get('qa_reserved_tokens', 0)
+        available, native_order, _ = self.snapshot.rank_history(
+            layer, query, position_bias, per_head=False,
+            max_position_embeddings=max_pos, topk=topk, qa_reserved_tokens=qa_reserved)
         prob_available, prob_tensor, _ = self.snapshot.history_probabilities(
-            layer, query, position_bias, question_key=question_key)
+            layer, query, position_bias, question_key=question_key,
+            max_position_embeddings=max_pos, topk=topk, qa_reserved_tokens=qa_reserved)
         if [f.frame_id for f in prob_available] != [f.frame_id for f in available]:
             raise ValueError('History ordering mismatch between native ranking and probability scoring')
         candidates = [f.frame_id for f in available]

@@ -38,10 +38,22 @@ class RaggedTests(unittest.TestCase):
             old, _ = snapshot.retrieve_layer(0, q, 3, position_bias=rope, headwise=True)
             new, _ = snapshot.retrieve_layer(0, q, 3, position_bias=rope, batched=True)
             for head, start, n in zip(old.heads, new.host_offsets, new.host_lengths):
-                expected = rotate_at(head.key, torch.arange(n, device='cuda')-head.positions, rope)
+                # In-window 1D RoPE preserves original encoding-time keys directly (delta == 0).
                 tol = .004 if dtype == torch.float16 else 3e-5
-                torch.testing.assert_close(new.key[start:start+n], expected[0, 0], rtol=tol, atol=tol)
+                torch.testing.assert_close(new.key[start:start+n], head.key[0, 0], rtol=tol, atol=tol)
                 torch.testing.assert_close(new.value[start:start+n], head.value[0, 0], rtol=0, atol=0)
+            self.assertEqual(new.host_rope_bases, tuple(h.qa_rope_base for h in old.heads))
+            # Also verify overflow compaction applies exact cross-head frame-level delta in _restore.
+            old_ov, _ = snapshot.retrieve_layer(
+                0, q, 3, position_bias=rope, headwise=True, max_position_embeddings=1024, qa_reserved_tokens=64)
+            new_ov, _ = snapshot.retrieve_layer(
+                0, q, 3, position_bias=rope, batched=True, max_position_embeddings=1024, qa_reserved_tokens=64)
+            self.assertEqual(new_ov.host_rope_bases, tuple(h.qa_rope_base for h in old_ov.heads))
+            self.assertLessEqual(new_ov.host_rope_bases[0] + 64, 1024)
+            for head, start, n in zip(old_ov.heads, new_ov.host_offsets, new_ov.host_lengths):
+                tol = .004 if dtype == torch.float16 else 3e-5
+                torch.testing.assert_close(new_ov.key[start:start+n], head.key[0, 0], rtol=tol, atol=tol)
+                torch.testing.assert_close(new_ov.value[start:start+n], head.value[0, 0], rtol=0, atol=0)
 
     @torch.inference_mode()
     def test_restore_all_bits_both_partitions_and_probe_does_not_commit(self):
@@ -66,9 +78,9 @@ class RaggedTests(unittest.TestCase):
                 self.assertEqual(actual.host_lengths, tuple(x.key.shape[-2] for x in reference.heads))
                 tol = .025 if dtype == torch.bfloat16 else .004 if dtype == torch.float16 else 3e-5
                 for head, start, n in zip(reference.heads, actual.host_offsets, actual.host_lengths):
-                    expected = rotate_at(head.key, torch.arange(n, device='cuda')-head.positions, rope)
-                    torch.testing.assert_close(actual.key[start:start+n], expected[0, 0], rtol=tol, atol=tol)
+                    torch.testing.assert_close(actual.key[start:start+n], head.key[0, 0], rtol=tol, atol=tol)
                     torch.testing.assert_close(actual.value[start:start+n], head.value[0, 0], rtol=0, atol=0)
+                self.assertEqual(actual.host_rope_bases, tuple(h.qa_rope_base for h in reference.heads))
                 keys = actual.key.clone()
                 q, k, v = query, query[:, :2].contiguous(), torch.randn_like(query[:, :2]).contiguous()
                 actual.attend(q, k, v, rope, commit=False)

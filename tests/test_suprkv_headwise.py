@@ -580,27 +580,37 @@ class HeadwiseTests(unittest.TestCase):
         for bits in (16, 8, 4, 2):
             cache, rope = self.make_cache(bits)
             snapshot = cache.acquire_snapshot(1)
-            retrieved, ids = snapshot.retrieve_layer(0, torch.ones(1, 4, 1, 16), 3, headwise=True)
+            retrieved, ids = snapshot.retrieve_layer(0, torch.ones(1, 4, 1, 16), 3,
+                                                     position_bias=rope, headwise=True)
             self.assertEqual(ids, (0, 1, 2))
             self.assertEqual([h.key.shape[-2] for h in retrieved.heads], [9, 15])
+            # Cross-head shared qa_rope_base = max(f.rope_start + f.token_count) = 27 + 5 = 32.
+            self.assertEqual([h.qa_rope_base for h in retrieved.heads], [32, 32])
             with self.assertRaisesRegex(ValueError, 'headwise=True'):
-                snapshot.retrieve_layer(0, torch.ones(1, 4, 1, 16), 3)
-            raw = [reference_rotate(h.key, -h.positions, rope) for h in retrieved.heads]
-            values = [h.value for h in retrieved.heads]
+                snapshot.retrieve_layer(0, torch.ones(1, 4, 1, 16), 3, position_bias=rope)
+            cached_k = [h.key.clone() for h in retrieved.heads]
+            values = [h.value.clone() for h in retrieved.heads]
+            qa_base = 32
             hits = set()
             past = RetrieveLayer(snapshot, 0, 3, hits)
             for step, (length, window) in enumerate(((3, 100), (2, 100), (1, 4), (3, 4), (1, 4))):
                 q, k = torch.randn(1, 4, length, 16), torch.randn(1, 2, length, 16)
                 v = torch.randn_like(k)
+                text_pos = torch.arange(qa_base, qa_base + length)
                 expected = []
                 for h in range(2):
-                    all_k, all_v = torch.cat((raw[h], k[:, h:h+1]), -2), torch.cat((values[h], v[:, h:h+1]), -2)
-                    expected.append(reference_attention(q[:, h*2:h*2+2], all_k, all_v, rope, window, 2))
+                    rq = reference_rotate(q[:, h*2:h*2+2], text_pos, rope)
+                    rk = torch.cat((cached_k[h], reference_rotate(k[:, h:h+1], text_pos, rope)), -2)
+                    rv = torch.cat((values[h], v[:, h:h+1]), -2)
+                    scores = (rq @ rk.expand(-1, 2, -1, -1).transpose(-1, -2)) / (16 ** 0.5)
+                    if length > 1:
+                        future = torch.triu(torch.ones((length, length), dtype=torch.bool), diagonal=1)
+                        scores[..., -length:].masked_fill_(future, float('-inf'))
+                    expected.append(scores.softmax(-1) @ rv.expand(-1, 2, -1, -1))
                     if step:  # Retrieval probe is not part of the generated prefix.
-                        raw[h], values[h] = all_k, all_v
-                        if all_k.shape[-2] > window+2:
-                            raw[h] = torch.cat((all_k[:, :, :2], all_k[:, :, -window:]), -2)
-                            values[h] = torch.cat((all_v[:, :, :2], all_v[:, :, -window:]), -2)
+                        cached_k[h], values[h] = rk, rv
+                if step:
+                    qa_base += length
                 actual, past = self.forward(q, k, v, past, rope, window)
                 self.assertIsInstance(past, HeadwiseRotaryCache)
                 torch.testing.assert_close(actual, torch.cat(expected, 1), rtol=3e-5, atol=3e-6)
@@ -608,16 +618,18 @@ class HeadwiseTests(unittest.TestCase):
             cache.audit_accounting()
             cache.release_snapshot(1)
 
-    def test_packed_views_rebase_each_head_and_accounting_keeps_snapshots_immutable(self):
+    def test_packed_views_preserve_positions_and_accounting_keeps_snapshots_immutable(self):
         cache, rope = self.make_cache(4)
         snapshot = cache.acquire_snapshot(1)
         query = torch.ones(1, 4, 1, 16)
-        dense, _ = snapshot.retrieve_layer(0, query, 3, headwise=True)
+        dense, _ = snapshot.retrieve_layer(0, query, 3, position_bias=rope, headwise=True)
         packed, _ = snapshot.retrieve_layer(0, query, 3, headwise=True, packed=True, position_bias=rope)
         for raw, compressed in zip(dense.heads, packed.heads):
             k, v, ranks = compressed.materialize()
-            torch.testing.assert_close(k, reference_rotate(raw.key, ranks-raw.positions, rope), rtol=2e-5, atol=2e-6)
+            # In-window 1D RoPE preserves encoding positions directly (delta == 0 -> no re-rotation).
+            torch.testing.assert_close(k, raw.key, rtol=2e-5, atol=2e-6)
             torch.testing.assert_close(v, raw.value)
+            self.assertEqual(compressed.rope_base, raw.qa_rope_base)
         before = snapshot.frames[0].layers[0].high_k.data.clone()
         old = cache.frames[0]
         cache.frames[0] = replace(old, layers=(old.layers[0].shrink(8),))
@@ -629,6 +641,159 @@ class HeadwiseTests(unittest.TestCase):
         self.assertEqual(state['frames'][0]['counts'], [[0, 0, 0, 2.5]])
         cache.release_snapshot(1)
         cache.audit_accounting()
+
+    @torch.inference_mode()
+    def test_1d_rope_qa_preserves_cross_head_phase_alignment_and_compacts_on_overflow(self):
+        from model.suprkv.rotary import rotate_at
+        for device in (['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']):
+            torch.manual_seed(11)
+            rope = RotaryEmbeddingESM(16, base=10000).to(device)
+            sink_k = rotate_at(torch.randn(2, 2, 16, device=device), torch.arange(2, device=device), rope)
+            sink_v = torch.zeros_like(sink_k)
+            cache = StreamingKVCache([(sink_k, sink_v)], 10**9, 64, recent_frames=1,
+                                     group_size=8, dtype=torch.float32,
+                                     compression_granularity='head', position_bias=rope)
+            raw_frames = []
+            for f in range(12):
+                raw = torch.randn(2, 64, 16, device=device)
+                post = reference_rotate(raw, torch.arange(2 + 64 * f, 2 + 64 * (f + 1), device=device), rope)
+                cache.append_frame(float(f), [(post, torch.zeros_like(post))],
+                                   score_keys=[raw], rope_start=2 + 64 * f)
+                raw_frames.append(raw)
+            # Prune historical frames (0..10): head 0 keeps 16 tokens, head 1 keeps 48 tokens; recent (11) keeps 64.
+            head_scores = torch.full((2, 64), -1.0, device=device)
+            head_scores[0, :16] = 10.0
+            head_scores[1, :48] = 10.0
+            for f in range(11):
+                entry = cache.frames[f].layers[0].classify_scores(head_scores).drop_low(
+                    position_bias=rope, rope_start=cache.frames[f].rope_start)
+                cache.frames[f] = replace(cache.frames[f], layers=(entry,), closed=True)
+            cache.frames[11] = replace(cache.frames[11], closed=True)
+            snapshot = cache.acquire_snapshot(1)
+            q = torch.randn(1, 4, 3, 16, device=device)
+            qk = torch.randn(1, 2, 3, 16, device=device)
+
+            def check_sink_probs(probs, expected_qa_pos):
+                q_rot = rotate_at(q, torch.arange(3, device=device), rope)
+                qk_rot = rotate_at(qk, torch.arange(3, device=device), rope)
+                anchor = (64 + 1) // 2
+                frame_reps = torch.stack([
+                    torch.stack([raw_frames[f][0, :16].mean(0), raw_frames[f][1, :48].mean(0)])
+                    for f in range(11)
+                ] + [raw_frames[11].mean(1)])
+                frame_rot = rotate_at(frame_reps, torch.full((12, 1), -anchor, device=device), rope)
+                sink_rot = rotate_at(sink_k, torch.tensor(-expected_qa_pos, device=device), rope)
+                ref_probs = []
+                for h in range(2):
+                    keys_h = torch.cat([frame_rot[:, h], sink_rot[h], qk_rot[0, h]], dim=0)
+                    scores_h = (q_rot[0, 2*h:2*h+2] @ keys_h.T) / (16 ** 0.5)
+                    cnt = [16 if h == 0 else 48] * 11 + [64]
+                    scores_h[..., :12] += torch.tensor([float(torch.tensor(c).float().log()) for c in cnt], device=device)
+                    future = torch.triu(torch.ones((3, 3), dtype=torch.bool, device=device), diagonal=1)
+                    scores_h[..., -3:].masked_fill_(future, float('-inf'))
+                    ref_probs.append(scores_h.softmax(-1)[..., :11].mean((0, 1)))
+                torch.testing.assert_close(probs, torch.stack(ref_probs), rtol=1e-4, atol=1e-4)
+
+            # Tier 1 (in-window, max_pos=4096): qa_pos = 2 + 12*64 = 770 matches exact encoding end.
+            _, probs_t1, _ = snapshot.history_probabilities(
+                0, q, rope, question_key=qk, topk=4, max_position_embeddings=4096)
+            check_sink_probs(probs_t1, 770)
+
+            # Tier 2 (overflow frame-slot compaction, max_pos=400, topk=4): 2 + 4*64 = 258 <= 400 - 10.
+            _, probs_t2, _ = snapshot.history_probabilities(
+                0, q, rope, question_key=qk, topk=4, max_position_embeddings=400, qa_reserved_tokens=10)
+            check_sink_probs(probs_t2, 258)
+
+            # Tier 3 (extreme short window, max_pos=120, reserved=10): span-bounded qa_pos = 120 - 10 = 110.
+            _, probs_t3, _ = snapshot.history_probabilities(
+                0, q, rope, question_key=qk, topk=4, max_position_embeddings=120, qa_reserved_tokens=10)
+            check_sink_probs(probs_t3, 110)
+
+            # Verify QA retrieval preserves cross-head phase alignment even when Head 0 (16 tok/frame)
+            # and Head 1 (48 tok/frame) have completely different lengths and adaptive frame subsets.
+            for max_pos, reserved in ((4096, 10), (400, 10), (120, 10)):
+                dense, ids = snapshot.retrieve_layer(
+                    0, q, 4, position_bias=rope, adaptive_retrieval=True, question_key=qk,
+                    max_position_embeddings=max_pos, qa_reserved_tokens=reserved)
+                # Both KV heads share the EXACT same qa_rope_base and recent-frame (frame 11) positions!
+                self.assertEqual(dense.heads[0].qa_rope_base, dense.heads[1].qa_rope_base)
+                self.assertLessEqual(dense.heads[0].qa_rope_base + reserved, max_pos)
+                self.assertEqual(dense.heads[0].positions[-64:].tolist(), dense.heads[1].positions[-64:].tolist())
+                # Intra-frame spacing is preserved exactly (step == 1 across all 64 tokens of recent frame).
+                recent_pos = dense.heads[0].positions[-64:]
+                self.assertEqual((recent_pos - recent_pos[0]).tolist(), list(range(64)))
+                if device == 'cuda':
+                    ragged, r_ids = snapshot.retrieve_layer(
+                        0, q, 4, position_bias=rope, adaptive_retrieval=True, batched=True, question_key=qk,
+                        max_position_embeddings=max_pos, qa_reserved_tokens=reserved)
+                    packed, p_ids = snapshot.retrieve_layer(
+                        0, q, 4, position_bias=rope, adaptive_retrieval=True, packed=True, question_key=qk,
+                        max_position_embeddings=max_pos, qa_reserved_tokens=reserved)
+                    self.assertEqual(ids, r_ids)
+                    self.assertEqual(ids, p_ids)
+                    self.assertEqual(ragged.host_rope_bases, tuple(h.qa_rope_base for h in dense.heads))
+                    for h, (dh, ph) in enumerate(zip(dense.heads, packed.heads)):
+                        start, n = ragged.host_offsets[h], ragged.host_lengths[h]
+                        torch.testing.assert_close(ragged.key[start:start+n], dh.key[0, 0], rtol=1e-4, atol=1e-4)
+                        pk, pv, _ = ph.materialize()
+                        torch.testing.assert_close(pk, dh.key, rtol=1e-4, atol=1e-4)
+                        torch.testing.assert_close(pv, dh.value, rtol=0, atol=0)
+                        self.assertEqual(ph.rope_base, dh.qa_rope_base)
+
+    @torch.inference_mode()
+    def test_1d_rope_prerope_representative_avoids_phase_cancellation_and_spatial_skew(self):
+        for device in (['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']):
+            rope = RotaryEmbeddingESM(16, base=10000).to(device)
+            sink = torch.zeros(2, 2, 16, device=device)
+            cache = StreamingKVCache([(sink, sink)], 10**9, 196, recent_frames=1,
+                                     group_size=8, dtype=torch.float32,
+                                     compression_granularity='head', position_bias=rope)
+            # Identical constant high-frequency semantic vector across all 196 tokens.
+            raw = torch.zeros(2, 196, 16, device=device)
+            raw[:, :, 0] = 1.0
+            raw[:, :, 8] = 0.5
+            # Append two historical frames at very different rope_start offsets, plus one recent frame.
+            # Frame 0 passes score_keys; Frame 1 omits score_keys (uncompressed fallback un-rotates post-RoPE K).
+            post0 = reference_rotate(raw, torch.arange(10, 206, device=device), rope)
+            post1 = reference_rotate(raw, torch.arange(5000, 5196, device=device), rope)
+            post2 = reference_rotate(raw, torch.arange(10000, 10196, device=device), rope)
+            cache.append_frame(0.0, [(post0, torch.zeros_like(post0))], score_keys=[raw], rope_start=10)
+            cache.append_frame(1.0, [(post1, torch.zeros_like(post1))], rope_start=5000)
+            cache.append_frame(2.0, [(post2, torch.zeros_like(post2))], score_keys=[raw], rope_start=10000)
+            # Pre-RoPE representative keeps full norm (no 196-token phase cancellation) and matches across paths.
+            rep0 = cache.frames[0].layers[0].representative
+            rep1 = cache.frames[1].layers[0].representative
+            torch.testing.assert_close(rep0, raw.mean(1), rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(rep1, raw.mean(1), rtol=1e-4, atol=1e-4)
+            # Compare against legacy post-RoPE mean norm (which collapses to <0.02 in dim 0).
+            self.assertLess(float(post0.mean(1)[0, 0].abs()), 0.05)
+            self.assertGreater(float(rep0[0, 0].abs()), 0.99)
+            # Now prune Frame 0 to keep TOP patches [0..31] and Frame 1 to keep BOTTOM patches [164..195].
+            top_scores = torch.full((2, 196), -1.0, device=device)
+            top_scores[:, :32] = 10.0
+            bot_scores = torch.full((2, 196), -1.0, device=device)
+            bot_scores[:, 164:] = 10.0
+            cache.frames[0] = replace(cache.frames[0], layers=(cache.frames[0].layers[0].classify_scores(top_scores),), closed=True)
+            cache.frames[1] = replace(cache.frames[1], layers=(cache.frames[1].layers[0].classify_scores(bot_scores),), closed=True)
+            cache.frames[2] = replace(cache.frames[2], closed=True)
+            # Trigger _enforce_budget drop_low (un-rotates surviving post-RoPE high_k by -(rope_start + high_indices)).
+            cache.last_event = dict(dropped_low=0, quantized=0, evicted=0)
+            cache.budget = cache.persistent_bytes() - 1000
+            cache._enforce_budget()
+            cache.audit_accounting()
+            self.assertEqual(cache.frames[0].layers[0].low_indices.numel(), 0)
+            self.assertEqual(cache.frames[1].layers[0].low_indices.numel(), 0)
+            torch.testing.assert_close(cache.frames[0].layers[0].representative, raw.mean(1), rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(cache.frames[1].layers[0].representative, raw.mean(1), rtol=1e-4, atol=1e-4)
+            # Top-surviving Frame 0 and bottom-surviving Frame 1 must score identically in both rank_history & history_probabilities.
+            snapshot = cache.acquire_snapshot(1)
+            q = torch.randn(1, 4, 2, 16, device=device)
+            _, _, rank_logits = snapshot.rank_history(0, q, rope, per_head=True, topk=2)
+            _, probs, prob_logits = snapshot.history_probabilities(0, q, rope, topk=2)
+            torch.testing.assert_close(rank_logits[:, 0], rank_logits[:, 1], rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(prob_logits[:, 0], prob_logits[:, 1], rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(rank_logits, prob_logits, rtol=1e-4, atol=1e-4)
+            torch.testing.assert_close(probs[:, 0], probs[:, 1], rtol=1e-4, atol=1e-4)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
     @torch.inference_mode()
