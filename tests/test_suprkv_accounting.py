@@ -206,7 +206,8 @@ class AccountingTests(unittest.TestCase):
             for a, b in zip(fast.frames.values(), slow.frames.values()):
                 for la, lb in zip(a.layers, b.layers):
                     self.assertEqual(la.bits, lb.bits)
-                    torch.testing.assert_close(la.materialize()[0], lb.materialize()[0])
+                    for h in range(la.heads):
+                        torch.testing.assert_close(la.materialize_head(h)[0], lb.materialize_head(h)[0])
 
     @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
     def test_cuda_payload_and_snapshot_ledger(self):

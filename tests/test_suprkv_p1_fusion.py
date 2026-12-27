@@ -45,9 +45,12 @@ class P1FallbackTests(unittest.TestCase):
     def test_compact_options_offsets_and_nonfinite_validation(self):
         x = torch.randn(10, 7)
         self.assertFalse(_compact_quantization_supported(x, 8))
-        for offsets in ((), (0,), (0, 0, 10), (0, 9, 8, 10), (1, 10), (0, 9), (0, 1.5, 10)):
+        for offsets in ((), (0,), (0, 9, 8, 10), (1, 10), (0, 9), (0, 1.5, 10)):
             with self.assertRaises(ValueError):
                 CompactPackedKV.quantize(x, offsets, 8, axis='channel')
+        empty_head = CompactPackedKV.quantize(x, (0, 0, 10), 8, axis='channel')
+        self.assertEqual(empty_head.head_offsets, (0, 0, 10))
+        self.assertEqual(empty_head.data_offsets[:2], (0, 0))
         for extra in (dict(axis='bad'), dict(bits=3), dict(backend='bad'), dict(group_size=7),
                       dict(backend='triton')):
             options = dict(axis='channel', group_size=8)

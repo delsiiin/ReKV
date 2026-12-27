@@ -175,3 +175,54 @@ def partition_frames(entries, scores):
         _scatter[(triton.cdiv(heads * tokens * dim, 256), frames)](
             desc, ranks, tokens, heads, dim, scalar_type, 256)
     return outputs
+
+
+def score_and_partition_frame_local(queries, keys, entries):
+    """Score and partition all (layer, frame) items with one host synchronization."""
+    count = len(keys)
+    heads, tokens, dim = keys[0].shape
+    device = keys[0].device
+    dtype = entries[0].high_k.dtype
+    q_batch = torch.stack(queries).to(device=device, dtype=torch.float32).contiguous()
+    k_batch = torch.stack(keys)
+    scores = torch.empty((count, heads, tokens), device=device, dtype=torch.float32)
+    ranks = torch.empty((count, heads, tokens), device=device, dtype=torch.int32)
+    # Pack per-(item, head) counts and the scoring error flag into one readback buffer.
+    status = torch.zeros(count * heads + 1, device=device, dtype=torch.int32)
+    counts = status[:count * heads].view(count, heads)
+    error = status[count * heads:]
+    context = torch.cuda.device(device) if k_batch.is_cuda else nullcontext()
+    with context:
+        _score[(triton.cdiv(tokens, 32), heads, count)](
+            q_batch, k_batch, scores, error, count, tokens, heads, q_batch.shape[1] // heads,
+            dim, 32, 32, max(32, triton.next_power_of_2(dim)), True,
+            enable_fp_fusion=False, num_warps=4, num_stages=1)
+        _partition[(count, heads)](scores, ranks, counts, tokens, heads, triton.next_power_of_2(tokens))
+    host_status = status.tolist()  # Single readback across all layers and frames.
+    if host_status[-1] or any(n < 0 for n in host_status[:-1]):
+        raise ValueError('Nonfinite frame Q/K or attention scores')
+    outputs, descriptors = [], []
+    for idx, entry in enumerate(entries):
+        row = host_status[idx * heads:(idx + 1) * heads]
+        high_offsets, low_offsets = [0], [0]
+        for n in row:
+            high_offsets.append(high_offsets[-1] + n)
+            low_offsets.append(low_offsets[-1] + tokens - n)
+        hk = torch.empty((high_offsets[-1], dim), dtype=dtype, device=device)
+        hv = torch.empty_like(hk)
+        hi = torch.empty(high_offsets[-1], dtype=torch.int32, device=device)
+        lk = torch.empty((low_offsets[-1], dim), dtype=dtype, device=device)
+        lv = torch.empty_like(lk)
+        li = torch.empty(low_offsets[-1], dtype=torch.int32, device=device)
+        descriptors.append([x.data_ptr() for x in
+                            (entry.high_k, entry.high_v, entry.high_indices, hk, hv, hi, lk, lv, li)]
+                           + high_offsets[:-1] + low_offsets[:-1])
+        outputs.append(dict(high_k=hk, high_v=hv, high_indices=hi,
+                            low_k=lk, low_v=lv, low_indices=li,
+                            high_offsets=tuple(high_offsets), low_offsets=tuple(low_offsets)))
+    desc = torch.tensor(descriptors, dtype=torch.int64, device=device)
+    scalar_type = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[dtype]
+    with context:
+        _scatter[(triton.cdiv(heads * tokens * dim, 256), count)](
+            desc, ranks, tokens, heads, dim, scalar_type, 256)
+    return outputs

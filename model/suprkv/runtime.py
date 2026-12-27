@@ -163,9 +163,10 @@ class StreamingRuntime:
         question_id = self.question_id
         cache = self.model.cache
         snapshot = cache.acquire_snapshot(question_id, cutoff)
-        def retrieved(hits):
-            cache.record_activation(question_id, hits)
+        def retrieved(hits, head_activations=None):
+            cache.record_activation(question_id, hits, head_activations=head_activations)
             cache.release_snapshot(question_id)
+        retrieved._accepts_head_activations = True
         try:
             overrides = {}
             if prompt is not None:

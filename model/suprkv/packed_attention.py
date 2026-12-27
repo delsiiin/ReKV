@@ -171,6 +171,8 @@ def from_frames(sink, frames, layer, rope, dtype, *, head=None, mrope_deltas=Non
         parts = list(entry.head_parts(head)) if head is not None else [
             (entry.high_k, entry.high_v, entry.high_indices),
             (entry.low_k, entry.low_v, entry.low_indices)]
+        if not parts:
+            continue
         indices = torch.cat([p[2] for p in parts])
         # high/low partitions are not chronological; ranks preserve the same
         # causal positions as materialize(). Storage itself need not be sorted.

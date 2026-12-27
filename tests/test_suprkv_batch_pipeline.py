@@ -55,6 +55,37 @@ class InvalidationTests(unittest.TestCase):
         self.assertFalse(cache.frames._listeners)
         self.assertEqual(prefix.working_bytes, 0)
 
+    def test_quantization_skips_already_2bit_frames_without_invalidating_prefix(self):
+        torch.set_num_threads(1)
+        torch.manual_seed(55)
+        sink = torch.zeros(2, 2, 128)
+        cache = StreamingKVCache([(sink, sink)] * 2, 1000000, 64, recent_frames=1,
+                                 group_size=128, dtype=torch.float32, compression_granularity='head')
+        for i in range(4):
+            keys = [torch.randn(2, 64, 128) for _ in range(2)]
+            cache.append_frame(float(i), [(k, k + 1) for k in keys], score_keys=keys)
+        cache.close_segment([torch.ones(2, 4, 128)] * 2)
+        # Frames 0 and 1 are already at 2-bit; frame 2 is high-only 16-bit; frame 3 is recent.
+        for i in (0, 1):
+            cache.frames[i] = replace(cache.frames[i], layers=tuple(
+                x.drop_low().shrink(128).shrink(128).shrink(128) for x in cache.frames[i].layers))
+        cache.frames[2] = replace(cache.frames[2], layers=tuple(x.drop_low() for x in cache.frames[2].layers))
+        prefix = EncodingPrefix()
+        prefix.contexts(cache, capture_scores=False, capture_frame_query=False)
+        old_0, old_1, old_2 = cache.frames[0], cache.frames[1], cache.frames[2]
+        cache.budget = cache.persistent_bytes() - 100
+        cache._enforce_budget()
+        # Unchanged 2-bit frames must keep exact Frame identity and never dirty EncodingPrefix.
+        self.assertIs(cache.frames[0], old_0)
+        self.assertIs(cache.frames[1], old_1)
+        self.assertIsNot(cache.frames[2], old_2)
+        self.assertEqual(cache.last_event['quantized'], 2)
+        self.assertEqual(cache.counts['evicted_head_frames'], 0)
+        with patch.object(cache.frames, 'get', wraps=cache.frames.get) as get:
+            prefix.prune(cache.frames)
+            self.assertEqual(get.call_count, 1)
+        cache.audit_accounting()
+
 
 @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required')
 class BatchCudaTests(unittest.TestCase):

@@ -9,10 +9,10 @@ from model.suprkv.cache import StreamingKVCache, LayerFrame, footprint
 from observation.segments import segment_by_ema, vision_frame_distances, mean_segment_attention
 
 
-def make_cache(frames=6, layers=2, tokens=16, dim=128):
+def make_cache(frames=6, layers=2, tokens=16, dim=128, granularity='head'):
     torch.manual_seed(9)
     cache = StreamingKVCache([(torch.randn(2, 2, dim), torch.randn(2, 2, dim)) for _ in range(layers)],
-                             100000, tokens, group_size=128, compression_granularity="head")
+                             100000, tokens, group_size=128, compression_granularity=granularity)
     queries = [torch.ones(3, 4, dim) * (-1 if layer % 2 else 1) for layer in range(layers)]
     for i in range(frames):
         data = []
@@ -62,7 +62,7 @@ class QuantizationTests(unittest.TestCase):
                 part = x[:, start:start+8, :]
                 lo, hi = part.amin(1), part.amax(1)
                 torch.testing.assert_close(p.offset[..., group], -lo)
-                torch.testing.assert_close(p.scale[..., group], ((hi-lo)/65535).clamp(1e-5, 1e5))
+                torch.testing.assert_close(p.scale[..., group], ((hi-lo).clamp(min=1e-5)/65535).clamp(max=1e5))
             initial_scale = p.scale.clone()
             multiplier = 1
             for bits, factor in ((16, 1), (8, 257), (4, 17), (2, 5)):
@@ -173,17 +173,28 @@ class QuantizationTests(unittest.TestCase):
                         data, scale, offset = namespace['bit_width_shrinking'](data, scale, offset, bits)
                         p = p.shrink()
 
-    def test_first_compression_uses_int16_not_direct_int8(self):
-        x = torch.linspace(0., .25, 128).reshape(1, 1, 128)
+    def test_first_compression_preserves_small_range_through_int2(self):
+        x = torch.linspace(0., .1, 128).reshape(1, 1, 128)
         initial = PackedKV.quantize(x)
         self.assertEqual(initial.bits, 16)
-        torch.testing.assert_close(initial.scale, torch.full((1, 1, 1), 1e-5))
+        torch.testing.assert_close(initial.scale, torch.full((1, 1, 1), .1/65535))
         compressed = initial.shrink()
         self.assertEqual(compressed.bits, 8)
         torch.testing.assert_close(compressed.scale, initial.scale*257)
-        direct_scale = ((x.amax(-1, keepdim=True)-x.amin(-1, keepdim=True))/255).clamp(1e-5, 1e5)
-        direct_codes = ((x-x.amin(-1, keepdim=True))/direct_scale).round().int()
-        self.assertFalse(torch.equal(unpack(compressed.data, 8), direct_codes))
+        # Small-range groups (hi - lo < 0.65535) must keep full code utilization down to INT2.
+        q8 = unpack(compressed.data, 8)
+        self.assertEqual((int(q8.min()), int(q8.max())), (0, 255))
+        q4_packed = compressed.shrink()
+        q4 = unpack(q4_packed.data, 4)
+        self.assertEqual((int(q4.min()), int(q4.max())), (0, 15))
+        q2_packed = q4_packed.shrink()
+        q2 = unpack(q2_packed.data, 2)
+        self.assertEqual((int(q2.min()), int(q2.max())), (0, 3))
+        self.assertLessEqual(float((q2_packed.dequantize(dtype=torch.float32) - x).abs().max()), .1/6 + 1e-5)
+        # Constant / sub-epsilon groups still clamp range at 1e-5 before dividing by 65535.
+        tiny = torch.full((1, 1, 128), 3.0)
+        tiny_packed = PackedKV.quantize(tiny)
+        torch.testing.assert_close(tiny_packed.scale, torch.full((1, 1, 1), 1e-5/65535))
         # Both start at INT16, but K groups tokens and V groups channels.
         record = LayerFrame.full(x, x)
         compressed = PackedKV.quantize(x.half()).shrink()
@@ -204,7 +215,7 @@ class QuantizationTests(unittest.TestCase):
         for group, start in enumerate(range(0, x.shape[-1], 8)):
             part = x[..., start:start+8]
             lo, hi = part.amin(-1), part.amax(-1)
-            scale = ((hi-lo)/65535).clamp(1e-5, 1e5)
+            scale = ((hi-lo).clamp(min=1e-5)/65535).clamp(max=1e5)
             torch.testing.assert_close(p.scale[..., group], scale)
             torch.testing.assert_close(p.offset[..., group], -lo)
             codes = ((part-lo[..., None])/scale[..., None]).round().clamp(0, 65535)
@@ -466,7 +477,7 @@ class CacheTests(unittest.TestCase):
         torch.testing.assert_close(quantized_h.representative, expected_head, rtol=0, atol=0)
 
     def test_lfu_then_insertion_order_and_snapshot_is_immutable(self):
-        cache, _ = make_cache()
+        cache, _ = make_cache(granularity='layer')
         snap = cache.acquire_snapshot(1, cutoff=5.)
         original = snap.frames[0].layers[0].materialize()[0].clone()
         cache.record_activation(1, [0, 0, 2])
@@ -512,7 +523,7 @@ class CacheTests(unittest.TestCase):
         for hits, expected_order in [((3, 1, 1, 2, 0, 0), (1, 2)),
                                      ((0, 0, 0, 0, 0, 0), (0, 1))]:
             with self.subTest(hits=hits):
-                cache, _ = make_cache()
+                cache, _ = make_cache(granularity='layer')
                 for question_id in range(max(hits)):
                     cache.acquire_snapshot(question_id)
                     selected = [i for i, count in enumerate(hits) if count > question_id]
@@ -534,7 +545,7 @@ class CacheTests(unittest.TestCase):
                     self.assertLessEqual(cache.persistent_bytes(), cache.budget)
 
     def test_tied_hits_evict_oldest_and_exact_commit_bytes(self):
-        cache, _ = make_cache()
+        cache, _ = make_cache(granularity='layer')
         saved = dict(cache.frames)
         for i in range(4):
             frame = cache.frames[i]

@@ -360,7 +360,7 @@ K 的分组按高分 token 的原始顺序进行，不跨 head、帧或层拼组
 bash run_methods.sh suprkv -- --adaptive-retrieval --retrieve_size 32
 ```
 
-每层先在每个 Q head 和问题 token 上构造完整 prompt 的缩放点积 logits（除以 `sqrt(head_dim)`）：包括历史候选帧代表向量、近期保护帧代表向量（帧代表项均加 `log(token_count)` 以按 token 规模对齐）、按完整前缀长度相对重定位的 sink token 以及带因果遮罩的问题自身 Key；随后沿完整 prompt 维做 softmax，切出历史候选帧对应的概率列，再沿问题 token 与同一 KV head 对应的 GQA Q heads 求均值。将得到的 `[KV head, 历史帧]` 概率矩阵展平，在设备上执行一次 top-k。由于 sink、recent 与问题自身参与分母竞争，各 KV head 的历史概率和自然反映其对历史的真实关注度，避免不看历史的局部/sink head 凭借平坦分布抢占检索配额。每个 KV head 都保留快照中实际存在的 `R` 个近期帧，整层共享 `H × (retrieve_size − R)` 个历史名额，其中 `H` 为 KV head 数。候选不足时全部保留。以 4 个 KV head、2 个近期帧、`retrieve_size=32` 为例，整层有 120 个历史名额，一个 head 可以分到零个或多于 30 个历史帧。
+每层先在每个 Q head 和问题 token 上构造完整 prompt 的缩放点积 logits（除以 `sqrt(head_dim)`）：包括历史候选帧代表向量、近期保护帧代表向量（帧代表项按当前层各 KV head 实际存活 token 数加 `log(retained_tokens)` 以在剪枝后仍按真实 token 规模对齐；已在某 `(层, head)` 淘汰为空的帧在该 head 上遮蔽为 `-inf`）、按完整前缀长度相对重定位的 sink token 以及带因果遮罩的问题自身 Key；随后沿完整 prompt 维做 softmax，切出历史候选帧对应的概率列，再沿问题 token 与同一 KV head 对应的 GQA Q heads 求均值。将得到的 `[KV head, 历史帧]` 概率矩阵在单 head 最多分得 `2 × (retrieve_size − R)` 个历史帧的上限约束下执行全局 top-k（防止 MHA 模型中单个 head 独占过长上下文）。由于 sink、recent 与问题自身参与分母竞争，各 KV head 的历史概率和自然反映其对历史的真实关注度，避免不看历史的局部/sink head 凭借平坦分布抢占检索配额。每个 KV head 都保留快照中实际存在的 `R` 个近期帧，整层共享 `H × (retrieve_size − R)` 个历史名额，其中 `H` 为 KV head 数。候选不足时全部保留。以 4 个 KV head、2 个近期帧、`retrieve_size=32` 为例，整层有 120 个历史名额，单个 head 最多分到 60 个历史帧。激活记录按 `(层, KV head)` 独立累计真实历史检索命中（不计入无条件保留的 `recent` 帧）；在 `head` 粒度且未启用 offload 时，预算淘汰按 `(head_hits, frame_id)` 对每个 `(层, KV head)` 独立丢弃各自访问频率最低的帧，释放其存储，当一帧所有层和 head 均被清空时彻底移除该帧。
 
 每个 head 按时间顺序读取自己选中的帧，独立重定位 RoPE，供其 GQA 组回答和生成。问题的 `hit_frames` 记录各层各 head 的帧 ID 并集。开启开关的评测结果写入单独的 `adaptive_retrieval/` 子目录。
 
@@ -369,7 +369,7 @@ CUDA 动态检索在同一个 kernel 中对问题 Q 和所有帧（历史与近�
 第一次超预算压缩的路径是 **原始模型精度 → 16bit 整数编码 → 8bit 整数编码**。INT16 是本次压缩的中间阶段，不作为新增预算事件；未触发降位的高分区仍为原始模型精度，可压缩帧的低分区在超预算事件中直接删除。每个组取 `m=min(x)`、`M=max(x)`：
 
 ```text
-scale16 = clamp((M-m)/65535, 1e-5, 1e5)
+scale16 = clamp(max(M-m, 1e-5)/65535, max=1e5)
 offset  = -m
 q16     = clamp(round((x+offset)/scale16), 0, 65535)
 ```

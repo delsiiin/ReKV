@@ -51,6 +51,7 @@ class PackedCudaTests(unittest.TestCase):
                 x = torch.randn(2, channels, 9, device='cuda', dtype=dtype).transpose(1, 2)
                 x[:, 0] = 2
                 x[:, 1] *= 1.e-4
+                x[:, 2] *= 0.05  # Small dynamic range (< 0.65535) must not collapse at INT4/INT2.
                 ref = PackedKV.quantize(x, group, backend='torch')
                 actual = PackedKV.quantize(x, group, backend='triton')
                 fused = PackedKV.quantize(x, group, bits=8, backend='triton')

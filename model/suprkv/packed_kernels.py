@@ -25,7 +25,7 @@ def _encode_group(x, valid, BITS: tl.constexpr, BLOCK: tl.constexpr):
     """Shared arithmetic for rectangular and compact quantization."""
     lo = tl.min(tl.where(valid, x, float('inf')), 0)
     hi = tl.max(tl.where(valid, x, float('-inf')), 0)
-    scale = tl.minimum(tl.maximum((hi-lo)/65535., 1.e-5), 1.e5)
+    scale = tl.minimum(tl.maximum(hi-lo, 1.e-5)/65535., 1.e5)
     code = libdevice.nearbyint(tl.div_rn(x-lo, scale))
     code = tl.minimum(tl.maximum(code, 0.), 65535.).to(tl.int32)
     code = tl.where(valid, code, 0)
@@ -108,6 +108,11 @@ def quantize_compact(value, head_offsets, group_size, axis, bits):
     data_offsets, parameter_offsets, descriptors, jobs = [0], [0], [], 0
     for start, end in zip(head_offsets, head_offsets[1:]):
         tokens = end - start
+        if tokens == 0:
+            descriptors.append((start, 0, data_offsets[-1], parameter_offsets[-1], jobs))
+            data_offsets.append(data_offsets[-1])
+            parameter_offsets.append(parameter_offsets[-1])
+            continue
         rows, length = (dim, tokens) if axis == 'channel' else (tokens, dim)
         groups = triton.cdiv(length, group_size)
         jobs += rows * groups
@@ -117,6 +122,8 @@ def quantize_compact(value, head_offsets, group_size, axis, bits):
     data = torch.empty(data_offsets[-1], dtype=torch.int16, device=value.device)
     scale = torch.empty(parameter_offsets[-1], dtype=torch.float32, device=value.device)
     offset = torch.empty_like(scale)
+    if jobs == 0:
+        return data, scale, offset, tuple(data_offsets), tuple(parameter_offsets)
     desc = torch.tensor(descriptors, dtype=torch.int64, device=value.device)
     error = torch.zeros((), dtype=torch.int32, device=value.device)
     context = torch.cuda.device(value.device) if value.is_cuda else nullcontext()

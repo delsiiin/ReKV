@@ -192,6 +192,214 @@ class HeadwiseTests(unittest.TestCase):
             # Token 1 is dominated by q1 (logit 20) -> ~0 per hist frame.
             torch.testing.assert_close(probs, torch.full((1, 2), 0.1, device=device), rtol=1e-4, atol=1e-4)
 
+    @torch.inference_mode()
+    def test_history_probabilities_use_per_head_surviving_token_counts_after_pruning(self):
+        for device in (['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']):
+            rope = RotaryEmbeddingESM(8).to(device)
+            # Head mode: pruned historical frames keep 1 token in head 0 and 12 tokens in head 1,
+            # while the protected recent frame retains all 16 tokens in both heads.
+            sink = torch.zeros(2, 2, 16, device=device)
+            cache = StreamingKVCache([(sink, sink)], 100000, 16, recent_frames=1,
+                                     group_size=8, dtype=torch.float32, compression_granularity='head')
+            for f in range(3):
+                kv = torch.zeros(2, 16, 16, device=device)
+                cache.append_frame(f, [(kv, kv)], rope_start=2 + 16 * f)
+            head_scores = torch.full((2, 16), -1.0, device=device)
+            head_scores[0, :1] = 100.0
+            head_scores[1, :12] = 10.0
+            for f in (0, 1):
+                entry = cache.frames[f].layers[0].classify_scores(head_scores).drop_low()
+                self.assertEqual(entry.head_token_counts(), (1, 12))
+                cache.frames[f] = replace(cache.frames[f], layers=(entry,), closed=True)
+            q = torch.zeros(1, 4, 2, 16, device=device)
+            qk = torch.zeros(1, 2, 2, 16, device=device)
+            for quantized in (False, True):
+                if quantized:
+                    for f in (0, 1):
+                        entry = cache.frames[f].layers[0].shrink(8)
+                        self.assertEqual(entry.head_token_counts(), (1, 12))
+                        cache.frames[f] = replace(cache.frames[f], layers=(entry,))
+                snapshot = cache.acquire_snapshot(1 + int(quantized))
+                _, probs, _ = snapshot.history_probabilities(0, q, rope, question_key=qk)
+                # Zero logits: weights are [1, 1, 16, 1, 1, 1, 0/1] for head 0 and [12, 12, 16, 1, 1, 1, 0/1] for head 1.
+                expected_h0 = 0.5 * (1 / 21 + 1 / 22)
+                expected_h1 = 0.5 * (12 / 43 + 12 / 44)
+                expected = torch.tensor([[expected_h0, expected_h0], [expected_h1, expected_h1]], device=device)
+                torch.testing.assert_close(probs, expected, rtol=1e-5, atol=1e-6)
+                # Budget k = 1 -> 2 total historical slots; head 1's larger surviving mass wins both.
+                past, hits = snapshot.retrieve_layer(0, q, 2, position_bias=rope,
+                                                     adaptive_retrieval=True, question_key=qk)
+                self.assertEqual(hits, (0, 1, 2))
+                self.assertEqual([h.key.shape[-2] for h in past.heads], [2 + 16, 2 + 12 + 12 + 16])
+                cache.release_snapshot(1 + int(quantized))
+
+            # Layer mode: pruned historical frames retain 4 tokens in all heads vs 16 in recent.
+            layer_cache = StreamingKVCache([(sink, sink)], 100000, 16, recent_frames=1,
+                                           group_size=8, dtype=torch.float32, compression_granularity='layer')
+            for f in range(3):
+                kv = torch.zeros(2, 16, 16, device=device)
+                layer_cache.append_frame(f, [(kv, kv)], rope_start=2 + 16 * f)
+            layer_scores = torch.full((16,), -1.0, device=device)
+            layer_scores[:4] = 10.0
+            for f in (0, 1):
+                entry = layer_cache.frames[f].layers[0].classify_scores(layer_scores).drop_low()
+                self.assertEqual(entry.head_token_counts(), (4, 4))
+                layer_cache.frames[f] = replace(layer_cache.frames[f], layers=(entry,), closed=True)
+            snapshot = layer_cache.acquire_snapshot(1)
+            _, probs, _ = snapshot.history_probabilities(0, q, rope, question_key=qk)
+            # Zero logits: weights are [4, 4, 16, 1, 1, 1, 0/1] -> denominators 27 and 28.
+            expected_layer = 0.5 * (4 / 27 + 4 / 28)
+            torch.testing.assert_close(probs, torch.full((2, 2), expected_layer, device=device), rtol=1e-5, atol=1e-6)
+            layer_cache.release_snapshot(1)
+
+    @torch.inference_mode()
+    def test_per_head_lfu_eviction_excludes_recent_and_masks_evicted_heads(self):
+        from model.suprkv.encoding import EncodingPrefix
+        from model.suprkv.batch_quantization import lower
+        for device in (['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']):
+            torch.manual_seed(77)
+            rope = RotaryEmbeddingESM(8).to(device)
+            sink = torch.zeros(2, 2, 16, device=device)
+            cache = StreamingKVCache([(sink, sink)], 100000, 8, recent_frames=1,
+                                     group_size=8, dtype=torch.float32, compression_granularity='head')
+            for f in range(3):
+                kv = torch.randn(2, 8, 16, device=device)
+                cache.append_frame(f, [(kv, kv + 1)], score_keys=[kv], rope_start=2 + 8 * f)
+            cache.close_segment([torch.ones(2, 4, 16, device=device)])
+            for f in (0, 1):
+                entry = cache.frames[f].layers[0].drop_low().shrink(8).shrink(8)  # 4-bit CompactPackedKV
+                cache.frames[f] = replace(cache.frames[f], layers=(entry,))
+            prefix = EncodingPrefix()
+            prefix.contexts(cache, capture_scores=False, capture_frame_query=False)
+            # Question 1 & 2: head 0 retrieves frame 0, head 1 retrieves frame 1; recent frame 2 is excluded.
+            for qid in (1, 2):
+                snap = cache.acquire_snapshot(qid)
+                head_acts = {}
+                snap.retrieve_layer(0, torch.zeros(1, 4, 1, 16, device=device), topk=2,
+                                    position_bias=rope, adaptive_retrieval=True, head_activations=head_acts)
+                # Ensure recent frame 2 is never recorded in head_activations.
+                self.assertNotIn(2, head_acts[0][0])
+                self.assertNotIn(2, head_acts[0][1])
+                cache.record_activation(qid, {0, 1, 2}, head_activations={0: ((0,), (1,))})
+                cache.release_snapshot(qid)
+            # Updating head_hits lives on Frame, so EncodingPrefix must not mark frames dirty.
+            with patch.object(cache.frames, 'get', wraps=cache.frames.get) as get:
+                prefix.prune(cache.frames)
+                self.assertEqual(get.call_count, 0)
+            self.assertEqual(cache.frames[0].head_hits, ((2, 0),))
+            self.assertEqual(cache.frames[1].head_hits, ((0, 2),))
+            self.assertIsNone(cache.frames[2].head_hits)
+            self.assertEqual(cache.frames[2].hits, 0)
+
+            # Budget pressure forces dropping exactly two zero-hit (layer, head) slots:
+            # head 1 of frame 0 (hits=0) and head 0 of frame 1 (hits=0), while preserving
+            # head 0 of frame 0 (hits=2) and head 1 of frame 1 (hits=2).
+            drop_bytes = (cache.frames[0].layers[0].head_storage_bytes(1)
+                          + cache.frames[1].layers[0].head_storage_bytes(0))
+            # Leave just enough room after dropping both zero-hit head slots (and 4-bit -> 2-bit shrink).
+            f0_h0_2bit = cache.frames[0].layers[0].shrink(8).head_storage_bytes(0)
+            f1_h1_2bit = cache.frames[1].layers[0].shrink(8).head_storage_bytes(1)
+            f0_h1_2bit = cache.frames[0].layers[0].shrink(8).head_storage_bytes(1)
+            f1_h0_2bit = cache.frames[1].layers[0].shrink(8).head_storage_bytes(0)
+            self.assertGreater(drop_bytes, 0)
+            # First step to 2-bit so eviction runs directly on 2-bit CompactPackedKV.
+            for f in (0, 1):
+                cache.frames[f] = replace(cache.frames[f], layers=(cache.frames[f].layers[0].shrink(8),))
+            before_bytes = cache.persistent_bytes()
+            cache.budget = before_bytes - (f0_h1_2bit + f1_h0_2bit // 2)
+            cache._enforce_budget()
+            stats = cache.audit_accounting()
+            self.assertLess(stats['persistent_bytes'], cache.budget)
+            self.assertEqual(stats['counts']['evicted_head_frames'], 2)
+            self.assertEqual(stats['counts']['evicted_frames'], 0)
+            self.assertIn(0, cache.frames)
+            self.assertIn(1, cache.frames)
+            # Head 0 kept frame 0 and dropped frame 1; head 1 dropped frame 0 and kept frame 1.
+            self.assertGreater(cache.frames[0].layers[0].head_token_counts()[0], 0)
+            self.assertEqual(cache.frames[0].layers[0].head_token_counts()[1], 0)
+            self.assertEqual(cache.frames[1].layers[0].head_token_counts()[0], 0)
+            self.assertGreater(cache.frames[1].layers[0].head_token_counts()[1], 0)
+            self.assertEqual(cache.frames[0].layers[0].head_storage_bytes(0), f0_h0_2bit)
+            self.assertEqual(cache.frames[1].layers[0].head_storage_bytes(1), f1_h1_2bit)
+
+            # Evicted head-frames have exact 0.0 probability and are never selected by adaptive retrieval.
+            snap = cache.acquire_snapshot(3)
+            q = torch.zeros(1, 4, 2, 16, device=device)
+            qk = torch.zeros(1, 2, 2, 16, device=device)
+            _, probs, _ = snap.history_probabilities(0, q, rope, question_key=qk)
+            self.assertGreater(float(probs[0, 0]), 0.0)
+            self.assertEqual(float(probs[0, 1]), 0.0)
+            self.assertEqual(float(probs[1, 0]), 0.0)
+            self.assertGreater(float(probs[1, 1]), 0.0)
+            head_acts = {}
+            past, hits = snap.retrieve_layer(0, q, topk=2, position_bias=rope,
+                                             adaptive_retrieval=True, question_key=qk,
+                                             head_activations=head_acts)
+            self.assertEqual(head_acts[0], ((0,), (1,)))
+            self.assertEqual(hits, (0, 1, 2))
+            self.assertEqual(past.heads[0].key.shape[-2],
+                             2 + cache.frames[0].layers[0].head_token_counts()[0] + 8)
+            self.assertEqual(past.heads[1].key.shape[-2],
+                             2 + cache.frames[1].layers[0].head_token_counts()[1] + 8)
+            # EncodingPrefix, ragged, packed, and empty-head materialization all work cleanly.
+            prefix.contexts(cache, capture_scores=False, capture_frame_query=False)
+            self.assertEqual(cache.frames[0].layers[0].materialize_head(1)[0].shape, (1, 0, 16))
+            if device == 'cuda':
+                ragged, _ = snap.retrieve_layer(0, q, topk=2, position_bias=rope,
+                                                batched=True, adaptive_retrieval=True, question_key=qk)
+                self.assertEqual(ragged.host_lengths, tuple(h.key.shape[-2] for h in past.heads))
+                packed, _ = snap.retrieve_layer(0, q, topk=2, position_bias=rope,
+                                                packed=True, adaptive_retrieval=True, question_key=qk)
+                self.assertEqual(tuple(h.length for h in packed.heads), ragged.host_lengths)
+                # Batch quantization lower() on entries with empty heads is a safe no-op at 2-bit and works at 16-bit.
+                self.assertEqual(len(lower([cache.frames[0].layers[0]], 8)), 1)
+            cache.release_snapshot(3)
+
+            # Dropping the remaining head of frame 0 deletes the empty frame completely.
+            cache.budget = cache.persistent_bytes() - 1
+            cache._enforce_budget()
+            self.assertNotIn(0, cache.frames)
+            self.assertEqual(cache.counts['evicted_frames'], 1)
+            cache.audit_accounting()
+
+    @torch.inference_mode()
+    def test_adaptive_retrieval_caps_single_head_quota_on_mha(self):
+        for device in (['cpu', 'cuda'] if torch.cuda.is_available() else ['cpu']):
+            rope = RotaryEmbeddingESM(8).to(device)
+            heads = 8  # Simulates multi-head attention (many KV heads).
+            sink = torch.zeros(heads, 1, 16, device=device)
+            # Heads 2..7 strongly attend to sink so only heads 0 and 1 want history.
+            sink[2:, 0, 8] = 60.0
+            cache = StreamingKVCache([(sink, sink)], 100000, 1, recent_frames=1, dtype=torch.float32)
+            # 10 historical frames + 1 recent frame. Head 0 strongly prefers all 10 historical frames;
+            # head 1 has moderate positive scores on all 10 historical frames.
+            for f in range(10):
+                key = torch.zeros(heads, 1, 16, device=device)
+                key[0, :, 8] = 30.0 - 0.1 * f
+                key[1, :, 8] = 10.0 - 0.1 * f
+                cache.append_frame(f, [(key, key)], rope_start=1 + f)
+            cache.append_frame(10, [(torch.zeros(heads, 1, 16, device=device),
+                                     torch.zeros(heads, 1, 16, device=device))], rope_start=11)
+            snap = cache.acquire_snapshot(1)
+            q = torch.zeros(1, heads, 1, 16, device=device)
+            q[:, :, :, 8] = 1.0
+            qk = torch.zeros(1, heads, 1, 16, device=device)
+            # topk=3, recent=1 -> k=2, total slots = 8 * 2 = 16, per-head cap = 2 * k = 4.
+            head_acts = {}
+            past, _ = snap.retrieve_layer(0, q, topk=3, position_bias=rope,
+                                          adaptive_retrieval=True, question_key=qk,
+                                          head_activations=head_acts)
+            quotas = [len(row) for row in head_acts[0]]
+            # Without the cap, head 0 would monopolize all 10 historical frames; cap bounds every head to <= 4.
+            self.assertTrue(all(count <= 4 for count in quotas))
+            self.assertEqual(quotas[0], 4)
+            self.assertEqual(quotas[1], 4)
+            self.assertEqual(sum(quotas), 16)
+            self.assertEqual(head_acts[0][0], (0, 1, 2, 3))
+            self.assertEqual(head_acts[0][1], (0, 1, 2, 3))
+            self.assertEqual([h.key.shape[-2] for h in past.heads], [1 + c + 1 for c in quotas])
+            cache.release_snapshot(1)
+
     def test_default_restores_original_scoring_and_shared_cache_layout(self):
         torch.manual_seed(18)
         query = torch.randn(3, 6, 8)

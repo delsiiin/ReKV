@@ -269,6 +269,39 @@ class ScoringFusionTests(unittest.TestCase):
             self.assertEqual(layerwise.high_indices.numel(), 196)
             self.assertEqual(layerwise.shrink(group_size=8).bits, 8)
 
+    def test_cross_layer_frame_local_fusion_runs_once_for_all_layers(self):
+        from model.suprkv import scoring_kernels
+        for frames in (1, 3):
+            with self.subTest(frames=frames):
+                torch.manual_seed(91 + frames)
+                sink = torch.zeros(2, 2, 16, device=self.device)
+                actual = StreamingKVCache([(sink, sink)] * 4, 100000, 19, dtype=torch.float16,
+                                          recent_frames=1, group_size=8, compression_granularity='head',
+                                          scoring_scope='frame')
+                reference = StreamingKVCache([(sink, sink)] * 4, 100000, 19, dtype=torch.float16,
+                                             recent_frames=1, group_size=8, compression_granularity='head',
+                                             scoring_scope='frame')
+                for f in range(frames):
+                    keys = list(torch.randn(4, 2, 19, 16, device=self.device, dtype=torch.float16))
+                    queries = list(torch.randn(4, 6, 16, device=self.device, dtype=torch.float32))
+                    for cache in (actual, reference):
+                        cache.append_frame(f, [(k + 1, k - 1) for k in keys], score_keys=keys, frame_queries=queries)
+                with patch.object(scoring_kernels, 'score_and_partition_frame_local',
+                                  wraps=scoring_kernels.score_and_partition_frame_local) as fused_call, \
+                     patch.object(scoring_kernels, 'frame_query_scores',
+                                  side_effect=AssertionError('per-layer score')), \
+                     patch.object(scoring_kernels, 'partition_frames',
+                                  side_effect=AssertionError('per-layer partition')):
+                    actual.close_segment(None, scoring_strategy='frame_mean_query')
+                self.assertEqual(fused_call.call_count, 1)
+                with patch('model.suprkv.segments._fused_frame_scores_supported', return_value=False), \
+                     patch('model.suprkv.cache._fused_partition_supported', return_value=False):
+                    reference.close_segment(None, scoring_strategy='frame_mean_query')
+                for f_a, f_r in zip(actual.frames.values(), reference.frames.values()):
+                    for la, lr in zip(f_a.layers, f_r.layers):
+                        self.assert_partition_equal(la, lr)
+                actual.audit_accounting()
+
 
 if __name__ == '__main__':
     unittest.main()

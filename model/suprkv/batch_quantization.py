@@ -49,8 +49,8 @@ def allocate_quantized(value, offsets, group, axis):
     compact = offsets is not None
     if compact:
         if (value.ndim != 2 or offsets[0] != 0 or offsets[-1] != len(value)
-                or any(b <= a for a, b in zip(offsets, offsets[1:]))):
-            raise ValueError('Retained high regions must be nonempty in every head')
+                or any(b < a for a, b in zip(offsets, offsets[1:]))):
+            raise ValueError('Compact offsets must be nondecreasing and span the payload')
         lengths = [b-a for a, b in zip(offsets, offsets[1:])]
     else:
         if value.ndim != 3 or min(value.shape) < 1:
@@ -59,6 +59,10 @@ def allocate_quantized(value, offsets, group, axis):
     dim = value.shape[-1]
     data_offsets, parameter_offsets = [0], [0]
     for n in lengths:
+        if n == 0:
+            data_offsets.append(data_offsets[-1])
+            parameter_offsets.append(parameter_offsets[-1])
+            continue
         rows, length = (dim, n) if axis == 'channel' else (n, dim)
         data_offsets.append(data_offsets[-1]+rows*((length+7)//8*8)//2)
         parameter_offsets.append(parameter_offsets[-1]+rows*((length+group-1)//group))
@@ -76,6 +80,8 @@ def allocate_quantized(value, offsets, group, axis):
                           tuple(value.shape), 8, group, axis)
     descriptors = []
     for h, n in enumerate(lengths):
+        if n == 0:
+            continue
         start = offsets[h]*value.stride(0) if compact else h*value.stride(0)
         rows, length = (dim, n) if axis == 'channel' else (n, dim)
         sr, sc = (value.stride(-1), value.stride(-2)) if axis == 'channel' else value.stride()[-2:]

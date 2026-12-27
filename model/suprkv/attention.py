@@ -68,6 +68,7 @@ class RetrieveLayer:
     rotary_tables: dict | None = None
     max_position_embeddings: int | None = None
     qa_reserved_tokens: int = 0
+    head_activations: dict | None = None
 
 
 def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=False, **kwargs):
@@ -148,6 +149,7 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                 adaptive_retrieval=past_key_value.adaptive_retrieval,
                 max_position_embeddings=past_key_value.max_position_embeddings,
                 qa_reserved_tokens=past_key_value.qa_reserved_tokens,
+                head_activations=past_key_value.head_activations,
                 **({'rotary_tables': past_key_value.rotary_tables} if past_key_value.rotary_tables is not None else {}),
                 **({'question_key': k} if past_key_value.adaptive_retrieval or past_key_value.observe_headwise else {}))
             past_key_value.hits.update(ids)
@@ -185,7 +187,8 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                 and not torch.is_grad_enabled()):
             packed_past, ids = past_key_value.snapshot.retrieve_layer(
                 past_key_value.layer, q, past_key_value.topk, past_key_value.profiler,
-                position_bias=position_bias, packed=True)
+                position_bias=position_bias, packed=True,
+                head_activations=past_key_value.head_activations)
             past_key_value.hits.update(ids)
         if packed_past is not None:
             total = packed_past.length + k.shape[-2]
@@ -222,7 +225,8 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
             if packed_past is None:
                 pk, pv, ids, positions = past_key_value.snapshot.retrieve_layer(
                     past_key_value.layer, q, past_key_value.topk, past_key_value.profiler,
-                    position_bias=position_bias, with_rope_positions=True)
+                    position_bias=position_bias, with_rope_positions=True,
+                    head_activations=past_key_value.head_activations)
                 past_key_value.hits.update(ids)
         elif encoding:
             if not isinstance(past_key_value.past, RotaryCache):

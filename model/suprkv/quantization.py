@@ -60,7 +60,7 @@ class PackedKV:
         for start in range(0, x.shape[-1], group_size):
             group = x[..., start:start+group_size]
             lo, hi = group.amin(-1, keepdim=True), group.amax(-1, keepdim=True)
-            scale = ((hi-lo)/65535).clamp(min=1e-5, max=1e5)
+            scale = ((hi-lo).clamp(min=1e-5)/65535).clamp(max=1e5)
             offset = -lo
             codes.append(((group+offset)/scale).round().clamp(0, 65535).to(torch.int32))
             scales.append(scale)
@@ -166,8 +166,8 @@ class CompactPackedKV:
                 or any(not isinstance(n, Integral) for n in head_offsets)
                 or head_offsets[0] != 0 or head_offsets[-1] != len(value)):
             raise ValueError('Expected compact [total_head_tokens, dim] payload and offsets')
-        if any(end <= start for start, end in zip(head_offsets, head_offsets[1:])):
-            raise ValueError('Retained high regions must be nonempty in every head')
+        if any(end < start for start, end in zip(head_offsets, head_offsets[1:])):
+            raise ValueError('Head offsets must be nondecreasing')
         if axis not in ('channel', 'token'):
             raise ValueError("axis must be 'channel' or 'token'")
         if group_size < 1 or group_size % 8:
@@ -187,19 +187,30 @@ class CompactPackedKV:
                        data_offsets, parameter_offsets)
         parts, data_offsets, parameter_offsets = [], [0], [0]
         for start, end in zip(head_offsets, head_offsets[1:]):
+            if end == start:
+                data_offsets.append(data_offsets[-1])
+                parameter_offsets.append(parameter_offsets[-1])
+                continue
             part = PackedKV.quantize(value[start:end][None], group_size, axis=axis, bits=bits, backend=backend)
             parts.append(part)
             data_offsets.append(data_offsets[-1] + part.data.numel())
             parameter_offsets.append(parameter_offsets[-1] + part.scale.numel())
-        return cls(*(torch.cat([getattr(p, name).flatten() for p in parts]) for name in ('data', 'scale', 'offset')),
+        if parts:
+            data, scale, offset = (torch.cat([getattr(p, name).flatten() for p in parts])
+                                   for name in ('data', 'scale', 'offset'))
+        else:
+            data = torch.empty(0, dtype=torch.int16, device=value.device)
+            scale = torch.empty(0, dtype=torch.float32, device=value.device)
+            offset = torch.empty_like(scale)
+        return cls(data, scale, offset,
                    tuple(head_offsets), value.shape[-1], bits, group_size, axis,
                    tuple(data_offsets), tuple(parameter_offsets))
 
     def head(self, index):
         tokens = self.head_offsets[index+1] - self.head_offsets[index]
         rows, length = (self.dim, tokens) if self.axis == 'channel' else (tokens, self.dim)
-        words = ((length + 7) // 8 * 8) // (16 // self.bits)
-        groups = (length + self.group_size - 1) // self.group_size
+        words = 0 if tokens == 0 else ((length + 7) // 8 * 8) // (16 // self.bits)
+        groups = 0 if tokens == 0 else (length + self.group_size - 1) // self.group_size
         begin, end = self.data_offsets[index:index+2]
         pbegin, pend = self.parameter_offsets[index:index+2]
         return PackedKV(self.data[begin:end].view(1, rows, words),
@@ -208,7 +219,7 @@ class CompactPackedKV:
                         (1, tokens, self.dim), self.bits, self.group_size, self.axis)
 
     def shrink(self, *, backend='auto'):
-        if self.bits == 2:
+        if self.bits == 2 or self.data.numel() == 0:
             return self
         # Each packed row is aligned for all supported precisions, so the
         # existing integer lowering kernel can process the flat storage once.
@@ -218,9 +229,47 @@ class CompactPackedKV:
                                self.head_offsets, self.dim, lowered.bits, self.group_size, self.axis,
                                tuple(x // 2 for x in self.data_offsets), self.parameter_offsets)
 
+    def drop_heads(self, drop_heads):
+        """Remove selected heads into new owning buffers without re-quantizing survivors."""
+        drop = set(drop_heads)
+        num_heads = len(self.head_offsets) - 1
+        if not drop or all(self.head_offsets[h + 1] == self.head_offsets[h] for h in drop if 0 <= h < num_heads):
+            return self
+        data_parts, scale_parts, offset_parts = [], [], []
+        head_offsets, data_offsets, parameter_offsets = [0], [0], [0]
+        for h in range(num_heads):
+            t0, t1 = self.head_offsets[h], self.head_offsets[h + 1]
+            d0, d1 = self.data_offsets[h], self.data_offsets[h + 1]
+            p0, p1 = self.parameter_offsets[h], self.parameter_offsets[h + 1]
+            if h in drop or t1 == t0:
+                head_offsets.append(head_offsets[-1])
+                data_offsets.append(data_offsets[-1])
+                parameter_offsets.append(parameter_offsets[-1])
+            else:
+                data_parts.append(self.data[d0:d1])
+                scale_parts.append(self.scale[p0:p1])
+                offset_parts.append(self.offset[p0:p1])
+                head_offsets.append(head_offsets[-1] + (t1 - t0))
+                data_offsets.append(data_offsets[-1] + (d1 - d0))
+                parameter_offsets.append(parameter_offsets[-1] + (p1 - p0))
+        if data_parts:
+            join = lambda parts: (parts[0].clone() if len(parts) == 1 else torch.cat(parts)).contiguous()
+            data, scale, offset = join(data_parts), join(scale_parts), join(offset_parts)
+        else:
+            data = torch.empty(0, dtype=self.data.dtype, device=self.data.device)
+            scale = torch.empty(0, dtype=self.scale.dtype, device=self.scale.device)
+            offset = torch.empty(0, dtype=self.offset.dtype, device=self.offset.device)
+        return CompactPackedKV(data, scale, offset, tuple(head_offsets), self.dim, self.bits,
+                               self.group_size, self.axis, tuple(data_offsets), tuple(parameter_offsets))
+
     def dequantize(self, device=None, dtype=torch.float16, *, backend='auto'):
-        return torch.cat([self.head(h).dequantize(device, dtype, backend=backend)[0]
-                          for h in range(len(self.head_offsets)-1)])
+        parts = [self.head(h).dequantize(device, dtype, backend=backend)[0]
+                 for h in range(len(self.head_offsets)-1)
+                 if self.head_offsets[h+1] > self.head_offsets[h]]
+        if not parts:
+            target = self.data.device if device is None else torch.device(device)
+            return torch.empty((0, self.dim), dtype=dtype, device=target)
+        return torch.cat(parts)
 
 
 def pack(codes, bits):

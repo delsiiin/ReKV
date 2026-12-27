@@ -114,6 +114,8 @@ def quantize_many(requests):
         groups[(value.device, value.dtype, group)].extend(descriptors)
     errors = {}
     for (device, dtype, group), descriptors in groups.items():
+        if not descriptors:
+            continue
         if device not in errors:
             errors[device] = torch.zeros((), dtype=torch.int32, device=device)
         desc = torch.tensor(descriptors, dtype=torch.int64, device=device)

@@ -386,13 +386,15 @@ class OneVisionEngine:
         adaptive = self.config.get('adaptive_retrieval', False)
         rotary_tables = {} if adaptive else None
         hits = set()
+        head_activations = {}
         ids = self._question_ids(question).to(self.device)
         prompt_ids = self._question_ids(question_prompt(self.family, question) if prompt is None else prompt)
         max_pos = getattr(self.decoder.config, 'max_position_embeddings', None)
         qa_reserved = max(ids.shape[-1], prompt_ids.shape[-1]) + limit
         contexts = [RetrieveLayer(snapshot, layer, self.config['topk'], hits, getattr(self, 'profiler', None),
                                   adaptive_retrieval=adaptive, rotary_tables=rotary_tables,
-                                  max_position_embeddings=max_pos, qa_reserved_tokens=qa_reserved)
+                                  max_position_embeddings=max_pos, qa_reserved_tokens=qa_reserved,
+                                  head_activations=head_activations)
                     for layer in range(len(self.decoder.layers))]
         qa_prefix_tokens = None
         heads, sink_length, _ = snapshot.sink[0][0].shape
@@ -410,7 +412,10 @@ class OneVisionEngine:
             result = self.decoder(input_ids=ids, past_key_values=contexts, use_cache=True, return_dict=True)
         past = result.past_key_values
         del result, contexts, snapshot, rotary_tables
-        on_retrieved(hits)
+        if getattr(on_retrieved, '_accepts_head_activations', False):
+            on_retrieved(hits, head_activations)
+        else:
+            on_retrieved(hits)
         output = self.decoder(input_ids=prompt_ids.to(self.device),
                               past_key_values=past, use_cache=True, return_dict=True)
         del past
