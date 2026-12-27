@@ -313,14 +313,32 @@ class CacheTests(unittest.TestCase):
     def test_quantize_high_once_per_event_and_preserve_protected(self):
         cache, queries = make_cache()
         original = dict(cache.frames)
-        # Set the first budget below the size after all low regions are removed.
+        # Set budgets at each uniform precision tier so all non-recent frames step down cleanly,
+        # while also checking that a small 1 KB deficit lowers only the minimum needed frames.
+        pruned = dict(original)
         for i in range(4):
-            frame = cache.frames[i]
-            cache.frames[i] = replace(frame, layers=tuple(x.drop_low() for x in frame.layers))
-        first_budget = cache.persistent_bytes()-1000
-        cache.frames = dict(original)
+            pruned[i] = replace(pruned[i], layers=tuple(x.drop_low() for x in pruned[i].layers))
+        cache.frames = dict(pruned)
+        small_deficit_budget = cache.persistent_bytes() - 1000
+        tier_budgets = {}
         for expected in (8, 4, 2):
-            cache.budget = first_budget if expected == 8 else cache.persistent_bytes()-1000
+            for i in range(4):
+                cache.frames[i] = replace(
+                    cache.frames[i],
+                    layers=tuple(x.shrink(128) for x in cache.frames[i].layers),
+                )
+            tier_budgets[expected] = cache.persistent_bytes() + 1
+        cache.frames = dict(original)
+        cache.budget = small_deficit_budget
+        cache._enforce_budget()
+        self.assertLessEqual(cache.persistent_bytes(), cache.budget)
+        # Incremental deficit-driven lowering compresses only 1 frame instead of all 4.
+        self.assertEqual(
+            sorted(cache.frames[i].layers[0].bits for i in range(4)),
+            [8, 16, 16, 16],
+        )
+        for expected in (8, 4, 2):
+            cache.budget = tier_budgets[expected]
             cache._enforce_budget()
             self.assertLessEqual(cache.persistent_bytes(), cache.budget)
             self.assertEqual(len(cache.frames), 6)
@@ -410,9 +428,18 @@ class CacheTests(unittest.TestCase):
             cache.append_frame(i, [(key, key)]*2)
         cache.close_segment(None)
         original = dict(cache.frames)
-        cache.budget = cache.persistent_bytes()-1000
+        for i in range(4):
+            cache.frames[i] = replace(cache.frames[i], layers=tuple(x.shrink(128) for x in cache.frames[i].layers))
+        all_8bit_budget = cache.persistent_bytes() + 1
+        cache.frames = dict(original)
+        # A 1 KB deficit lowers only 1 fallback frame (2 layers); full 8-bit budget lowers remaining 3 (6 layers, 8 total).
+        cache.budget = cache.persistent_bytes() - 1000
         cache._enforce_budget()
         self.assertEqual(cache.counts['dropped_low_frames'], 0)
+        self.assertEqual(cache.last_event['quantized'], 2)
+        self.assertLess(cache.persistent_bytes(), cache.budget)
+        cache.budget = all_8bit_budget
+        cache._enforce_budget()
         self.assertEqual(cache.last_event['quantized'], 8)
         self.assertEqual(len(cache.frames), 6)
         for i, frame in cache.frames.items():
@@ -487,10 +514,11 @@ class CacheTests(unittest.TestCase):
         active = dict(cache.frames)
         for i in range(4):
             frame = cache.frames[i]
-            cache.frames[i] = replace(frame, layers=tuple(x.drop_low().shrink(128) for x in frame.layers))
-        all_low_deleted = cache.persistent_bytes()
+            cache.frames[i] = replace(frame, layers=tuple(
+                x.drop_low().shrink(128).shrink(128).shrink(128) for x in frame.layers))
+        all_2bit = cache.persistent_bytes()
         cache.frames = active
-        cache.budget = all_low_deleted-1000
+        cache.budget = all_2bit - 1000
         cache._enforce_budget()
         self.assertNotIn(1, cache.frames)  # oldest zero-hit frame, not frame 0
         self.assertIn(0, cache.frames)
@@ -549,8 +577,9 @@ class CacheTests(unittest.TestCase):
         saved = dict(cache.frames)
         for i in range(4):
             frame = cache.frames[i]
-            cache.frames[i] = replace(frame, layers=tuple(x.drop_low().shrink(128) for x in frame.layers))
-        cache.budget = cache.persistent_bytes()-500
+            cache.frames[i] = replace(frame, layers=tuple(
+                x.drop_low().shrink(128).shrink(128).shrink(128) for x in frame.layers))
+        cache.budget = cache.persistent_bytes() - 500
         cache.frames = saved
         cache._enforce_budget()
         self.assertNotIn(0, cache.frames)
@@ -605,8 +634,9 @@ class ResidentCudaTests(unittest.TestCase):
             cache._enforce_budget()
             self.assertEqual(cache.frames[0].layers[0].bits, 16)
             for bits in (8, 4, 2):
-                cache.budget = cache.persistent_bytes()-1000
-                cache._enforce_budget()
+                while cache.frames[0].layers[0].bits > bits:
+                    cache.budget = cache.persistent_bytes() - 1000
+                    cache._enforce_budget()
                 self.assertEqual(cache.frames[0].layers[0].bits, bits)
             def assert_device(value):
                 if isinstance(value, torch.Tensor):
@@ -630,6 +660,124 @@ class ResidentCudaTests(unittest.TestCase):
             self.assertEqual(cache.frame_states()['frames'][0]['counts'][0][3], cache.frames[0].layers[0].high_indices.numel()/2)
             with self.assertRaisesRegex(ValueError, 'offload'):
                 cache.frames[0].layers[0].materialize('cpu')
+
+
+class DynamicPyramidTests(unittest.TestCase):
+    def test_steady_state_stream_maintains_multi_tier_precision_pyramid(self):
+        devices = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                torch.manual_seed(1024)
+                sink = [(torch.zeros(2, 2, 64, device=device), torch.zeros(2, 2, 64, device=device)) for _ in range(2)]
+                # Budget accommodates 2 recent (16-bit) + ~8-10 compressed historical frames, forcing steady-state eviction.
+                cache = StreamingKVCache(
+                    sink, 160, 32, recent_frames=2, group_size=64, dtype=torch.float16,
+                    compression_granularity='head', scoring_scope='frame',
+                )
+                base_pattern = torch.randn(2, 32, 64, device=device, dtype=torch.float16)
+                alt_pattern = torch.randn(2, 32, 64, device=device, dtype=torch.float16)
+                q = [torch.ones(4, 64, device=device, dtype=torch.float32)] * 2
+                for t in range(28):
+                    # Three temporal regimes: static duplicates (evicted), moderate drift (2-bit), sharp scene cuts (8/4-bit).
+                    if t in (18, 23, 25):
+                        k = torch.randn(2, 32, 64, device=device, dtype=torch.float16) * 2.5
+                    elif t % 3 == 1:
+                        k = 0.75 * base_pattern + 0.65 * alt_pattern + 0.1 * torch.randn(2, 32, 64, device=device, dtype=torch.float16)
+                    else:
+                        k = base_pattern + 0.01 * torch.randn(2, 32, 64, device=device, dtype=torch.float16)
+                    cache.append_frame(float(t), [(k, k), (k, k)], score_keys=[k, k], frame_queries=q)
+                    cache.close_segment(None, scoring_strategy='frame_mean_query')
+                    stats = cache.audit_accounting()
+                    self.assertLess(stats['persistent_bytes'], cache.budget)
+                # Steady-state must have triggered evictions AND kept multiple non-recent precision tiers alive (>2-bit).
+                self.assertGreater(cache.counts['evicted_frames'] + cache.counts['evicted_head_frames'], 0)
+                non_recent_bits = {
+                    layer.bits
+                    for fid, frame in cache.frames.items()
+                    if fid not in cache.recent_ids
+                    for layer in frame.layers
+                    if layer.high_indices.numel()
+                }
+                self.assertIn(2, non_recent_bits)
+                self.assertTrue(bool(non_recent_bits & {8, 4}),
+                                f'Expected 8/4-bit tiers to survive in steady state, got {non_recent_bits}')
+
+    def test_outlier_scale_sensitivity_evicts_cold_2bit_before_crushing_outlier_4bit(self):
+        devices = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                torch.manual_seed(77)
+                sink = [(torch.zeros(2, 2, 64, device=device), torch.zeros(2, 2, 64, device=device))]
+                cache = StreamingKVCache(sink, 100000, 32, recent_frames=1, group_size=64,
+                                         dtype=torch.float32, compression_granularity='head')
+                # Frame 0 & 1: smooth low-novelty background frames already at 2-bit.
+                base = torch.ones(2, 32, 64, device=device) + 0.05 * torch.randn(2, 32, 64, device=device)
+                for f in (0, 1):
+                    kv = base + 0.005 * torch.randn(2, 32, 64, device=device)
+                    cache.append_frame(float(f), [(kv, kv)], score_keys=[kv])
+                # Frame 2: sharp novel frame with extreme channel/token outliers (high quantization scale distortion).
+                outlier = -base.clone()
+                outlier[:, 0, 0] = 500.0
+                outlier[:, 1, -1] = -500.0
+                cache.append_frame(2.0, [(outlier, outlier)], score_keys=[outlier])
+                # Frame 3: protected recent frame.
+                cache.append_frame(3.0, [(base, base)], score_keys=[base])
+                cache.close_segment([torch.ones(2, 4, 64, device=device)])
+                for f in (0, 1):
+                    entry = cache.frames[f].layers[0].drop_low().shrink(64).shrink(64).shrink(64)
+                    cache.frames[f] = replace(cache.frames[f], layers=(entry,))
+                entry2 = cache.frames[2].layers[0].drop_low().shrink(64).shrink(64)  # 4-bit
+                cache.frames[2] = replace(cache.frames[2], layers=(entry2,))
+                # Require freeing ~400 bytes: evicting cold 2-bit head/frame 0 is cheaper per byte than 4->2 on outlier frame 2.
+                cache.budget = cache.persistent_bytes() - 400
+                cache._enforce_budget()
+                cache.audit_accounting()
+                self.assertEqual(cache.frames[2].layers[0].bits, 4)
+                self.assertGreater(cache.counts['evicted_head_frames'] + cache.counts['evicted_frames'], 0)
+
+    def test_qa_probability_and_hits_protect_retrieved_frames_without_dirtying_prefix(self):
+        from model.rekv.attention.rope import RotaryEmbeddingESM
+        from model.suprkv.encoding import EncodingPrefix
+        devices = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                torch.manual_seed(314)
+                rope = RotaryEmbeddingESM(16).to(device)
+                sink = [(torch.zeros(2, 2, 32, device=device), torch.zeros(2, 2, 32, device=device))]
+                cache = StreamingKVCache(sink, 100000, 32, recent_frames=1, group_size=32,
+                                         dtype=torch.float32, compression_granularity='head', position_bias=rope)
+                for f in range(5):
+                    kv = torch.randn(2, 32, 32, device=device)
+                    if f == 1:
+                        # Keep matching dynamic range/variance while aligning unrotated dims 16..31 with the query.
+                        kv[:, :, 16:] = kv[:, :, 16:].abs() + 1.5
+                    else:
+                        kv[:, :, 16:] = -kv[:, :, 16:].abs() - 1.5
+                    cache.append_frame(float(f), [(kv, kv)], score_keys=[kv], rope_start=2 + 32 * f)
+                cache.close_segment([torch.ones(2, 4, 32, device=device)])
+                for f in range(4):
+                    cache.frames[f] = replace(cache.frames[f], layers=(cache.frames[f].layers[0].drop_low().shrink(32),))
+                prefix = EncodingPrefix()
+                prefix.contexts(cache, capture_scores=False, capture_frame_query=False)
+                # Ask a question strongly attending to Frame 1 -> records both continuous qa_prob and head_hits.
+                snap = cache.acquire_snapshot(1)
+                q = torch.zeros(1, 4, 2, 32, device=device)
+                q[:, :, :, 16:] = 1.0
+                qk = torch.zeros(1, 2, 2, 32, device=device)
+                head_acts = {}
+                _, ids = snap.retrieve_layer(0, q, topk=2, position_bias=rope, adaptive_retrieval=True,
+                                             question_key=qk, head_activations=head_acts)
+                self.assertIn(1, ids)
+                cache.record_activation(1, ids, head_activations=head_acts)
+                cache.release_snapshot(1)
+                self.assertGreater(cache._rate_stats[1].qa_prob, 0.5)
+                # Squeeze budget by 2.2 cold-frame steps -> all 3 cold frames (0, 2, 3) drop 8->4 while QA-hot Frame 1 stays 8-bit.
+                cold_saved = sorted(cache._frame_lowering_bytes(cache.frames[f], 8)[0] for f in (0, 2, 3))
+                cache.budget = cache.persistent_bytes() - (cold_saved[0] + cold_saved[1] + cold_saved[2] // 2)
+                cache._enforce_budget()
+                cache.audit_accounting()
+                self.assertEqual(cache.frames[1].layers[0].bits, 8)
+                self.assertEqual([cache.frames[f].layers[0].bits for f in (0, 2, 3)], [4, 4, 4])
 
 
 if __name__ == '__main__':
