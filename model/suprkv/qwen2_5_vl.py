@@ -279,6 +279,7 @@ class Qwen2_5_VLEngine(OneVisionEngine):
                 if self.compression_enabled and self.scoring_strategy == 'frame_mean_query' else None,
             rope_start=t_pos,
             grid_hw=grid_hw,
+            _take_ownership=True,
         )
         del contexts
         if not self.compression_enabled:

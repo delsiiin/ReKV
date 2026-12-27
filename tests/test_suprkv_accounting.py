@@ -38,9 +38,17 @@ class AccountingTests(unittest.TestCase):
         for frame in cache.frames.values():
             expected_counts = []
             for layer in frame.layers:
-                bits = layer.high_k.bits if isinstance(layer.high_k, (PackedKV, CompactPackedKV)) else 16
                 counts = [layer.low_indices.numel(), 0, 0, 0]
-                counts[{16: 0, 8: 1, 4: 2, 2: 3}[bits]] += layer.high_indices.numel()
+                if isinstance(layer.high_k, CompactPackedKV):
+                    offs = layer.high_offsets
+                    for h, hb in enumerate(layer.high_k.effective_head_bits()):
+                        n = offs[h + 1] - offs[h]
+                        if n and hb:
+                            counts[{16: 0, 8: 1, 4: 2, 2: 3}[hb]] += n
+                else:
+                    bits = layer.high_k.bits if isinstance(layer.high_k, PackedKV) else 16
+                    if layer.high_indices.numel() and bits:
+                        counts[{16: 0, 8: 1, 4: 2, 2: 3}[bits]] += layer.high_indices.numel()
                 if layer.high_offsets is not None:
                     counts = [n / layer.heads for n in counts]
                 expected_counts.append(counts)

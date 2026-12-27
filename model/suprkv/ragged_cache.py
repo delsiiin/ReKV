@@ -12,11 +12,14 @@ from .quantization import PackedKV, CompactPackedKV
 from .rotary import mrope_section_of
 
 
+_HAS_TRITON = importlib.util.find_spec('triton') is not None
+
+
 def supported(query):
     return (query.is_cuda and torch.version.cuda is not None and query.shape[0] == 1
             and query.dtype in (torch.float16, torch.bfloat16, torch.float32)
             and 0 < query.shape[-1] <= 256 and not torch.is_grad_enabled()
-            and importlib.util.find_spec('triton') is not None)
+            and _HAS_TRITON)
 
 
 @dataclass
@@ -111,6 +114,10 @@ def _payload(payload, head, start, compact):
     """Raw device addresses and strides; no per-head tensor views or launches."""
     if isinstance(payload, (PackedKV, CompactPackedKV)):
         if isinstance(payload, CompactPackedKV):
+            if payload.effective_head_bits()[head] == 16 and payload.unpacked is not None:
+                u0 = payload.unpacked_offsets[head]
+                return (payload.unpacked.data_ptr() + u0 * payload.unpacked.stride(0) * payload.unpacked.element_size(),
+                        0, 0, payload.unpacked.stride(-2), payload.unpacked.stride(-1))
             data_start = payload.data_offsets[head]
             param_start = payload.parameter_offsets[head]
         else:
@@ -166,8 +173,13 @@ def from_frames(sink, frames, layer, rope, dtype, reserve=1024, *, frames_by_hea
                 k, v, ids, other_ids, offsets = (
                     (entry.high_k, entry.high_v, entry.high_indices, entry.low_indices, entry.high_offsets)
                     if high else (entry.low_k, entry.low_v, entry.low_indices, entry.high_indices, entry.low_offsets))
-                packed = isinstance(k, (PackedKV, CompactPackedKV))
-                bits, group = (k.bits, k.group_size) if packed else (0, 1)
+                if isinstance(k, CompactPackedKV):
+                    hb = k.effective_head_bits()[head]
+                    packed = hb in (8, 4, 2)
+                    bits, group = (hb, k.group_size) if packed else (0, 1)
+                else:
+                    packed = isinstance(k, PackedKV)
+                    bits, group = (k.bits, k.group_size) if packed else (0, 1)
                 kp, ks, kz, kt, kd = _payload(k, head, start, offsets is not None)
                 vp, vs, vz, vt, vd = _payload(v, head, start, offsets is not None)
                 descriptors.append([kp, ks, kz, vp, vs, vz,

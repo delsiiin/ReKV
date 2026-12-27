@@ -85,24 +85,36 @@ def _quantize_batch(DESC, ERROR, DTYPE: tl.constexpr, GROUP: tl.constexpr, BLOCK
 
 
 @triton.jit
-def _shrink_batch(DESC, BITS: tl.constexpr, BLOCK: tl.constexpr):
-    desc = DESC+tl.program_id(1)*6
+def _shrink_batch(DESC, FROM_BITS: tl.constexpr, TO_BITS: tl.constexpr, BLOCK: tl.constexpr):
+    desc = DESC+tl.program_id(1)*8
     p = tl.load(desc).to(tl.pointer_type(tl.int16))
     s = tl.load(desc+1).to(tl.pointer_type(tl.float32))
     out = tl.load(desc+2).to(tl.pointer_type(tl.int16))
     os = tl.load(desc+3).to(tl.pointer_type(tl.float32))
     words, params = tl.load(desc+4), tl.load(desc+5)
+    src_o = tl.load(desc+6)
+    dst_o = tl.load(desc+7)
     i = tl.program_id(0)*BLOCK+tl.arange(0, BLOCK)
-    N: tl.constexpr = BITS//2
-    lanes = tl.arange(0, 16//N)
-    indices = i[:, None]*(16//N)+lanes[None, :]
-    word = tl.load(p+indices//(16//BITS), i[:, None]<words, 0).to(tl.int32)
-    code = (word >> ((16//BITS-1-indices%(16//BITS))*BITS)) & ((1<<BITS)-1)
-    code = _lower_codes(code, N)
-    result = tl.sum(code << ((16//N-1-lanes[None, :])*N), 1)
+    lanes = tl.arange(0, 16//TO_BITS)
+    indices = i[:, None]*(16//TO_BITS)+lanes[None, :]
+    word = tl.load(p+indices//(16//FROM_BITS), i[:, None]<words, 0).to(tl.int32)
+    code = (word >> ((16//FROM_BITS-1-indices%(16//FROM_BITS))*FROM_BITS)) & ((1<<FROM_BITS)-1)
+    if FROM_BITS == 8 and TO_BITS == 2:
+        code = _lower_codes(code, 4)
+        code = _lower_codes(code, 2)
+    else:
+        code = _lower_codes(code, TO_BITS)
+    result = tl.sum(code << ((16//TO_BITS-1-lanes[None, :])*TO_BITS), 1)
     tl.store(out+i, result, i<words)
     scale = tl.load(s+i, i<params, 0)
-    tl.store(os+i, scale*(2**N+1), i<params)
+    if FROM_BITS == 8 and TO_BITS == 2:
+        scale = (scale * 17.0) * 5.0
+    else:
+        scale = scale * (2**TO_BITS + 1)
+    tl.store(os+i, scale, i<params)
+    if src_o != 0:
+        off = tl.load(src_o.to(tl.pointer_type(tl.float32))+i, i<params, 0)
+        tl.store(dst_o.to(tl.pointer_type(tl.float32))+i, off, i<params)
 
 
 def quantize_many(requests):
@@ -141,10 +153,214 @@ def shrink_many(payloads):
             changes['data_offsets'] = tuple(x//2 for x in p.data_offsets)
         results.append(replace(p, **changes))
         groups[(p.data.device, p.bits)].append((p.data.data_ptr(), p.scale.data_ptr(), data.data_ptr(),
-                                              scale.data_ptr(), data.numel(), scale.numel()))
+                                              scale.data_ptr(), data.numel(), scale.numel(), 0, 0))
     for (device, bits), descriptors in groups.items():
         desc = torch.tensor(descriptors, dtype=torch.int64, device=device)
-        count = max(max(row[4:]) for row in descriptors)
+        count = max(max(row[4:6]) for row in descriptors)
         with torch.cuda.device(device):
-            _shrink_batch[(triton.cdiv(count, 128), len(descriptors))](desc, bits, 128)
+            _shrink_batch[(triton.cdiv(count, 128), len(descriptors))](desc, bits, bits // 2, 128)
     return results
+
+
+@triton.jit
+def _copy_i16_batch(DESC, BLOCK: tl.constexpr):
+    desc = DESC + tl.program_id(1) * 3
+    src = tl.load(desc).to(tl.pointer_type(tl.int16))
+    dst = tl.load(desc + 1).to(tl.pointer_type(tl.int16))
+    n = tl.load(desc + 2)
+    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    mask = i < n
+    tl.store(dst + i, tl.load(src + i, mask, 0), mask)
+
+
+def _launch_bucketed_copy(device, descriptors):
+    """Bucket slice copies by length to avoid 2D grid launch waste across tiny/large copies."""
+    if not descriptors:
+        return
+    # Four coarse buckets keep launch count <= 4 while eliminating ~90% of empty blocks.
+    buckets = ([], [], [], [])
+    for item in descriptors:
+        n = item[2]
+        if n <= 256:
+            buckets[0].append(item)
+        elif n <= 1024:
+            buckets[1].append(item)
+        elif n <= 4096:
+            buckets[2].append(item)
+        else:
+            buckets[3].append(item)
+    with torch.cuda.device(device):
+        for bucket in buckets:
+            if not bucket:
+                continue
+            desc = torch.tensor(bucket, dtype=torch.int64, device=device)
+            count = max(row[2] for row in bucket)
+            _copy_i16_batch[(triton.cdiv(count, 256), len(bucket))](desc, 256)
+
+
+def run_compact_head_updates(q_groups, s_groups, c_groups):
+    """Execute direct-write quantization, shrinking, and slice copies in minimal Triton launches."""
+    errors = {}
+    for (device, dtype, group), descriptors in q_groups.items():
+        if not descriptors:
+            continue
+        if device not in errors:
+            errors[device] = torch.zeros((), dtype=torch.int32, device=device)
+        scalar = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[dtype]
+        # Split 1-group and multi-group quant descriptors so small heads do not launch 2x empty blocks.
+        small, large = [], []
+        for row in descriptors:
+            j = row[4] * triton.cdiv(row[5], group)
+            (small if j <= 128 else large).append((row, j))
+        with torch.cuda.device(device):
+            for bucket in (small, large):
+                if not bucket:
+                    continue
+                rows = [r for r, _ in bucket]
+                jobs = max(j for _, j in bucket)
+                desc = torch.tensor(rows, dtype=torch.int64, device=device)
+                _quantize_batch[(jobs, len(rows))](desc, errors[device], scalar, group,
+                                                   triton.next_power_of_2(group), enable_fp_fusion=False)
+    for key, descriptors in s_groups.items():
+        if not descriptors:
+            continue
+        if len(key) == 3:
+            device, from_bits, to_bits = key
+        else:
+            device, from_bits = key
+            to_bits = from_bits // 2
+        desc = torch.tensor(descriptors, dtype=torch.int64, device=device)
+        count = max(max(row[4:6]) for row in descriptors)
+        with torch.cuda.device(device):
+            _shrink_batch[(triton.cdiv(count, 128), len(descriptors))](desc, from_bits, to_bits, 128)
+    for device, descriptors in c_groups.items():
+        _launch_bucketed_copy(device, descriptors)
+    if any(error.item() for error in errors.values()):
+        raise ValueError('Expected nonempty finite [heads, tokens, channels] KV')
+
+
+@triton.jit
+def _r8_unpacked_batch(DESC, OUT, D: tl.constexpr, DTYPE: tl.constexpr,
+                       DEFAULT_R8: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr):
+    slot = tl.program_id(0)
+    row = DESC + slot * 4
+    kp = tl.load(row).to(tl.pointer_type(DTYPE))
+    vp = tl.load(row + 1).to(tl.pointer_type(DTYPE))
+    n = tl.load(row + 2)
+    out_idx = tl.load(row + 3)
+
+    d = tl.arange(0, BD)
+    d_mask = d < D
+    k_max = tl.full((BD,), -float('inf'), tl.float32)
+    k_min = tl.full((BD,), float('inf'), tl.float32)
+    hk_sq_sum = tl.zeros((BD,), dtype=tl.float32)
+    hv_sq_sum = 0.0
+    vs_sq_sum = 0.0
+
+    for start in range(0, n, BT):
+        t = start + tl.arange(0, BT)
+        t_mask = t < n
+        mask = t_mask[:, None] & d_mask[None, :]
+        hk = tl.load(kp + t[:, None] * D + d[None, :], mask, 0.0).to(tl.float32)
+        hv = tl.load(vp + t[:, None] * D + d[None, :], mask, 0.0).to(tl.float32)
+
+        k_max = tl.maximum(k_max, tl.max(tl.where(mask, hk, -float('inf')), axis=0))
+        k_min = tl.minimum(k_min, tl.min(tl.where(mask, hk, float('inf')), axis=0))
+        hk_sq_sum += tl.sum(hk * hk, axis=0)
+
+        hv_sq_sum += tl.sum(tl.sum(hv * hv, axis=1), axis=0)
+        v_max = tl.max(tl.where(mask, hv, -float('inf')), axis=1)
+        v_min = tl.min(tl.where(mask, hv, float('inf')), axis=1)
+        v_span = tl.minimum(tl.maximum(v_max - v_min, 1e-5) / 65535.0, 1e5)
+        vs_sq_sum += tl.sum(tl.where(t_mask, v_span * v_span, 0.0), axis=0)
+
+    k_span = tl.minimum(tl.maximum(k_max - k_min, 1e-5) / 65535.0, 1e5)
+    ks_sq = tl.sum(tl.where(d_mask, k_span * k_span, 0.0), axis=0) / D
+    nf = tl.maximum(n.to(tl.float32), 1.0)
+    vs_sq = vs_sq_sum / nf
+    denom = tl.maximum(nf * D, 1.0)
+    rms = tl.sqrt(0.5 * (tl.sum(hk_sq_sum, axis=0) / denom + hv_sq_sum / denom))
+    d8 = 257.0 * tl.sqrt(0.5 * (ks_sq + vs_sq))
+    sqrt12 = 3.4641016151377544
+    r8 = tl.where((rms < 1e-6) & (d8 <= 1e-7), DEFAULT_R8, d8 / (sqrt12 * tl.maximum(rms, 1e-12)))
+    is_fin = (r8 == r8) & (tl.abs(r8) != float('inf'))
+    r8 = tl.where(is_fin, tl.minimum(tl.maximum(r8, 1e-6), 10.0), DEFAULT_R8)
+    tl.store(OUT + out_idx, r8)
+
+
+def compute_r8_unpacked_many(descriptors, out_flat, dim, dtype, default_r8):
+    if not descriptors:
+        return
+    device = out_flat.device
+    desc = torch.tensor(descriptors, dtype=torch.int64, device=device)
+    scalar = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[dtype]
+    bd = max(16, triton.next_power_of_2(dim))
+    with torch.cuda.device(device):
+        _r8_unpacked_batch[(len(descriptors),)](
+            desc, out_flat, dim, scalar, float(default_r8), 32, bd, enable_fp_fusion=False,
+        )
+
+
+@triton.jit
+def _r8_packed_batch(DESC, OUT, FACTOR: tl.constexpr, LEVELS: tl.constexpr,
+                     DEFAULT_R8: tl.constexpr, BLOCK: tl.constexpr):
+    slot = tl.program_id(0)
+    row = DESC + slot * 7
+    ks_p = tl.load(row).to(tl.pointer_type(tl.float32))
+    ko_p = tl.load(row + 1).to(tl.pointer_type(tl.float32))
+    vs_p = tl.load(row + 2).to(tl.pointer_type(tl.float32))
+    vo_p = tl.load(row + 3).to(tl.pointer_type(tl.float32))
+    nk = tl.load(row + 4)
+    nv = tl.load(row + 5)
+    out_idx = tl.load(row + 6)
+
+    ks_sum = 0.0
+    km_sum = 0.0
+    half_lev = 0.5 * LEVELS
+    for start in range(0, nk, BLOCK):
+        i = start + tl.arange(0, BLOCK)
+        m = i < nk
+        ks = tl.load(ks_p + i, m, 0.0)
+        ko = tl.load(ko_p + i, m, 0.0)
+        km = ks * half_lev - ko
+        ks_sum += tl.sum(tl.where(m, ks * ks, 0.0), axis=0)
+        km_sum += tl.sum(tl.where(m, km * km, 0.0), axis=0)
+
+    vs_sum = 0.0
+    vm_sum = 0.0
+    for start in range(0, nv, BLOCK):
+        i = start + tl.arange(0, BLOCK)
+        m = i < nv
+        vs = tl.load(vs_p + i, m, 0.0)
+        vo = tl.load(vo_p + i, m, 0.0)
+        vm = vs * half_lev - vo
+        vs_sum += tl.sum(tl.where(m, vs * vs, 0.0), axis=0)
+        vm_sum += tl.sum(tl.where(m, vm * vm, 0.0), axis=0)
+
+    nkf = tl.maximum(nk.to(tl.float32), 1.0)
+    nvf = tl.maximum(nv.to(tl.float32), 1.0)
+    ks_sq = ks_sum / nkf
+    km_sq = km_sum / nkf
+    vs_sq = vs_sum / nvf
+    vm_sq = vm_sum / nvf
+    d8 = tl.sqrt(0.5 * (ks_sq + vs_sq)) / FACTOR
+    lev_sq_12 = (LEVELS * LEVELS) / 12.0
+    rms = tl.sqrt(0.5 * ((km_sq + lev_sq_12 * ks_sq) + (vm_sq + lev_sq_12 * vs_sq)))
+    sqrt12 = 3.4641016151377544
+    r8 = tl.where((rms < 1e-6) & (d8 <= 1e-7), DEFAULT_R8, d8 / (sqrt12 * tl.maximum(rms, 1e-12)))
+    is_fin = (r8 == r8) & (tl.abs(r8) != float('inf'))
+    r8 = tl.where(is_fin, tl.minimum(tl.maximum(r8, 1e-6), 10.0), DEFAULT_R8)
+    tl.store(OUT + out_idx, r8)
+
+
+def compute_r8_packed_many(descriptors, out_flat, bits, default_r8):
+    if not descriptors:
+        return
+    device = out_flat.device
+    factor = {8: 1.0, 4: 17.0, 2: 85.0}.get(bits, 1.0 / 257.0)
+    levels = float((1 << bits) - 1)
+    desc = torch.tensor(descriptors, dtype=torch.int64, device=device)
+    with torch.cuda.device(device):
+        _r8_packed_batch[(len(descriptors),)](
+            desc, out_flat, float(factor), levels, float(default_r8), 256, enable_fp_fusion=False,
+        )

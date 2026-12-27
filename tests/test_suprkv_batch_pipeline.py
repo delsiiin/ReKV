@@ -76,10 +76,12 @@ class InvalidationTests(unittest.TestCase):
         cache.budget = cache.persistent_bytes() - 100
         cache._enforce_budget()
         # Unchanged 2-bit frames must keep exact Frame identity and never dirty EncodingPrefix.
+        # Per-head deficit-driven lowering only compresses the minimum needed layer/head(s) of frame 2.
         self.assertIs(cache.frames[0], old_0)
         self.assertIs(cache.frames[1], old_1)
         self.assertIsNot(cache.frames[2], old_2)
-        self.assertEqual(cache.last_event['quantized'], 2)
+        self.assertGreaterEqual(cache.last_event['quantized'], 1)
+        self.assertLessEqual(cache.last_event['quantized'], 2)
         self.assertEqual(cache.counts['evicted_head_frames'], 0)
         with patch.object(cache.frames, 'get', wraps=cache.frames.get) as get:
             prefix.prune(cache.frames)

@@ -332,11 +332,10 @@ class CacheTests(unittest.TestCase):
         cache.budget = small_deficit_budget
         cache._enforce_budget()
         self.assertLessEqual(cache.persistent_bytes(), cache.budget)
-        # Incremental deficit-driven lowering compresses only 1 frame instead of all 4.
-        self.assertEqual(
-            sorted(cache.frames[i].layers[0].bits for i in range(4)),
-            [8, 16, 16, 16],
-        )
+        # Incremental per-head deficit-driven lowering compresses only a subset of heads instead of all 16.
+        all_bits = [b for i in range(4) for l in cache.frames[i].layers for b in l.head_bit_widths()]
+        self.assertIn(8, all_bits)
+        self.assertIn(16, all_bits)
         for expected in (8, 4, 2):
             cache.budget = tier_budgets[expected]
             cache._enforce_budget()
@@ -348,27 +347,30 @@ class CacheTests(unittest.TestCase):
                         self.assertIs(layer, before)
                         self.assertEqual(layer.bits, 16)
                     else:
-                        self.assertEqual(layer.bits, expected)
                         self.assertEqual(layer.high_k.axis, 'channel')
                         self.assertEqual(layer.high_v.axis, 'token')
                         self.assertEqual(layer.low_indices.numel(), 0)
                         self.assertIsNone(layer.low_k)
                         self.assertIsNone(layer.low_v)
-                        torch.testing.assert_close(layer.high_indices, before.high_indices)
                         expected_rep = torch.stack([
                             before.high_k[a:b].float().mean(0)
                             for a, b in zip(before.high_offsets, before.high_offsets[1:])
                         ]).to(before.dtype)
                         torch.testing.assert_close(layer.representative, expected_rep, rtol=0, atol=0)
-                        for head in range(layer.heads):
+                        for head, hb in enumerate(layer.head_bit_widths()):
                             key, value, indices = layer.materialize_head(head)
-                            torch.testing.assert_close(key, layer.high_k.head(head).dequantize())
-                            torch.testing.assert_close(value, layer.high_v.head(head).dequantize())
+                            if hb == 0:
+                                self.assertEqual(key.shape[1], 0)
+                                continue
+                            part_k, part_v = layer.high_k.head(head), layer.high_v.head(head)
+                            torch.testing.assert_close(key, part_k.dequantize() if hb < 16 else part_k)
+                            torch.testing.assert_close(value, part_v.dequantize() if hb < 16 else part_v)
                             start, end = before.high_offsets[head:head+2]
                             torch.testing.assert_close(indices, before.high_indices[start:end])
             self.assertEqual(cache.counts['dropped_low_frames'], 4)
-        self.assertEqual(cache.memory_stats()['bits'], {'16': 4, '8': 0, '4': 0, '2': 8, '0': 0})
-        self.assertIs(cache.frames[0].layers[0].shrink(128), cache.frames[0].layers[0])
+        self.assertTrue(all(b <= 4 for i in range(4) for l in cache.frames[i].layers for b in l.head_bit_widths()))
+        self.assertTrue(any(b == 2 for i in range(4) for l in cache.frames[i].layers for b in l.head_bit_widths()))
+        cache.audit_accounting()
         cache.budget = 10**9
         data = [(torch.randn(2, 16, 128), torch.randn(2, 16, 128)) for _ in range(2)]
         cache.append_frame(6., data, score_keys=[k for k, _ in data])
@@ -771,13 +773,61 @@ class DynamicPyramidTests(unittest.TestCase):
                 cache.record_activation(1, ids, head_activations=head_acts)
                 cache.release_snapshot(1)
                 self.assertGreater(cache._rate_stats[1].qa_prob, 0.5)
-                # Squeeze budget by 2.2 cold-frame steps -> all 3 cold frames (0, 2, 3) drop 8->4 while QA-hot Frame 1 stays 8-bit.
+                # Squeeze budget by 2.2 cold-frame steps -> QA-hot Frame 1 keeps all heads at 8-bit while cold heads drop to 4-bit.
                 cold_saved = sorted(cache._frame_lowering_bytes(cache.frames[f], 8)[0] for f in (0, 2, 3))
                 cache.budget = cache.persistent_bytes() - (cold_saved[0] + cold_saved[1] + cold_saved[2] // 2)
                 cache._enforce_budget()
                 cache.audit_accounting()
-                self.assertEqual(cache.frames[1].layers[0].bits, 8)
-                self.assertEqual([cache.frames[f].layers[0].bits for f in (0, 2, 3)], [4, 4, 4])
+                self.assertEqual(cache.frames[1].layers[0].head_bit_widths(), (8, 8))
+                cold_head_bits = [b for f in (0, 2, 3) for b in cache.frames[f].layers[0].head_bit_widths()]
+                self.assertGreaterEqual(cold_head_bits.count(4), 5)
+
+    def test_per_head_independent_mixed_precision_within_same_layer(self):
+        """Within a single (frame, layer), distinct heads hold independent precisions (16/8/4/2/0)."""
+        from model.rekv.attention.rope import RotaryEmbeddingESM
+        from model.suprkv.encoding import EncodingPrefix
+        devices = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                torch.manual_seed(404)
+                rope = RotaryEmbeddingESM(64).to(device)
+                sink = [(torch.zeros(2, 2, 128, device=device, dtype=torch.float16),
+                         torch.zeros(2, 2, 128, device=device, dtype=torch.float16))]
+                cache = StreamingKVCache(sink, 100000, 64, recent_frames=1, group_size=64,
+                                         dtype=torch.float16, compression_granularity='head', position_bias=rope)
+                base_h0 = torch.ones(64, 128, device=device, dtype=torch.float16) + 0.02 * torch.randn(64, 128, device=device, dtype=torch.float16)
+                base_h1 = torch.ones(64, 128, device=device, dtype=torch.float16) + 0.02 * torch.randn(64, 128, device=device, dtype=torch.float16)
+                for f in range(5):
+                    k = torch.stack([
+                        base_h0 + 0.005 * torch.randn_like(base_h0),
+                        base_h1 + 0.005 * torch.randn_like(base_h1),
+                    ])
+                    if f == 2:
+                        # Only head 0 has a sharp scene-cut + outlier; head 1 remains a static duplicate.
+                        k[0] = -base_h0 + 0.2 * torch.randn_like(base_h0)
+                        k[0, 0, 0] = 200.0
+                    cache.append_frame(float(f), [(k, k)], score_keys=[k], rope_start=2 + 64 * f)
+                cache.close_segment([torch.ones(2, 4, 128, device=device, dtype=torch.float16)])
+                for f in range(4):
+                    cache.frames[f] = replace(cache.frames[f], layers=(cache.frames[f].layers[0].drop_low().shrink(64),))
+                # Squeeze by ~5.5 single-head 8->4 steps: 7 cold heads compete while outlier+novel head 0 of Frame 2 stays 8-bit.
+                one_head_saved = cache._frame_lowering_bytes(cache.frames[0], 8)[0] // 2
+                cache.budget = cache.persistent_bytes() - int(one_head_saved * 5.5)
+                cache._enforce_budget()
+                cache.audit_accounting()
+                hb2 = cache.frames[2].layers[0].head_bit_widths()
+                self.assertEqual(hb2, (8, 4), f'Expected mixed (8, 4) precision in Frame 2, got {hb2}')
+                # Verify EncodingPrefix, materialize_head, frame_states, and retrieval all work on mixed-bit layer.
+                prefix = EncodingPrefix()
+                prefix.contexts(cache, capture_scores=False, capture_frame_query=False)
+                states = cache.frame_states()['frames'][2]
+                self.assertEqual(len(states['head_counts'][0]), 2)
+                snap = cache.acquire_snapshot(1)
+                q = torch.ones(1, 2, 2, 128, device=device, dtype=torch.float16)
+                res, ids = snap.retrieve_layer(0, q, topk=5, position_bias=rope, headwise=True)
+                self.assertIn(2, ids)
+                self.assertIsNotNone(res)
+                cache.release_snapshot(1)
 
 
 if __name__ == '__main__':

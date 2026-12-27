@@ -269,7 +269,8 @@ class OneVisionEngine:
                                 score_keys=[context.score_key for context in contexts] if self.compression_enabled else None,
                                 frame_queries=[context.frame_query for context in contexts]
                                     if self.compression_enabled and self.scoring_strategy == 'frame_mean_query' else None,
-                                rope_start=contexts[0].position_start)
+                                rope_start=contexts[0].position_start,
+                                _take_ownership=True)
         del contexts
         if not self.compression_enabled:
             self.cache.close_uncompressed_segment(return_stats=False)

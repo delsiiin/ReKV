@@ -11,10 +11,21 @@ import weakref
 
 import torch
 
+try:
+    from ._accounting_ext import FastMemoryLedger as _FastMemoryLedger
+except ImportError:
+    _FastMemoryLedger = None
+
 
 def fp16_kv_bytes_per_token(layer_kv):
     """Combined FP16 key and value bytes for one token across all decoder layers."""
     return 4 * sum(key.shape[-3] * key.shape[-1] for key, _ in layer_kv)
+
+
+_ATOMIC_TYPES = frozenset((int, float, str, bool, bytes, type(None), torch.dtype))
+_SLOTTED_FIELDS: dict[type, tuple[str, ...]] = {}
+_HAS_DICT_CLASS: dict[type, bool] = {}
+_IS_DC_CLASS: dict[type, bool] = {}
 
 
 @dataclass(slots=True)
@@ -26,75 +37,264 @@ class _Node:
     owner_type: object = None
 
 
-class MemoryLedger:
-    def __init__(self):
+class _PyMemoryLedger:
+    def __init__(self, *, fallback=None):
         self.nodes = {}
         self.storages = {}
         self.total = self.tensor_bytes = self.cuda_bytes = 0
         self._class_dicts = {}
+        self._fallback_nodes = None if fallback is None else fallback.nodes
 
     def add(self, value):
-        identity = id(value)
-        node = self.nodes.get(identity)
-        if node is not None:
-            node.refs += 1
-            return identity
-        node = _Node(sys.getsizeof(value))
-        self.nodes[identity] = node
-        self.total += node.size
-        if isinstance(value, torch.Tensor):
-            storage = value.untyped_storage()
-            key = (str(value.device), storage.data_ptr(), storage.nbytes())
-            node.storage = key
-            refs = self.storages.get(key, 0)
-            self.storages[key] = refs+1
-            if not refs:
-                self.total += key[2]
-                self.tensor_bytes += key[2]
-                if value.device.type == 'cuda':
-                    self.cuda_bytes += key[2]
-        elif is_dataclass(value):
-            attributes = vars(value)
-            child = self.add(attributes)
-            node.children = (child,)
-            self.nodes[child].owner_type = type(value)
-            self._class_dicts.setdefault(type(value), {})[child] = weakref.ref(value)
-        elif isinstance(value, dict):
-            node.children = {k: (self.add(k), self.add(v)) for k, v in value.items()}
-        elif isinstance(value, (tuple, list, set)):
-            node.children = tuple(self.add(v) for v in value)
-        return identity
+        nodes = self.nodes
+        root_id = id(value)
+        root_node = nodes.get(root_id)
+        if root_node is not None:
+            root_node.refs += 1
+            return root_id
+        getsizeof = sys.getsizeof
+        atomic = _ATOMIC_TYPES
+        storages = self.storages
+        class_dicts = self._class_dicts
+        slotted_fields = _SLOTTED_FIELDS
+        has_dict_cls = _HAS_DICT_CLASS
+        is_dc_cls = _IS_DC_CLASS
+        Node = _Node
+        Tensor = torch.Tensor
+        total_delta = 0
+        tensor_delta = 0
+        cuda_delta = 0
+
+        stack = [value]
+        while stack:
+            cur = stack.pop()
+            cid = id(cur)
+            node = nodes.get(cid)
+            if node is not None:
+                node.refs += 1
+                continue
+            size = getsizeof(cur)
+            node = Node(size)
+            nodes[cid] = node
+            total_delta += size
+            t = type(cur)
+            if t in atomic:
+                continue
+            if t is tuple or t is list or t is set:
+                children = []
+                append_c = children.append
+                for v in cur:
+                    vid = id(v)
+                    vn = nodes.get(vid)
+                    if vn is not None:
+                        vn.refs += 1
+                    elif type(v) in atomic:
+                        vsz = getsizeof(v)
+                        nodes[vid] = Node(vsz)
+                        total_delta += vsz
+                    else:
+                        stack.append(v)
+                    append_c(vid)
+                node.children = children
+            elif t is dict or isinstance(cur, dict):
+                children_d = {}
+                for k, v in cur.items():
+                    kid = id(k)
+                    kn = nodes.get(kid)
+                    if kn is not None:
+                        kn.refs += 1
+                    elif type(k) in atomic:
+                        ksz = getsizeof(k)
+                        nodes[kid] = Node(ksz)
+                        total_delta += ksz
+                    else:
+                        stack.append(k)
+                    vid = id(v)
+                    vn = nodes.get(vid)
+                    if vn is not None:
+                        vn.refs += 1
+                    elif type(v) in atomic:
+                        vsz = getsizeof(v)
+                        nodes[vid] = Node(vsz)
+                        total_delta += vsz
+                    else:
+                        stack.append(v)
+                    children_d[k] = (kid, vid)
+                node.children = children_d
+            elif t is Tensor or isinstance(cur, Tensor):
+                fb = None if self._fallback_nodes is None else self._fallback_nodes.get(cid)
+                if fb is not None and fb.storage is not None:
+                    key = fb.storage
+                    dev = key[0]
+                    nbytes = key[2]
+                else:
+                    storage = cur.untyped_storage()
+                    dev = cur.device
+                    nbytes = storage.nbytes()
+                    key = (dev, storage.data_ptr(), nbytes)
+                node.storage = key
+                refs = storages.get(key, 0)
+                storages[key] = refs + 1
+                if not refs:
+                    total_delta += nbytes
+                    tensor_delta += nbytes
+                    if dev.type == 'cuda':
+                        cuda_delta += nbytes
+            else:
+                dc = is_dc_cls.get(t)
+                if dc is None:
+                    dc = is_dataclass(t)
+                    is_dc_cls[t] = dc
+                if dc:
+                    hd = has_dict_cls.get(t)
+                    if hd is None:
+                        hd = hasattr(cur, '__dict__')
+                        has_dict_cls[t] = hd
+                        if not hd:
+                            slotted_fields[t] = tuple(t.__dataclass_fields__)
+                    if hd:
+                        attributes = vars(cur)
+                        aid = id(attributes)
+                        node.children = (aid,)
+                        an = nodes.get(aid)
+                        if an is not None:
+                            an.refs += 1
+                        else:
+                            # Process attributes dict directly so owner_type is set immediately.
+                            asz = getsizeof(attributes)
+                            anode = Node(asz, owner_type=t)
+                            nodes[aid] = anode
+                            total_delta += asz
+                            class_dicts.setdefault(t, {})[aid] = weakref.ref(cur)
+                            children_d = {}
+                            for k, v in attributes.items():
+                                kid = id(k)
+                                kn = nodes.get(kid)
+                                if kn is not None:
+                                    kn.refs += 1
+                                elif type(k) in atomic:
+                                    ksz = getsizeof(k)
+                                    nodes[kid] = Node(ksz)
+                                    total_delta += ksz
+                                else:
+                                    stack.append(k)
+                                vid = id(v)
+                                vn = nodes.get(vid)
+                                if vn is not None:
+                                    vn.refs += 1
+                                elif type(v) in atomic:
+                                    vsz = getsizeof(v)
+                                    nodes[vid] = Node(vsz)
+                                    total_delta += vsz
+                                else:
+                                    stack.append(v)
+                                children_d[k] = (kid, vid)
+                            anode.children = children_d
+                    else:
+                        children = []
+                        append_c = children.append
+                        for name in slotted_fields[t]:
+                            v = getattr(cur, name)
+                            vid = id(v)
+                            vn = nodes.get(vid)
+                            if vn is not None:
+                                vn.refs += 1
+                            elif type(v) in atomic:
+                                vsz = getsizeof(v)
+                                nodes[vid] = Node(vsz)
+                                total_delta += vsz
+                            else:
+                                stack.append(v)
+                            append_c(vid)
+                        node.children = children
+                elif isinstance(cur, (tuple, list, set)):
+                    children = []
+                    append_c = children.append
+                    for v in cur:
+                        vid = id(v)
+                        vn = nodes.get(vid)
+                        if vn is not None:
+                            vn.refs += 1
+                        elif type(v) in atomic:
+                            vsz = getsizeof(v)
+                            nodes[vid] = Node(vsz)
+                            total_delta += vsz
+                        else:
+                            stack.append(v)
+                        append_c(vid)
+                    node.children = children
+
+        self.total += total_delta
+        self.tensor_bytes += tensor_delta
+        self.cuda_bytes += cuda_delta
+        return root_id
 
     def remove(self, identity):
-        node = self.nodes[identity]
-        node.refs -= 1
-        if node.refs:
+        nodes = self.nodes
+        root = nodes[identity]
+        refs = root.refs - 1
+        if refs:
+            root.refs = refs
             return
-        del self.nodes[identity]
-        self.total -= node.size
-        if node.storage is not None:
-            key = node.storage
-            refs = self.storages[key]-1
+        storages = self.storages
+        class_dicts = self._class_dicts
+        total_delta = 0
+        tensor_delta = 0
+        cuda_delta = 0
+        stack = [identity]
+        pop_stack = stack.pop
+        push_stack = stack.append
+        while stack:
+            cid = pop_stack()
+            node = nodes[cid]
+            refs = node.refs - 1
             if refs:
-                self.storages[key] = refs
-            else:
-                del self.storages[key]
-                self.total -= key[2]
-                self.tensor_bytes -= key[2]
-                if key[0].split(':')[0] == 'cuda':
-                    self.cuda_bytes -= key[2]
-        if node.owner_type is not None:
-            members = self._class_dicts[node.owner_type]
-            del members[identity]
-            if not members:
-                del self._class_dicts[node.owner_type]
-        if isinstance(node.children, dict):
-            for key, value in node.children.values():
-                self.remove(key)
-                self.remove(value)
-        else:
-            for child in node.children:
-                self.remove(child)
+                node.refs = refs
+                continue
+            del nodes[cid]
+            total_delta += node.size
+            key = node.storage
+            if key is not None:
+                srefs = storages[key] - 1
+                if srefs:
+                    storages[key] = srefs
+                else:
+                    del storages[key]
+                    nbytes = key[2]
+                    total_delta += nbytes
+                    tensor_delta += nbytes
+                    if key[0].type == 'cuda':
+                        cuda_delta += nbytes
+            owner_type = node.owner_type
+            if owner_type is not None:
+                members = class_dicts[owner_type]
+                del members[cid]
+                if not members:
+                    del class_dicts[owner_type]
+            children = node.children
+            if children:
+                if type(children) is dict:
+                    for k_id, v_id in children.values():
+                        kn = nodes[k_id]
+                        if kn.refs > 1:
+                            kn.refs -= 1
+                        else:
+                            push_stack(k_id)
+                        vn = nodes[v_id]
+                        if vn.refs > 1:
+                            vn.refs -= 1
+                        else:
+                            push_stack(v_id)
+                else:
+                    for ch_id in children:
+                        cn = nodes[ch_id]
+                        if cn.refs > 1:
+                            cn.refs -= 1
+                        else:
+                            push_stack(ch_id)
+        self.total -= total_delta
+        self.tensor_bytes -= tensor_delta
+        self.cuda_bytes -= cuda_delta
 
     def resize(self, value):
         node = self.nodes.get(id(value))
@@ -139,6 +339,21 @@ class MemoryLedger:
                             if instance is not None:
                                 self.resize(vars(instance))
                     break
+
+    def delta_bytes(self, other):
+        other_nodes = other.nodes
+        other_storages = other.storages
+        delta = 0
+        for nid, node in self.nodes.items():
+            if nid not in other_nodes:
+                delta += node.size
+        for key in self.storages:
+            if key not in other_storages:
+                delta += key[2]
+        return delta
+
+
+MemoryLedger = _FastMemoryLedger if _FastMemoryLedger is not None else _PyMemoryLedger
 
 
 _MISSING = object()

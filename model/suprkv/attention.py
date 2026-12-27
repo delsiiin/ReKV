@@ -11,6 +11,9 @@ from .encoding_attention import supported as encoding_attention_supported, atten
 from .encoding_attention import EncodingSegments
 
 
+_HAS_TRITON = importlib.util.find_spec('triton') is not None
+
+
 @dataclass
 class RotaryCache:
     """Post-RoPE keys with their actual rotation positions; values are unrotated."""
@@ -139,7 +142,7 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                           and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
                           and torch.version.cuda is not None and dim_head <= 256
                           and 0 < position_bias.inv_freq.numel()*2 <= dim_head
-                          and importlib.util.find_spec('triton') is not None
+                          and _HAS_TRITON
                           and not torch.is_grad_enabled())
             headwise_past, ids = past_key_value.snapshot.retrieve_layer(
                 past_key_value.layer, q, past_key_value.topk, past_key_value.profiler,
@@ -183,7 +186,7 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                 and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
                 and torch.version.cuda is not None and dim_head <= 256
                 and 0 < position_bias.inv_freq.numel()*2 <= dim_head
-                and importlib.util.find_spec('triton') is not None
+                and _HAS_TRITON
                 and not torch.is_grad_enabled()):
             packed_past, ids = past_key_value.snapshot.retrieve_layer(
                 past_key_value.layer, q, past_key_value.topk, past_key_value.profiler,
