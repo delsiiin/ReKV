@@ -673,7 +673,7 @@ class HeadwiseTests(unittest.TestCase):
             q = torch.randn(1, 4, 3, 16, device=device)
             qk = torch.randn(1, 2, 3, 16, device=device)
 
-            def check_sink_probs(probs, expected_qa_pos):
+            def check_sink_probs(probs, expected_qa_pos_by_head):
                 q_rot = rotate_at(q, torch.arange(3, device=device), rope)
                 qk_rot = rotate_at(qk, torch.arange(3, device=device), rope)
                 anchor = (64 + 1) // 2
@@ -682,7 +682,10 @@ class HeadwiseTests(unittest.TestCase):
                     for f in range(11)
                 ] + [raw_frames[11].mean(1)])
                 frame_rot = rotate_at(frame_reps, torch.full((12, 1), -anchor, device=device), rope)
-                sink_rot = rotate_at(sink_k, torch.tensor(-expected_qa_pos, device=device), rope)
+                sink_rot = torch.stack([
+                    rotate_at(sink_k[h], torch.tensor(-expected_qa_pos_by_head[h], device=device), rope)
+                    for h in range(2)
+                ])
                 ref_probs = []
                 for h in range(2):
                     keys_h = torch.cat([frame_rot[:, h], sink_rot[h], qk_rot[0, h]], dim=0)
@@ -694,34 +697,48 @@ class HeadwiseTests(unittest.TestCase):
                     ref_probs.append(scores_h.softmax(-1)[..., :11].mean((0, 1)))
                 torch.testing.assert_close(probs, torch.stack(ref_probs), rtol=1e-4, atol=1e-4)
 
-            # Tier 1 (in-window, max_pos=4096): qa_pos = 2 + 12*64 = 770 matches exact encoding end.
+            # Regime 1 (in-window, max_pos=4096): qa_pos = 2 + 12*64 = 770 matches exact encoding end.
             _, probs_t1, _ = snapshot.history_probabilities(
                 0, q, rope, question_key=qk, topk=4, max_position_embeddings=4096)
-            check_sink_probs(probs_t1, 770)
+            check_sink_probs(probs_t1, (770, 770))
 
-            # Tier 2 (overflow frame-slot compaction, max_pos=400, topk=4): 2 + 4*64 = 258 <= 400 - 10.
+            # Regime 2 (overflow frame-slot compaction, max_pos=400, topk=4): 2 + 4*64 = 258 <= 400 - 10.
             _, probs_t2, _ = snapshot.history_probabilities(
                 0, q, rope, question_key=qk, topk=4, max_position_embeddings=400, qa_reserved_tokens=10)
-            check_sink_probs(probs_t2, 258)
+            check_sink_probs(probs_t2, (258, 258))
 
-            # Tier 3 (extreme short window, max_pos=120, reserved=10): span-bounded qa_pos = 120 - 10 = 110.
+            # Regime 3 (extreme short window, max_pos=200, reserved=10 -> max_prefix=190):
+            # 2 + 4*64 = 258 > 190 -> _rope1d_layout returns (None, None) -> falls back to per-head
+            # surviving-token distances: head 0 = 2 + 64 + 3*16 = 114, head 1 = min(2 + 64 + 3*48, 190) = 190.
+            self.assertEqual(
+                snapshot._rope1d_layout(2, snapshot.frames, max_position_embeddings=200, reserved_tokens=10, max_frames=4),
+                (None, None),
+            )
             _, probs_t3, _ = snapshot.history_probabilities(
-                0, q, rope, question_key=qk, topk=4, max_position_embeddings=120, qa_reserved_tokens=10)
-            check_sink_probs(probs_t3, 110)
+                0, q, rope, question_key=qk, topk=4, max_position_embeddings=200, qa_reserved_tokens=10)
+            check_sink_probs(probs_t3, (114, 190))
 
-            # Verify QA retrieval preserves cross-head phase alignment even when Head 0 (16 tok/frame)
-            # and Head 1 (48 tok/frame) have completely different lengths and adaptive frame subsets.
-            for max_pos, reserved in ((4096, 10), (400, 10), (120, 10)):
+            # Verify Regime 1 (in-window) and Regime 2 (overflow where cross-head union can exceed max_pos
+            # while each head fits non-overlapping full frame slots; never overlapping or inverted!).
+            for max_pos, reserved, expect_shared_base in ((4096, 10, True), (460, 10, False)):
                 dense, ids = snapshot.retrieve_layer(
                     0, q, 4, position_bias=rope, adaptive_retrieval=True, question_key=qk,
                     max_position_embeddings=max_pos, qa_reserved_tokens=reserved)
-                # Both KV heads share the EXACT same qa_rope_base and recent-frame (frame 11) positions!
-                self.assertEqual(dense.heads[0].qa_rope_base, dense.heads[1].qa_rope_base)
-                self.assertLessEqual(dense.heads[0].qa_rope_base + reserved, max_pos)
-                self.assertEqual(dense.heads[0].positions[-64:].tolist(), dense.heads[1].positions[-64:].tolist())
-                # Intra-frame spacing is preserved exactly (step == 1 across all 64 tokens of recent frame).
-                recent_pos = dense.heads[0].positions[-64:]
-                self.assertEqual((recent_pos - recent_pos[0]).tolist(), list(range(64)))
+                for h_cache in dense.heads:
+                    self.assertIsNotNone(h_cache.qa_rope_base)
+                    self.assertLessEqual(h_cache.qa_rope_base + reserved, max_pos)
+                    # Strictly monotone increasing RoPE positions (ZERO overlap or time inversion).
+                    self.assertTrue(bool((h_cache.positions[1:] > h_cache.positions[:-1]).all()))
+                    # Recent frame keeps exact intra-frame spacing and identical relative distance to q across heads.
+                    recent_pos = h_cache.positions[-64:]
+                    self.assertEqual((recent_pos - recent_pos[0]).tolist(), list(range(64)))
+                    self.assertEqual((h_cache.qa_rope_base - recent_pos).tolist(), list(range(64, 0, -1)))
+                if expect_shared_base:
+                    self.assertEqual(dense.heads[0].qa_rope_base, dense.heads[1].qa_rope_base)
+                    self.assertEqual(dense.heads[0].positions[-64:].tolist(), dense.heads[1].positions[-64:].tolist())
+                else:
+                    # Mean per-head qa_rope_base matches history_probabilities' topk-frame scale (258)!
+                    self.assertEqual(sum(h.qa_rope_base for h in dense.heads) / 2, 258.0)
                 if device == 'cuda':
                     ragged, r_ids = snapshot.retrieve_layer(
                         0, q, 4, position_bias=rope, adaptive_retrieval=True, batched=True, question_key=qk,
@@ -739,6 +756,29 @@ class HeadwiseTests(unittest.TestCase):
                         torch.testing.assert_close(pk, dh.key, rtol=1e-4, atol=1e-4)
                         torch.testing.assert_close(pv, dh.value, rtol=0, atol=0)
                         self.assertEqual(ph.rope_base, dh.qa_rope_base)
+
+            # Verify Regime 3 (extreme short window max_pos=120): cleanly falls back to REBASE_MODE=0
+            # (strictly-monotone surviving-token compaction, qa_rope_base=None, zero frame overlap).
+            dense_fb, ids_fb = snapshot.retrieve_layer(
+                0, q, 4, position_bias=rope, adaptive_retrieval=True, question_key=qk,
+                max_position_embeddings=120, qa_reserved_tokens=10)
+            self.assertTrue(all(h.qa_rope_base is None for h in dense_fb.heads))
+            if device == 'cuda':
+                ragged_fb, _ = snapshot.retrieve_layer(
+                    0, q, 4, position_bias=rope, adaptive_retrieval=True, batched=True, question_key=qk,
+                    max_position_embeddings=120, qa_reserved_tokens=10)
+                packed_fb, _ = snapshot.retrieve_layer(
+                    0, q, 4, position_bias=rope, adaptive_retrieval=True, packed=True, question_key=qk,
+                    max_position_embeddings=120, qa_reserved_tokens=10)
+                self.assertIsNone(ragged_fb.host_rope_bases)
+                for h, (dh, ph) in enumerate(zip(dense_fb.heads, packed_fb.heads)):
+                    self.assertIsNone(ph.rope_base)
+                    start, n = ragged_fb.host_offsets[h], ragged_fb.host_lengths[h]
+                    expected_rebased = rotate_at(dh.key, torch.arange(n, device=device) - dh.positions, rope)
+                    torch.testing.assert_close(ragged_fb.key[start:start+n], expected_rebased[0, 0], rtol=1e-4, atol=1e-4)
+                    pk, pv, _ = ph.materialize()
+                    torch.testing.assert_close(pk, expected_rebased, rtol=1e-4, atol=1e-4)
+                    torch.testing.assert_close(pv, dh.value, rtol=0, atol=0)
 
     @torch.inference_mode()
     def test_1d_rope_prerope_representative_avoids_phase_cancellation_and_spatial_skew(self):

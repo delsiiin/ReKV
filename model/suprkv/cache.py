@@ -486,12 +486,15 @@ class CacheSnapshot:
         return [f for group in ordered for f in group], (parts[0] if len(parts) == 1 else torch.cat(parts))
 
     def _rope1d_layout(self, sink_length, frames, max_position_embeddings=None, reserved_tokens=0, *, max_frames=None):
-        """Preserve encoding-time 1D RoPE positions; compact with cross-head aligned frame slots on overflow.
+        """Preserve encoding-time 1D RoPE positions; compact with non-overlapping frame slots on overflow.
 
         Returns `(deltas_by_frame_id, qa_start)` where each surviving token `i` of frame `f`
         is placed at `f.rope_start + deltas[f.frame_id] + i` (so `delta == 0` keeps exact
-        encoding-time RoPE coordinates without re-rotation, preserving both cross-head
-        phase alignment and intra-frame/inter-frame spacing).
+        encoding-time RoPE coordinates without re-rotation, preserving intra-frame and
+        inter-frame spacing). When even non-overlapping full frame slots exceed
+        `max_position_embeddings - reserved_tokens`, returns `(None, None)` so callers
+        fall back to strictly-monotone surviving-token compaction (`REBASE_MODE=0`)
+        instead of overlapping adjacent frame intervals.
         """
         if not frames:
             return {}, sink_length
@@ -509,24 +512,7 @@ class CacheSnapshot:
                 deltas[f.frame_id] = cursor - f.rope_start
                 cursor += max(1, f.token_count)
             return deltas, cursor
-        # Extreme short-window fallback (e.g., 4k window with many selected frames):
-        # distribute cross-head shared frame starts within [sink_length, max_last_start]
-        # so every token sits strictly before qa_start <= max_position_embeddings - reserved_tokens.
-        last_tokens = max(1, eff[-1].token_count)
-        max_last_start = max(sink_length, max_position_embeddings - reserved_tokens - last_tokens)
-        deltas = {}
-        if len(eff) == 1:
-            deltas[eff[0].frame_id] = sink_length - eff[0].rope_start
-            qa_start = sink_length + last_tokens
-        else:
-            span = max_last_start - sink_length
-            denom = len(eff) - 1
-            qa_start = sink_length
-            for idx, f in enumerate(eff):
-                target_start = sink_length + (idx * span) // denom
-                deltas[f.frame_id] = target_start - f.rope_start
-                qa_start = max(qa_start, target_start + max(1, f.token_count))
-        return deltas, qa_start
+        return None, None
 
     def _mrope_layout(self, sink_length, frames, max_position_embeddings=None, reserved_tokens=0, *, max_frames=None):
         """Preserve original 3D M-RoPE positions; compact only the t-axis on overflow."""
@@ -659,12 +645,44 @@ class CacheSnapshot:
             if sink_k.shape[1]:
                 sk = sink_k.float()
                 if position_bias is not None and not is_mrope:
+                    sink_len = sink_k.shape[1]
+                    reserved = max(nq, qa_reserved_tokens)
                     _, qa_pos_1d = self._rope1d_layout(
-                        sink_k.shape[1], self.frames, max_position_embeddings,
-                        reserved_tokens=max(nq, qa_reserved_tokens),
+                        sink_len, self.frames, max_position_embeddings,
+                        reserved_tokens=reserved,
                         max_frames=topk,
                     )
-                    sk = rotate_at(sk, torch.tensor(-qa_pos_1d, dtype=torch.int64, device=device), position_bias)
+                    if qa_pos_1d is not None:
+                        shift = torch.tensor(-qa_pos_1d, dtype=torch.int64, device=device)
+                    else:
+                        # Extreme short-window fallback: QA compacts strictly by surviving
+                        # tokens per head (REBASE_MODE=0), so align sink_k to each head's
+                        # expected surviving-token prefix length bounded by max_pos - reserved.
+                        recent_count = frame_count - hist_count
+                        k_hist_budget = None if topk is None else max(0, topk - recent_count)
+                        max_prefix = (None if max_position_embeddings is None
+                                      else max(sink_len, max_position_embeddings - reserved))
+                        prefix_lengths = []
+                        for h in range(heads):
+                            recent_tok = sum(counts_by_frame[i][h] for i in range(hist_count, frame_count))
+                            nonempty_hist = [counts_by_frame[i][h] for i in range(hist_count)
+                                             if counts_by_frame[i][h] > 0]
+                            if k_hist_budget is None:
+                                hist_tok = sum(nonempty_hist)
+                            elif nonempty_hist and k_hist_budget > 0:
+                                k_eff = min(len(nonempty_hist), k_hist_budget)
+                                hist_tok = round(k_eff * (sum(nonempty_hist) / len(nonempty_hist)))
+                            else:
+                                hist_tok = 0
+                            prefix_h = sink_len + recent_tok + hist_tok
+                            if max_prefix is not None:
+                                prefix_h = min(prefix_h, max_prefix)
+                            prefix_lengths.append(prefix_h)
+                        if all(p == prefix_lengths[0] for p in prefix_lengths):
+                            shift = torch.tensor(-prefix_lengths[0], dtype=torch.int64, device=device)
+                        else:
+                            shift = torch.tensor([-p for p in prefix_lengths], dtype=torch.int64, device=device)[:, None]
+                    sk = rotate_at(sk, shift, position_bias)
                 key_parts.append(sk.transpose(1, 2))
             has_question = question_key is not None
             if has_question:
@@ -858,13 +876,41 @@ class CacheSnapshot:
                         mrope_deltas_by_head.append(deltas)
                         qa_bases_by_head.append(qa_start)
             elif position_bias is not None:
-                # 1D RoPE: compute one cross-head shared frame layout across `selected`
-                # so every KV head preserves encoding-time positions (or identical
-                # compacted frame slots on overflow) and shares the same qa_rope_base.
-                deltas, qa_start = self._rope1d_layout(
-                    sink_length, selected, max_position_embeddings, qa_reserved_tokens)
-                rope_deltas_by_head = [deltas] * num_heads
-                qa_bases_by_head = [qa_start] * num_heads
+                # 1D RoPE:
+                # - In-window: preserve exact encoding-time absolute positions (`delta=0`,
+                #   cross-head shared `qa_start = max(sink_length, max_end)`).
+                # - Overflow (non-adaptive): compact `selected` into non-overlapping frame slots.
+                # - Overflow (adaptive): compact each head's own `sequences[head]` into
+                #   non-overlapping frame slots so cross-head union never causes false overflow
+                #   and each head's `qa_start` stays on the same `topk`-frame scale as retrieval.
+                # - Extreme short window (full frame slots do not fit): leave `rope_deltas=None`
+                #   so all backends use strictly-monotone surviving-token compaction (`REBASE_MODE=0`)
+                #   with zero frame-interval overlap or time inversion.
+                if sequences is None:
+                    deltas, qa_start = self._rope1d_layout(
+                        sink_length, selected, max_position_embeddings, qa_reserved_tokens)
+                    if deltas is not None:
+                        rope_deltas_by_head = [deltas] * num_heads
+                        qa_bases_by_head = [qa_start] * num_heads
+                else:
+                    max_end = max((f.rope_start + max(1, f.token_count) for f in selected), default=sink_length)
+                    in_window = (
+                        max_position_embeddings is None
+                        or max(sink_length, max_end) + qa_reserved_tokens <= max_position_embeddings
+                    )
+                    if in_window:
+                        deltas = {f.frame_id: 0 for f in selected}
+                        qa_start = max(sink_length, max_end)
+                        rope_deltas_by_head = [deltas] * num_heads
+                        qa_bases_by_head = [qa_start] * num_heads
+                    else:
+                        head_layouts = [
+                            self._rope1d_layout(sink_length, seq, max_position_embeddings, qa_reserved_tokens)
+                            for seq in sequences
+                        ]
+                        if all(deltas is not None for deltas, _ in head_layouts):
+                            rope_deltas_by_head = [deltas for deltas, _ in head_layouts]
+                            qa_bases_by_head = [qa_start for _, qa_start in head_layouts]
             if batched:
                 if position_bias is None or packed:
                     raise ValueError('Batched dense retrieval requires RoPE and packed=False')

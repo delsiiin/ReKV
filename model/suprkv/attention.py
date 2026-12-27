@@ -206,6 +206,7 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
             if not retrieving:
                 next_base = None if packed_past.rope_base is None else packed_past.rope_base + packed_past.generated
                 past_key_value = RotaryCache(pk, pv, positions, qa_rope_base=next_base)
+        retrieved_dense = False
         if retrieving and packed_past is None and position_bias is not None and not is_mrope:
             pk, pv, ids, positions = past_key_value.snapshot.retrieve_layer(
                 past_key_value.layer, q, past_key_value.topk, past_key_value.profiler,
@@ -214,6 +215,7 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                 qa_reserved_tokens=past_key_value.qa_reserved_tokens,
                 head_activations=past_key_value.head_activations)
             past_key_value.hits.update(ids)
+            retrieved_dense = True
             selected_ids = set(ids)
             selected_frames = [f for f in past_key_value.snapshot.frames if f.frame_id in selected_ids]
             _, qa_base = past_key_value.snapshot._rope1d_layout(
@@ -222,7 +224,8 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                 past_key_value.max_position_embeddings,
                 past_key_value.qa_reserved_tokens,
             )
-            past_key_value = RotaryCache(pk, pv, positions, qa_rope_base=qa_base)
+            if qa_base is not None:
+                past_key_value = RotaryCache(pk, pv, positions, qa_rope_base=qa_base)
         if isinstance(past_key_value, RotaryCache) and past_key_value.qa_rope_base is not None:
             # Preserved/frame-aligned RoPE QA path (3D M-RoPE or 1D RoPE): cached keys
             # already carry their target rotations; QA text tokens rotate at qa_rope_base + arange(length).
@@ -244,7 +247,7 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
             updated = RotaryCache(keys, values, updated_positions, qa_rope_base=base + length)
             return attention_out(result), updated
         if retrieving:
-            if packed_past is None:
+            if packed_past is None and not retrieved_dense:
                 pk, pv, ids, positions = past_key_value.snapshot.retrieve_layer(
                     past_key_value.layer, q, past_key_value.topk, past_key_value.profiler,
                     position_bias=position_bias, with_rope_positions=True,
