@@ -320,8 +320,11 @@ def _r8_unpacked_batch(DESC, OUT, D: tl.constexpr, GROUP: tl.constexpr, DTYPE: t
 
     d = tl.arange(0, BD)
     d_mask = d < D
-    hk_sq_sum = tl.zeros((BD,), dtype=tl.float32)
-    hv_sq_sum = 0.0
+    # Shift K by token-0 reference per channel so large constant DC biases cancel before squaring.
+    k_ref = tl.load(kp + d, d_mask & (n > 0), 0.0).to(tl.float32)
+    dk_sum = tl.zeros((BD,), dtype=tl.float32)
+    dk_sq_sum = tl.zeros((BD,), dtype=tl.float32)
+    hv_var_sum = 0.0
     ks_sq_sum = 0.0
     vs_sq_sum = 0.0
 
@@ -341,8 +344,13 @@ def _r8_unpacked_batch(DESC, OUT, D: tl.constexpr, GROUP: tl.constexpr, DTYPE: t
 
             k_max = tl.maximum(k_max, tl.max(tl.where(mask, hk, -float('inf')), axis=0))
             k_min = tl.minimum(k_min, tl.min(tl.where(mask, hk, float('inf')), axis=0))
-            hk_sq_sum += tl.sum(hk * hk, axis=0)
-            hv_sq_sum += tl.sum(tl.sum(hv * hv, axis=1), axis=0)
+            dk = tl.where(mask, hk - k_ref[None, :], 0.0)
+            dk_sum += tl.sum(dk, axis=0)
+            dk_sq_sum += tl.sum(dk * dk, axis=0)
+
+            v_mean = tl.sum(hv, axis=1) / D
+            dv = tl.where(mask, hv - v_mean[:, None], 0.0)
+            hv_var_sum += tl.sum(tl.sum(dv * dv, axis=1), axis=0)
 
             if GROUP >= D:
                 v_max = tl.max(tl.where(mask, hv, -float('inf')), axis=1)
@@ -365,10 +373,23 @@ def _r8_unpacked_batch(DESC, OUT, D: tl.constexpr, GROUP: tl.constexpr, DTYPE: t
     denom = tl.maximum(nf * D, 1.0)
     ks_sq = ks_sq_sum / denom
     vs_sq = vs_sq_sum / nf if GROUP >= D else vs_sq_sum / denom
-    rms = tl.sqrt(0.5 * (tl.sum(hk_sq_sum, axis=0) / denom + hv_sq_sum / denom))
-    d8 = 257.0 * tl.sqrt(0.5 * (ks_sq + vs_sq))
+
+    dk_mean = dk_sum / nf
+    k_var_ch = tl.maximum(dk_sq_sum / nf - dk_mean * dk_mean, 0.0)
+    sigma_k = tl.sqrt(tl.sum(tl.where(d_mask, k_var_ch, 0.0), axis=0) / D)
+    sigma_v = tl.sqrt(tl.maximum(hv_var_sum / denom, 0.0))
+
+    d8_k = 257.0 * tl.sqrt(ks_sq)
+    d8_v = 257.0 * tl.sqrt(vs_sq)
     sqrt12 = 3.4641016151377544
-    r8 = tl.where((rms < 1e-6) & (d8 <= 1e-7), DEFAULT_R8, d8 / (sqrt12 * tl.maximum(rms, 1e-12)))
+    k_deg = (sigma_k < 1e-6) & (d8_k <= 1e-7)
+    v_deg = (sigma_v < 1e-6) & (d8_v <= 1e-7)
+    r8_k = tl.where(k_deg, 0.0, d8_k / (sqrt12 * tl.maximum(sigma_k, 1e-12)))
+    r8_v = tl.where(v_deg, 0.0, d8_v / (sqrt12 * tl.maximum(sigma_v, 1e-12)))
+    r8 = tl.where(
+        k_deg & v_deg, DEFAULT_R8,
+        tl.where(k_deg, r8_v, tl.where(v_deg, r8_k, tl.sqrt(0.5 * (r8_k * r8_k + r8_v * r8_v)))),
+    )
     is_fin = (r8 == r8) & (tl.abs(r8) != float('inf'))
     r8 = tl.where(is_fin, tl.minimum(tl.maximum(r8, 1e-6), 10.0), DEFAULT_R8)
     tl.store(OUT + out_idx, r8)
@@ -405,41 +426,91 @@ def _r8_packed_batch(DESC, OUT, FACTOR: tl.constexpr, LEVELS: tl.constexpr,
 
     kg = tl.maximum(tl.cdiv(n_tok, group_size), 1)
     vg = tl.maximum(tl.cdiv(dim, group_size), 1)
-    ks_sum = 0.0
-    km_sum = 0.0
     half_lev = 0.5 * LEVELS
-    for start in range(0, nk, BLOCK):
-        i = start + tl.arange(0, BLOCK)
-        m = i < nk
-        ks = tl.load(ks_p + i, m, 0.0)
-        ko = tl.load(ko_p + i, m, 0.0)
-        km = ks * half_lev - ko
-        wk = tl.maximum(tl.minimum(group_size, n_tok - (i % kg) * group_size), 0).to(tl.float32)
-        ks_sum += tl.sum(tl.where(m, wk * ks * ks, 0.0), axis=0)
-        km_sum += tl.sum(tl.where(m, wk * km * km, 0.0), axis=0)
+    n_tok_f = tl.maximum(n_tok.to(tl.float32), 1.0)
+    dim_f = tl.maximum(dim.to(tl.float32), 1.0)
 
+    # K: [dim, kg] grouped along tokens; remove per-channel mean midpoint across token groups.
+    ks_sum = 0.0
+    km_var_sum = 0.0
+    for c_start in range(0, dim, BLOCK):
+        c = c_start + tl.arange(0, BLOCK)
+        cm = c < dim
+        if kg == 1:
+            idx = c
+            m = cm & (idx < nk)
+            ks = tl.load(ks_p + idx, m, 0.0)
+            ks_sum += n_tok_f * tl.sum(tl.where(m, ks * ks, 0.0), axis=0)
+        else:
+            c_m_sum = tl.zeros((BLOCK,), dtype=tl.float32)
+            for g in range(0, kg):
+                idx = c * kg + g
+                m = cm & (idx < nk)
+                ks = tl.load(ks_p + idx, m, 0.0)
+                ko = tl.load(ko_p + idx, m, 0.0)
+                wk = tl.maximum(tl.minimum(group_size, n_tok - g * group_size), 0).to(tl.float32)
+                ks_sum += wk * tl.sum(tl.where(m, ks * ks, 0.0), axis=0)
+                km = ks * half_lev - ko
+                c_m_sum += tl.where(m, wk * km, 0.0)
+            c_mean = c_m_sum / n_tok_f
+            for g in range(0, kg):
+                idx = c * kg + g
+                m = cm & (idx < nk)
+                ks = tl.load(ks_p + idx, m, 0.0)
+                ko = tl.load(ko_p + idx, m, 0.0)
+                wk = tl.maximum(tl.minimum(group_size, n_tok - g * group_size), 0).to(tl.float32)
+                dm = (ks * half_lev - ko) - c_mean
+                km_var_sum += wk * tl.sum(tl.where(m, dm * dm, 0.0), axis=0)
+
+    # V: [n_tok, vg] grouped along channels; remove per-token mean midpoint across channel groups.
     vs_sum = 0.0
-    vm_sum = 0.0
-    for start in range(0, nv, BLOCK):
-        i = start + tl.arange(0, BLOCK)
-        m = i < nv
-        vs = tl.load(vs_p + i, m, 0.0)
-        vo = tl.load(vo_p + i, m, 0.0)
-        vm = vs * half_lev - vo
-        wv = tl.maximum(tl.minimum(group_size, dim - (i % vg) * group_size), 0).to(tl.float32)
-        vs_sum += tl.sum(tl.where(m, wv * vs * vs, 0.0), axis=0)
-        vm_sum += tl.sum(tl.where(m, wv * vm * vm, 0.0), axis=0)
+    vm_var_sum = 0.0
+    for t_start in range(0, n_tok, BLOCK):
+        t = t_start + tl.arange(0, BLOCK)
+        tm = t < n_tok
+        if vg == 1:
+            idx = t
+            m = tm & (idx < nv)
+            vs = tl.load(vs_p + idx, m, 0.0)
+            vs_sum += dim_f * tl.sum(tl.where(m, vs * vs, 0.0), axis=0)
+        else:
+            t_m_sum = tl.zeros((BLOCK,), dtype=tl.float32)
+            for g in range(0, vg):
+                idx = t * vg + g
+                m = tm & (idx < nv)
+                vs = tl.load(vs_p + idx, m, 0.0)
+                vo = tl.load(vo_p + idx, m, 0.0)
+                wv = tl.maximum(tl.minimum(group_size, dim - g * group_size), 0).to(tl.float32)
+                vs_sum += wv * tl.sum(tl.where(m, vs * vs, 0.0), axis=0)
+                vm = vs * half_lev - vo
+                t_m_sum += tl.where(m, wv * vm, 0.0)
+            t_mean = t_m_sum / dim_f
+            for g in range(0, vg):
+                idx = t * vg + g
+                m = tm & (idx < nv)
+                vs = tl.load(vs_p + idx, m, 0.0)
+                vo = tl.load(vo_p + idx, m, 0.0)
+                wv = tl.maximum(tl.minimum(group_size, dim - g * group_size), 0).to(tl.float32)
+                dm = (vs * half_lev - vo) - t_mean
+                vm_var_sum += wv * tl.sum(tl.where(m, dm * dm, 0.0), axis=0)
 
-    denom = tl.maximum((n_tok * dim).to(tl.float32), 1.0)
+    denom = tl.maximum(n_tok_f * dim_f, 1.0)
     ks_sq = ks_sum / denom
-    km_sq = km_sum / denom
     vs_sq = vs_sum / denom
-    vm_sq = vm_sum / denom
-    d8 = tl.sqrt(0.5 * (ks_sq + vs_sq)) / FACTOR
     lev_sq_12 = (LEVELS * LEVELS) / 12.0
-    rms = tl.sqrt(0.5 * ((km_sq + lev_sq_12 * ks_sq) + (vm_sq + lev_sq_12 * vs_sq)))
+    sigma_k = tl.sqrt(tl.maximum(km_var_sum / denom + lev_sq_12 * ks_sq, 0.0))
+    sigma_v = tl.sqrt(tl.maximum(vm_var_sum / denom + lev_sq_12 * vs_sq, 0.0))
+    d8_k = tl.sqrt(ks_sq) / FACTOR
+    d8_v = tl.sqrt(vs_sq) / FACTOR
     sqrt12 = 3.4641016151377544
-    r8 = tl.where((rms < 1e-6) & (d8 <= 1e-7), DEFAULT_R8, d8 / (sqrt12 * tl.maximum(rms, 1e-12)))
+    k_deg = (sigma_k < 1e-6) & (d8_k <= 1e-7)
+    v_deg = (sigma_v < 1e-6) & (d8_v <= 1e-7)
+    r8_k = tl.where(k_deg, 0.0, d8_k / (sqrt12 * tl.maximum(sigma_k, 1e-12)))
+    r8_v = tl.where(v_deg, 0.0, d8_v / (sqrt12 * tl.maximum(sigma_v, 1e-12)))
+    r8 = tl.where(
+        k_deg & v_deg, DEFAULT_R8,
+        tl.where(k_deg, r8_v, tl.where(v_deg, r8_k, tl.sqrt(0.5 * (r8_k * r8_k + r8_v * r8_v)))),
+    )
     is_fin = (r8 == r8) & (tl.abs(r8) != float('inf'))
     r8 = tl.where(is_fin, tl.minimum(tl.maximum(r8, 1e-6), 10.0), DEFAULT_R8)
     tl.store(OUT + out_idx, r8)

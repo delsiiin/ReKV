@@ -1047,10 +1047,13 @@ class DynamicPyramidTests(unittest.TestCase):
                 row = table.fid_to_row[0]
                 for h in range(2):
                     ks, vs = _unpacked_grouped_spans(hk[h], hv[h], 8, is_compact=True, sqrt_weight=True)
-                    d8 = 257.0 * math.sqrt(0.5 * (float(ks.square().sum()) / hk[h].numel()
-                                                  + float(vs.square().sum()) / hv[h].numel()))
-                    rms = math.sqrt(0.5 * (float(hk[h].square().mean()) + float(hv[h].square().mean())))
-                    expected_r8 = max(1e-6, min(10.0, d8 / (math.sqrt(12.0) * max(rms, 1e-12))))
+                    d8_k = 257.0 * math.sqrt(float(ks.square().sum()) / hk[h].numel())
+                    d8_v = 257.0 * math.sqrt(float(vs.square().sum()) / hv[h].numel())
+                    sigma_k = math.sqrt(float((hk[h] - hk[h].mean(dim=0, keepdim=True)).square().mean()))
+                    sigma_v = math.sqrt(float((hv[h] - hv[h].mean(dim=-1, keepdim=True)).square().mean()))
+                    r8_k = d8_k / (math.sqrt(12.0) * max(sigma_k, 1e-12))
+                    r8_v = d8_v / (math.sqrt(12.0) * max(sigma_v, 1e-12))
+                    expected_r8 = max(1e-6, min(10.0, math.sqrt(0.5 * (r8_k * r8_k + r8_v * r8_v))))
                     self.assertAlmostEqual(float(table.r8[row, 0, h]), expected_r8, places=5)
                 r8_g8 = float(table.r8[row, 0, 0])
                 # Changing group_size to 32 (ungrouped) must invalidate and recompute a strictly larger r8.
@@ -1259,6 +1262,108 @@ class DynamicPyramidTests(unittest.TestCase):
             f_exp1._lowering_heap_item(f_exp1.frames[0], 16)[0],
             f_exp2._lowering_heap_item(f_exp2.frames[0], 16)[0] * 5.0,
         )
+
+    def test_r8_dc_bias_invariance_and_kv_scale_decoupling(self):
+        """Centered per-axis sigma + K/V decoupling prevents large K bias or ||K||>>||V|| from masking sensitivity."""
+        from model.suprkv.quantization import CompactPackedKV
+        devices = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
+        torch.manual_seed(808)
+        dim = 128
+        n_tok = 32
+        base_k_cpu = torch.randn(n_tok, dim, dtype=torch.float32) * 0.5
+        base_v_cpu = torch.randn(n_tok, dim, dtype=torch.float32) * 0.1
+        bias_cpu = torch.linspace(80.0, 120.0, dim, dtype=torch.float32).unsqueeze(0)
+        r8_by_device = {}
+        packed_by_device = {}
+        for device in devices:
+            with self.subTest(device=device):
+                sink = [(torch.zeros(2, 2, dim, device=device, dtype=torch.float32),
+                         torch.zeros(2, 2, dim, device=device, dtype=torch.float32))]
+                base_k = base_k_cpu.to(device)
+                base_v = base_v_cpu.to(device)
+                bias = bias_cpu.to(device)
+                # Head 0: clean zero-mean K/V; Head 1: identical K + massive +100 per-channel DC bias (like Qwen2 L0).
+                k_pair = torch.stack([base_k, base_k + bias])
+                v_pair = torch.stack([base_v, base_v])
+                cache = StreamingKVCache(sink, 10**9, n_tok, recent_frames=1, group_size=16,
+                                         dtype=torch.float32, compression_granularity='head')
+                cache.append_frame(0.0, [(k_pair, v_pair)], score_keys=[k_pair])
+                cache.append_frame(1.0, [(k_pair.clone(), v_pair.clone())], score_keys=[k_pair])
+                cache.frames[0] = replace(cache.frames[0], layers=(cache.frames[0].layers[0].to_compact_full(),), closed=True)
+                cache.frames[1] = replace(cache.frames[1], closed=True)
+                table = cache._head_table
+                table.sync_r8(cache.frames, [0], group_size=16)
+                row = table.fid_to_row[0]
+                r8_nobias = float(table.r8[row, 0, 0])
+                r8_withbias = float(table.r8[row, 0, 1])
+                self.assertAlmostEqual(r8_nobias, r8_withbias, places=4)
+                r8_by_device[device] = r8_nobias
+                # Also verify packed path stays DC-bias invariant and matches CPU/CUDA.
+                e0 = cache.frames[0].layers[0]
+                pk = CompactPackedKV.quantize(e0.high_k, e0.high_offsets, 16, axis='channel', bits=8)
+                pv = CompactPackedKV.quantize(e0.high_v, e0.high_offsets, 16, axis='token', bits=8)
+                cache.frames[0] = replace(cache.frames[0], layers=(replace(e0, high_k=pk, high_v=pv, bits=8),), closed=True)
+                table.sync_r8(cache.frames, [0], group_size=16)
+                self.assertAlmostEqual(float(table.r8[row, 0, 0]), float(table.r8[row, 0, 1]), places=4)
+                packed_by_device[device] = float(table.r8[row, 0, 0])
+
+                # Decoupling check: ||K|| = 50 * ||V|| must NOT hide a strong V outlier in Head 1.
+                k_huge = torch.stack([base_k * 50.0, base_k * 50.0])
+                v_out = base_v.clone()
+                v_out[:, 0] = 6.0
+                v_cmp = torch.stack([base_v, v_out])
+                cache2 = StreamingKVCache(sink, 10**9, n_tok, recent_frames=1, group_size=128,
+                                          dtype=torch.float32, compression_granularity='head')
+                cache2.append_frame(0.0, [(k_huge, v_cmp)], score_keys=[k_huge])
+                cache2.append_frame(1.0, [(k_huge.clone(), v_cmp.clone())], score_keys=[k_huge])
+                cache2.frames[0] = replace(cache2.frames[0], layers=(cache2.frames[0].layers[0].to_compact_full(),), closed=True)
+                cache2.frames[1] = replace(cache2.frames[1], closed=True)
+                t2 = cache2._head_table
+                t2.sync_r8(cache2.frames, [0], group_size=128)
+                r2 = t2.fid_to_row[0]
+                self.assertGreater(float(t2.r8[r2, 0, 1]), float(t2.r8[r2, 0, 0]) * 1.4)
+        if 'cpu' in r8_by_device and 'cuda:0' in r8_by_device:
+            self.assertAlmostEqual(r8_by_device['cpu'], r8_by_device['cuda:0'], places=5)
+            self.assertAlmostEqual(packed_by_device['cpu'], packed_by_device['cuda:0'], places=5)
+
+    def test_qa_prob_alive_frame_lift_normalization_and_cap(self):
+        """Scheduling qa_prob records F_alive * p (capped at _QA_LIFT_CAP) while history_probabilities stays raw."""
+        from model.rekv.attention.rope import RotaryEmbeddingESM
+        from model.suprkv.cache import _QA_LIFT_CAP
+        devices = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                torch.manual_seed(909)
+                rope = RotaryEmbeddingESM(16).to(device)
+                sink = [(torch.zeros(2, 2, 32, device=device), torch.zeros(2, 2, 32, device=device))]
+                cache = StreamingKVCache(sink, 10**9, 16, recent_frames=1, group_size=16,
+                                         dtype=torch.float32, compression_granularity='head', position_bias=rope)
+                # 25 historical frames (0..24) + 1 recent frame (25); Frame 1 strongly matches q.
+                for f in range(26):
+                    kv = torch.zeros(2, 16, 32, device=device)
+                    kv[:, :, 16:] = 3.0 if f == 1 else -3.0
+                    cache.append_frame(float(f), [(kv, kv)], score_keys=[kv], rope_start=2 + 16 * f)
+                cache.close_segment([torch.ones(2, 4, 32, device=device)])
+                # Evict head 0 on frames 2..21 (leaving 5 alive frames on head 0 vs 25 alive frames on head 1).
+                for f in range(2, 22):
+                    e = cache.frames[f].layers[0].drop_low().drop_heads({0})
+                    cache.frames[f] = replace(cache.frames[f], layers=(e,))
+                snap = cache.acquire_snapshot(0)
+                q = torch.zeros(1, 4, 2, 32, device=device)
+                q[:, :, :, 16:] = 1.0
+                avail, raw_probs, _ = snap.history_probabilities(0, q, rope)
+                # Raw history_probabilities remain true softmax probabilities <= 1.
+                self.assertLessEqual(float(raw_probs.sum(dim=-1).max()), 1.0 + 1e-5)
+                idx1 = [f.frame_id for f in avail].index(1)
+                p_h0 = float(raw_probs[0, idx1])
+                p_h1 = float(raw_probs[1, idx1])
+                cache.record_activation(0, {1, 25}, head_activations={0: ((1,), (1,))})
+                cache.release_snapshot(0)
+                row1 = cache._head_table.fid_to_row[1]
+                # Head 0 has 5 alive frames (5 * p_h0 <= 5 < _QA_LIFT_CAP); Head 1 has 25 alive frames (capped at _QA_LIFT_CAP).
+                self.assertAlmostEqual(float(cache._head_table.qa_prob[row1, 0, 0]), min(_QA_LIFT_CAP, 5.0 * p_h0), places=4)
+                self.assertAlmostEqual(float(cache._head_table.qa_prob[row1, 0, 1]), min(_QA_LIFT_CAP, 25.0 * p_h1), places=4)
+                self.assertAlmostEqual(float(cache._head_table.qa_prob[row1, 0, 1]), _QA_LIFT_CAP, places=4)
 
 
 if __name__ == '__main__':

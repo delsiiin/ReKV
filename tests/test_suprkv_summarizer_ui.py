@@ -78,7 +78,9 @@ assert($('compressionSummarizerPath').disabled && !$('compressionSummarizerPath'
 
 for (const name of ['stopCachePlayback', 'prepareCompressionQuestions', 'renderCompressionAnswer',
   'renderRetrievalHits', 'prepareCompressionFrameStates', 'renderCompressionCostChart',
-  'renderCompressionMemoryChart', 'renderCompressionFrameStates']) globalThis[name] = () => {};
+  'renderCompressionMemoryChart', 'renderCompressionFrameStates', 'renderHeadBudget',
+  'renderHeadRateDiagnostics', 'populateHeadSelector']) globalThis[name] = () => {};
+globalThis.formatHeadBits = () => '';
 globalThis.cachePlayback = {rowSignatures: new Map()};
 for (const name of ['fmt', 'mib', 'pct', 'millis', 'deltaMs']) globalThis[name] = x => String(x);
 globalThis.metricCard = () => ({});

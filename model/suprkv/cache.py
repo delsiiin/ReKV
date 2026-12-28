@@ -25,6 +25,7 @@ _DISTORTION_EXPONENT = 1.25
 _NOVELTY_CLAMP = 4.0
 _NOVELTY_POWER = 1.0
 _QA_DECAY = 0.9
+_QA_LIFT_CAP = 16.0
 _HAS_TRITON = importlib.util.find_spec('triton') is not None
 
 
@@ -84,22 +85,60 @@ def _unpacked_grouped_spans(hk, hv, group_size, *, is_compact=True, sqrt_weight=
     return k_span, v_span
 
 
-def _weight_packed_params(scale, offset, length, group_size):
-    """Weight packed per-group (scale, offset) by sqrt(valid_group_len) when a short tail group exists."""
+def _packed_centered_weighted(scale, offset, length, group_size, levels):
+    """Return element-weighted `(scale_w, mid_centered_w, denom)` removing per-row DC bias."""
+    if scale.numel() == 0 or length <= 0:
+        z = scale.new_zeros((1,))
+        return z, z, 1
     num_groups = (length + group_size - 1) // group_size
-    if num_groups <= 1 or length % group_size == 0 or scale.numel() == 0:
-        return scale, offset, max(scale.numel(), 1)
+    if num_groups <= 1:
+        # Single group per row: between-group midpoint variance along the grouped axis is identically zero.
+        return scale.reshape(-1), scale.new_zeros((1,)), max(scale.numel(), 1)
     rem = length - (num_groups - 1) * group_size
     rows = scale.numel() // num_groups
-    w = torch.full((num_groups,), math.sqrt(group_size), dtype=torch.float32, device=scale.device)
-    w[-1] = math.sqrt(rem)
-    if scale.ndim == 1:
-        s_w = (scale.view(rows, num_groups) * w).reshape(-1)
-        o_w = (offset.view(rows, num_groups) * w).reshape(-1)
+    s2 = scale.reshape(rows, num_groups)
+    o2 = offset.reshape(rows, num_groups)
+    w = torch.full((num_groups,), float(group_size), dtype=torch.float32, device=scale.device)
+    w[-1] = float(rem)
+    sw = w.sqrt()
+    mid = s2 * (0.5 * levels) - o2
+    mid_mean = (mid * w).sum(dim=-1, keepdim=True) / float(length)
+    dm_w = ((mid - mid_mean) * sw).reshape(-1)
+    s_w = (s2 * sw).reshape(-1)
+    return s_w, dm_w, max(rows * length, 1)
+
+
+def _combine_decoupled_r8_tensor(d8_k, sigma_k, d8_v, sigma_v):
+    """Combine decoupled K and V centered relative 8-bit quantization noise ratios."""
+    sqrt12 = math.sqrt(12.0)
+    k_deg = (sigma_k < 1e-6) & (d8_k <= 1e-7)
+    v_deg = (sigma_v < 1e-6) & (d8_v <= 1e-7)
+    r8_k = torch.where(k_deg, torch.zeros_like(d8_k), d8_k / (sqrt12 * sigma_k.clamp(min=1e-12)))
+    r8_v = torch.where(v_deg, torch.zeros_like(d8_v), d8_v / (sqrt12 * sigma_v.clamp(min=1e-12)))
+    r8_vec = torch.where(
+        k_deg & v_deg,
+        torch.full_like(d8_k, _DEFAULT_R8),
+        torch.where(k_deg, r8_v, torch.where(v_deg, r8_k, torch.sqrt(0.5 * (r8_k.square() + r8_v.square())))),
+    )
+    return torch.where(torch.isfinite(r8_vec), r8_vec.clamp(1e-6, 10.0), torch.full_like(r8_vec, _DEFAULT_R8))
+
+
+def _combine_decoupled_r8_scalar(d8_k, sigma_k, d8_v, sigma_v):
+    """Scalar counterpart of `_combine_decoupled_r8_tensor`."""
+    sqrt12 = math.sqrt(12.0)
+    k_deg = sigma_k < 1e-6 and d8_k <= 1e-7
+    v_deg = sigma_v < 1e-6 and d8_v <= 1e-7
+    if k_deg and v_deg:
+        return _DEFAULT_R8
+    r8_k = 0.0 if k_deg else d8_k / (sqrt12 * max(sigma_k, 1e-12))
+    r8_v = 0.0 if v_deg else d8_v / (sqrt12 * max(sigma_v, 1e-12))
+    if k_deg:
+        val = r8_v
+    elif v_deg:
+        val = r8_k
     else:
-        s_w = scale * w
-        o_w = offset * w
-    return s_w, o_w, max(rows * length, 1)
+        val = math.sqrt(0.5 * (r8_k * r8_k + r8_v * r8_v))
+    return min(10.0, max(1e-6, val)) if math.isfinite(val) else _DEFAULT_R8
 
 
 def _head_kv_bytes_for_bits(n, dim, bits, itemsize, group_size):
@@ -397,31 +436,28 @@ class _HeadRateTable:
         groups: dict[int, list] = {}
         for item in packed_slots:
             groups.setdefault(item[3].bits, []).append(item)
-        sqrt12 = math.sqrt(12.0)
         for bits, items in groups.items():
             factor = {8: 1.0, 4: 17.0, 2: 85.0}.get(bits, 1.0 / 257.0)
             levels = float((1 << bits) - 1)
-            ks_list, ko_list, vs_list, vo_list = [], [], [], []
+            ks_list, km_list, vs_list, vm_list = [], [], [], []
             nk_list, nv_list, rows, ls, hs = [], [], [], [], []
             for row, l_idx, h, kp, vp in items:
                 ks = kp.scale if kp.scale.dtype == torch.float32 else kp.scale.float()
                 ko = kp.offset if kp.offset.dtype == torch.float32 else kp.offset.float()
                 vs = vp.scale if vp.scale.dtype == torch.float32 else vp.scale.float()
                 vo = vp.offset if vp.offset.dtype == torch.float32 else vp.offset.float()
-                ks, ko, nk_denom = _weight_packed_params(ks, ko, kp.shape[1], kp.group_size)
-                vs, vo, nv_denom = _weight_packed_params(vs, vo, vp.shape[2], vp.group_size)
-                ks_list.append(ks)
-                ko_list.append(ko)
-                vs_list.append(vs)
-                vo_list.append(vo)
+                ks_w, km_w, nk_denom = _packed_centered_weighted(ks, ko, kp.shape[1], kp.group_size, levels)
+                vs_w, vm_w, nv_denom = _packed_centered_weighted(vs, vo, vp.shape[2], vp.group_size, levels)
+                ks_list.append(ks_w)
+                km_list.append(km_w)
+                vs_list.append(vs_w)
+                vm_list.append(vm_w)
                 nk_list.append(nk_denom)
                 nv_list.append(nv_denom)
                 rows.append(row)
                 ls.append(l_idx)
                 hs.append(h)
-            k_mid = torch._foreach_sub(torch._foreach_mul(ks_list, 0.5 * levels), ko_list)
-            v_mid = torch._foreach_sub(torch._foreach_mul(vs_list, 0.5 * levels), vo_list)
-            norms = torch.stack(torch._foreach_norm((*ks_list, *vs_list, *k_mid, *v_mid)))
+            norms = torch.stack(torch._foreach_norm((*ks_list, *vs_list, *km_list, *vm_list)))
             m = len(items)
             nk_t = torch.tensor(nk_list, dtype=torch.float32, device=dev)
             nv_t = torch.tensor(nv_list, dtype=torch.float32, device=dev)
@@ -429,16 +465,12 @@ class _HeadRateTable:
             vs_sq = norms[m:2 * m].square() / nv_t
             km_sq = norms[2 * m:3 * m].square() / nk_t
             vm_sq = norms[3 * m:4 * m].square() / nv_t
-            d8 = torch.sqrt(0.5 * (ks_sq + vs_sq)) / factor
             lev_sq_12 = (levels * levels) / 12.0
-            rms = torch.sqrt(0.5 * ((km_sq + lev_sq_12 * ks_sq) + (vm_sq + lev_sq_12 * vs_sq)))
-            r8_vec = torch.where(
-                (rms < 1e-6) & (d8 <= 1e-7),
-                torch.full_like(d8, _DEFAULT_R8),
-                d8 / (sqrt12 * rms.clamp(min=1e-12)),
-            )
-            r8_vec = torch.where(torch.isfinite(r8_vec), r8_vec.clamp(1e-6, 10.0),
-                                 torch.full_like(r8_vec, _DEFAULT_R8))
+            d8_k = torch.sqrt(ks_sq) / factor
+            d8_v = torch.sqrt(vs_sq) / factor
+            sigma_k = torch.sqrt((km_sq + lev_sq_12 * ks_sq).clamp(min=0.0))
+            sigma_v = torch.sqrt((vm_sq + lev_sq_12 * vs_sq).clamp(min=0.0))
+            r8_vec = _combine_decoupled_r8_tensor(d8_k, sigma_k, d8_v, sigma_v)
             idx_r = torch.tensor(rows, dtype=torch.long, device=dev)
             idx_l = torch.tensor(ls, dtype=torch.long, device=dev)
             idx_h = torch.tensor(hs, dtype=torch.long, device=dev)
@@ -543,7 +575,6 @@ class _HeadRateTable:
                 compute_r8_unpacked_many(descs, r8_flat, dim, dt, _DEFAULT_R8, grp_size)
         if unpacked_slots:
             dev = self.device
-            sqrt12 = math.sqrt(12.0)
             # Chunk by row (frame) so first-event multi-frame sync_r8 never spikes temporary CUDA memory.
             by_row: dict[int, list] = {}
             for item in unpacked_slots:
@@ -571,20 +602,23 @@ class _HeadRateTable:
                     vs_sq_sum.index_add_(0, slot_ids, v_tok_span.square())
                     counts_f = counts_t.float().clamp(min=1.0)
                     vs_sq = vs_sq_sum / counts_f
-                    hk_sq_sum = torch.zeros(u, dtype=torch.float32, device=dev)
-                    hv_sq_sum = torch.zeros(u, dtype=torch.float32, device=dev)
-                    hk_sq_sum.index_add_(0, slot_ids, hk_all.float().square().sum(dim=-1))
-                    hv_sq_sum.index_add_(0, slot_ids, hv_all.float().square().sum(dim=-1))
+                    # Center K per channel (along tokens) and V per token (along channels) to match quantization axes.
+                    hk_f = hk_all.float()
+                    k_sum = torch.zeros((u, dim), dtype=torch.float32, device=dev)
+                    k_sum.index_add_(0, slot_ids, hk_f)
+                    dk = hk_f - (k_sum / counts_f.unsqueeze(1)).index_select(0, slot_ids)
+                    hk_var_sum = torch.zeros(u, dtype=torch.float32, device=dev)
+                    hk_var_sum.index_add_(0, slot_ids, dk.square().sum(dim=-1))
+                    hv_f = hv_all.float()
+                    dv = hv_f - hv_f.mean(dim=-1, keepdim=True)
+                    hv_var_sum = torch.zeros(u, dtype=torch.float32, device=dev)
+                    hv_var_sum.index_add_(0, slot_ids, dv.square().sum(dim=-1))
                     denom = (counts_f * float(dim)).clamp(min=1.0)
-                    rms = torch.sqrt(0.5 * (hk_sq_sum / denom + hv_sq_sum / denom))
-                    d8 = 257.0 * torch.sqrt(0.5 * (ks_sq + vs_sq))
-                    r8_vec = torch.where(
-                        (rms < 1e-6) & (d8 <= 1e-7),
-                        torch.full_like(d8, _DEFAULT_R8),
-                        d8 / (sqrt12 * rms.clamp(min=1e-12)),
-                    )
-                    r8_vec = torch.where(torch.isfinite(r8_vec), r8_vec.clamp(1e-6, 10.0),
-                                         torch.full_like(r8_vec, _DEFAULT_R8))
+                    sigma_k = torch.sqrt((hk_var_sum / denom).clamp(min=0.0))
+                    sigma_v = torch.sqrt((hv_var_sum / denom).clamp(min=0.0))
+                    d8_k = 257.0 * torch.sqrt(ks_sq)
+                    d8_v = 257.0 * torch.sqrt(vs_sq)
+                    r8_vec = _combine_decoupled_r8_tensor(d8_k, sigma_k, d8_v, sigma_v)
                     idx_r = torch.tensor([x[0] for x in row_slots], dtype=torch.long, device=dev)
                     idx_l = torch.tensor([x[1] for x in row_slots], dtype=torch.long, device=dev)
                     idx_h = torch.tensor([x[2] for x in row_slots], dtype=torch.long, device=dev)
@@ -594,8 +628,10 @@ class _HeadRateTable:
                     nk_list, nv_list = [], []
                     rows, ls, hs = [], [], []
                     for row, l_idx, h, hk, hv in row_slots:
-                        hk_norms.append(hk.norm(dtype=torch.float32))
-                        hv_norms.append(hv.norm(dtype=torch.float32))
+                        hk_f = hk.float()
+                        hv_f = hv.float()
+                        hk_norms.append((hk_f - hk_f.mean(dim=0, keepdim=True)).norm())
+                        hv_norms.append((hv_f - hv_f.mean(dim=-1, keepdim=True)).norm())
                         ks, vs = _unpacked_grouped_spans(hk, hv, grp_size, is_compact=True, sqrt_weight=True)
                         k_spans.append(ks)
                         v_spans.append(vs)
@@ -611,15 +647,11 @@ class _HeadRateTable:
                     vs_n = span_norms[u:]
                     nk_t = torch.tensor(nk_list, dtype=torch.float32, device=dev)
                     nv_t = torch.tensor(nv_list, dtype=torch.float32, device=dev)
-                    rms = torch.sqrt(0.5 * (hk_n.square() / nk_t + hv_n.square() / nv_t))
-                    d8 = 257.0 * torch.sqrt(0.5 * (ks_n.square() / nk_t + vs_n.square() / nv_t))
-                    r8_vec = torch.where(
-                        (rms < 1e-6) & (d8 <= 1e-7),
-                        torch.full_like(d8, _DEFAULT_R8),
-                        d8 / (sqrt12 * rms.clamp(min=1e-12)),
-                    )
-                    r8_vec = torch.where(torch.isfinite(r8_vec), r8_vec.clamp(1e-6, 10.0),
-                                         torch.full_like(r8_vec, _DEFAULT_R8))
+                    sigma_k = torch.sqrt((hk_n.square() / nk_t).clamp(min=0.0))
+                    sigma_v = torch.sqrt((hv_n.square() / nv_t).clamp(min=0.0))
+                    d8_k = 257.0 * torch.sqrt(ks_n.square() / nk_t)
+                    d8_v = 257.0 * torch.sqrt(vs_n.square() / nv_t)
+                    r8_vec = _combine_decoupled_r8_tensor(d8_k, sigma_k, d8_v, sigma_v)
                     idx_r = torch.tensor(rows, dtype=torch.long, device=dev)
                     idx_l = torch.tensor(ls, dtype=torch.long, device=dev)
                     idx_h = torch.tensor(hs, dtype=torch.long, device=dev)
@@ -1831,11 +1863,18 @@ class CacheSnapshot:
         owner_ref = _SINK_OWNERS.get(id(self.sink))
         owner = None if owner_ref is None else owner_ref()
         if owner is not None and available:
+            # Convert raw softmax probability O(1/F_alive) to scale-invariant attention lift
+            # F_alive * p (mean ~ history attention mass, O(1) matching hit_score) for scheduling.
+            alive_counts = (
+                hist_valid.sum(dim=-1, keepdim=True).to(probabilities.dtype)
+                if has_empty else float(hist_count)
+            )
+            qa_lift = (probabilities.detach() * alive_counts).clamp(max=_QA_LIFT_CAP)
             owner._record_snapshot_probabilities(
                 self.question_id,
                 layer,
                 tuple(f.frame_id for f in available),
-                probabilities.detach(),
+                qa_lift,
             )
         return available, head_scores, probabilities, hist_logits
 
@@ -3894,21 +3933,18 @@ class StreamingKVCache:
                 if isinstance(e.high_k, CompactPackedKV):
                     hk, hv = e.high_k, e.high_v
                     offs = e.high_offsets
-                    needs_tail_weight = (
-                        (hk.dim > hk.group_size and hk.dim % hk.group_size != 0)
-                        or (offs is not None and any(
-                            (offs[h + 1] - offs[h]) > hk.group_size and (offs[h + 1] - offs[h]) % hk.group_size != 0
-                            for h in range(e.heads)
-                        ))
+                    all_single_group = (
+                        hk.dim <= hk.group_size
+                        and offs is not None
+                        and all((offs[h + 1] - offs[h]) <= hk.group_size for h in range(e.heads))
                     )
-                    if hk.unpacked is None and not hk.head_bits and not needs_tail_weight:
+                    if hk.unpacked is None and not hk.head_bits and all_single_group:
                         if hk.scale.numel() > 0 and hv.scale.numel() > 0:
                             exact = False
                             ks = hk.scale if hk.scale.dtype == torch.float32 else hk.scale.float()
-                            ko = hk.offset if hk.offset.dtype == torch.float32 else hk.offset.float()
                             vs = hv.scale if hv.scale.dtype == torch.float32 else hv.scale.float()
-                            vo = hv.offset if hv.offset.dtype == torch.float32 else hv.offset.float()
-                            packed_groups.setdefault(e.bits, []).append((fid, ks, ko, vs, vo, ks.numel(), vs.numel()))
+                            zero = ks.new_zeros((1,))
+                            packed_groups.setdefault(e.bits, []).append((fid, ks.reshape(-1), zero, vs.reshape(-1), zero, ks.numel(), vs.numel()))
                             layer_count += 1
                     else:
                         hb = hk.effective_head_bits()
@@ -3925,6 +3961,7 @@ class StreamingKVCache:
                                 vp0, vp1 = hv.parameter_offsets[h], hv.parameter_offsets[h + 1]
                                 if kp1 > kp0 and vp1 > vp0:
                                     exact = False
+                                    levels_b = float((1 << b) - 1)
                                     ks = hk.scale[kp0:kp1]
                                     ko = hk.offset[kp0:kp1]
                                     vs = hv.scale[vp0:vp1]
@@ -3938,19 +3975,20 @@ class StreamingKVCache:
                                     if vo.dtype != torch.float32:
                                         vo = vo.float()
                                     n_tok = offs[h + 1] - offs[h]
-                                    ks, ko, nk_denom = _weight_packed_params(ks, ko, n_tok, hk.group_size)
-                                    vs, vo, nv_denom = _weight_packed_params(vs, vo, hk.dim, hv.group_size)
-                                    packed_groups.setdefault(b, []).append((fid, ks, ko, vs, vo, nk_denom, nv_denom))
+                                    ks_w, km_w, nk_denom = _packed_centered_weighted(ks, ko, n_tok, hk.group_size, levels_b)
+                                    vs_w, vm_w, nv_denom = _packed_centered_weighted(vs, vo, hk.dim, hv.group_size, levels_b)
+                                    packed_groups.setdefault(b, []).append((fid, ks_w, km_w, vs_w, vm_w, nk_denom, nv_denom))
                                     layer_count += 1
                 elif isinstance(e.high_k, PackedKV):
                     exact = False
+                    levels_b = float((1 << e.bits) - 1)
                     ks = e.high_k.scale if e.high_k.scale.dtype == torch.float32 else e.high_k.scale.float()
                     ko = e.high_k.offset if e.high_k.offset.dtype == torch.float32 else e.high_k.offset.float()
                     vs = e.high_v.scale if e.high_v.scale.dtype == torch.float32 else e.high_v.scale.float()
                     vo = e.high_v.offset if e.high_v.offset.dtype == torch.float32 else e.high_v.offset.float()
-                    ks, ko, nk_denom = _weight_packed_params(ks, ko, e.high_k.shape[1], e.high_k.group_size)
-                    vs, vo, nv_denom = _weight_packed_params(vs, vo, e.high_v.shape[2], e.high_v.group_size)
-                    packed_groups.setdefault(e.bits, []).append((fid, ks, ko, vs, vo, nk_denom, nv_denom))
+                    ks_w, km_w, nk_denom = _packed_centered_weighted(ks, ko, e.high_k.shape[1], e.high_k.group_size, levels_b)
+                    vs_w, vm_w, nv_denom = _packed_centered_weighted(vs, vo, e.high_v.shape[2], e.high_v.group_size, levels_b)
+                    packed_groups.setdefault(e.bits, []).append((fid, ks_w, km_w, vs_w, vm_w, nk_denom, nv_denom))
                     layer_count += 1
                 else:
                     if e.high_offsets is not None:
@@ -3971,18 +4009,16 @@ class StreamingKVCache:
             else:
                 r8_exact_flags[fid] = exact
 
-        # Packed layers: 5 fused _foreach CUDA kernels per bit-width group (across all layers & frames).
+        # Packed layers: batch _foreach_norm over centered element-weighted scales & midpoints.
         packed_meta: list[tuple[int, float, float, int, int, int]] = []
         for bits, items in packed_groups.items():
             factor = {8: 1.0, 4: 17.0, 2: 85.0}.get(bits, 1.0 / 257.0)
             levels = float((1 << bits) - 1)
             ks_list = [it[1] for it in items]
-            ko_list = [it[2] for it in items]
+            km_list = [it[2] for it in items]
             vs_list = [it[3] for it in items]
-            vo_list = [it[4] for it in items]
-            k_mid = torch._foreach_sub(torch._foreach_mul(ks_list, 0.5 * levels), ko_list)
-            v_mid = torch._foreach_sub(torch._foreach_mul(vs_list, 0.5 * levels), vo_list)
-            norms = torch._foreach_norm((*ks_list, *vs_list, *k_mid, *v_mid))
+            vm_list = [it[4] for it in items]
+            norms = torch._foreach_norm((*ks_list, *vs_list, *km_list, *vm_list))
             m = len(items)
             base = len(scalars)
             scalars.extend(norms)
@@ -3991,7 +4027,7 @@ class StreamingKVCache:
             # Store stride m in the last tuple slot via parallel indexing below
             packed_groups[bits] = m
 
-        # Unpacked 16-bit layers: avoid full-tensor FP32 copies; batch span norms via _foreach_norm.
+        # Unpacked 16-bit layers: center K along token dim and V along channel dim.
         unpacked_meta: list[tuple[int, int, int, int]] = []
         if unpacked_entries:
             k_spans = []
@@ -3999,8 +4035,11 @@ class StreamingKVCache:
             hk_norms = []
             hv_norms = []
             for fid, hk, hv, is_compact in unpacked_entries:
-                hk_norms.append(hk.norm(dtype=torch.float32))
-                hv_norms.append(hv.norm(dtype=torch.float32))
+                tok_dim = 0 if is_compact else 1
+                hk_f = hk.float()
+                hv_f = hv.float()
+                hk_norms.append((hk_f - hk_f.mean(dim=tok_dim, keepdim=True)).norm())
+                hv_norms.append((hv_f - hv_f.mean(dim=-1, keepdim=True)).norm())
                 ks, vs = _unpacked_grouped_spans(hk, hv, self.group_size, is_compact=is_compact, sqrt_weight=True)
                 k_spans.append(ks)
                 v_spans.append(vs)
@@ -4041,7 +4080,6 @@ class StreamingKVCache:
                 self._novelty_ema = (1.0 - self.ema_alpha) * self._novelty_ema + self.ema_alpha * val
             st.novelty_ready = True
 
-        sqrt12 = math.sqrt(12.0)
         r8_accum: dict[int, list[float]] = {}
         cursor = 0
         for bits, m in packed_groups.items():
@@ -4056,10 +4094,12 @@ class StreamingKVCache:
                 vs_sq = (vs_n * vs_n) / max(nv, 1)
                 km_sq = (km_n * km_n) / max(nk, 1)
                 vm_sq = (vm_n * vm_n) / max(nv, 1)
-                d8 = math.sqrt(0.5 * (ks_sq + vs_sq)) / factor
                 lev_sq_12 = (levels * levels) / 12.0
-                rms = math.sqrt(0.5 * ((km_sq + lev_sq_12 * ks_sq) + (vm_sq + lev_sq_12 * vs_sq)))
-                r8_l = _DEFAULT_R8 if (rms < 1e-6 and d8 <= 1e-7) else d8 / (sqrt12 * max(rms, 1e-12))
+                d8_k = math.sqrt(ks_sq) / factor
+                d8_v = math.sqrt(vs_sq) / factor
+                sigma_k = math.sqrt(max(0.0, km_sq + lev_sq_12 * ks_sq))
+                sigma_v = math.sqrt(max(0.0, vm_sq + lev_sq_12 * vs_sq))
+                r8_l = _combine_decoupled_r8_scalar(d8_k, sigma_k, d8_v, sigma_v)
                 r8_accum.setdefault(fid, []).append(r8_l)
 
         u = len(unpacked_meta)
@@ -4068,9 +4108,11 @@ class StreamingKVCache:
             hv_n = float(values[idx + u])
             ks_n = float(values[idx + 2 * u])
             vs_n = float(values[idx + 3 * u])
-            rms = math.sqrt(0.5 * ((hk_n * hk_n) / max(nk, 1) + (hv_n * hv_n) / max(nv, 1)))
-            d8 = 257.0 * math.sqrt(0.5 * ((ks_n * ks_n) / max(nk, 1) + (vs_n * vs_n) / max(nv, 1)))
-            r8_l = _DEFAULT_R8 if (rms < 1e-6 and d8 <= 1e-7) else d8 / (sqrt12 * max(rms, 1e-12))
+            sigma_k = math.sqrt(max(0.0, (hk_n * hk_n) / max(nk, 1)))
+            sigma_v = math.sqrt(max(0.0, (hv_n * hv_n) / max(nv, 1)))
+            d8_k = 257.0 * math.sqrt((ks_n * ks_n) / max(nk, 1))
+            d8_v = 257.0 * math.sqrt((vs_n * vs_n) / max(nv, 1))
+            r8_l = _combine_decoupled_r8_scalar(d8_k, sigma_k, d8_v, sigma_v)
             r8_accum.setdefault(fid, []).append(r8_l)
 
         for fid, vals in r8_accum.items():
