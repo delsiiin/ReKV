@@ -22,6 +22,8 @@ from .rotary import mrope_section_of, rotate_at, rotate_temporal_delta
 _SINK_OWNERS: dict[int, weakref.ReferenceType] = {}
 _DEFAULT_R8 = 6.0 * 257.0 / (65535.0 * math.sqrt(12.0))
 _DISTORTION_EXPONENT = 1.25
+_NOVELTY_CLAMP = 4.0
+_NOVELTY_POWER = 1.0
 _QA_DECAY = 0.9
 _HAS_TRITON = importlib.util.find_spec('triton') is not None
 
@@ -137,7 +139,8 @@ class _HeadRateTable:
     """
     __slots__ = (
         'num_layers', 'kv_heads', 'max_heads', 'device', 'group_size',
-        'ema_alpha', '_uniform_heads', 'last_rep_fid', 'last_full_rep',
+        'ema_alpha', 'distortion_exponent', 'novelty_clamp', 'novelty_power',
+        '_uniform_heads', 'last_rep_fid', 'last_full_rep',
         'cap', 'fid_to_row', 'row_to_fid', 'free_rows',
         'novelty_ema', 'novelty_pending', 'r8_pending', 'meta_dirty',
         'bits', 'frame_ids', 'rel_nov', 'r8', 'qa_prob', 'hits',
@@ -145,7 +148,9 @@ class _HeadRateTable:
         '_curr_mult', '_next_mult', '_bits_to_lvl', '_next_bits_tbl',
     )
 
-    def __init__(self, num_layers, kv_heads, device, group_size, ema_alpha=0.2):
+    def __init__(self, num_layers, kv_heads, device, group_size, ema_alpha=0.2,
+                 distortion_exponent=_DISTORTION_EXPONENT, novelty_clamp=_NOVELTY_CLAMP,
+                 novelty_power=_NOVELTY_POWER):
         self.num_layers = num_layers
         self.kv_heads = tuple(kv_heads)
         self.max_heads = max(self.kv_heads, default=1)
@@ -153,6 +158,9 @@ class _HeadRateTable:
         self.device = torch.device(device)
         self.group_size = group_size
         self.ema_alpha = float(ema_alpha)
+        self.distortion_exponent = float(distortion_exponent)
+        self.novelty_clamp = float(novelty_clamp)
+        self.novelty_power = float(novelty_power)
         self.last_rep_fid: int | None = None
         self.last_full_rep: torch.Tensor | None = None
         self.cap = 0
@@ -298,7 +306,8 @@ class _HeadRateTable:
         else:
             rel = (nu + 1e-4) / (self.novelty_ema + 1e-4)
             rel = torch.where((rel >= 0.85) & (rel <= 1.15), torch.ones_like(rel), rel)
-            self.rel_nov[row].copy_(rel.clamp(0.25, 4.0))
+            clamp_hi = self.novelty_clamp
+            self.rel_nov[row].copy_(rel.clamp(1.0 / clamp_hi, clamp_hi))
             alpha = self.ema_alpha
             self.novelty_ema.mul_(1.0 - alpha).add_(nu, alpha=alpha)
 
@@ -683,8 +692,9 @@ class _HeadRateTable:
         b_idx = bits.long()
         mc = self._curr_mult[b_idx]
         mn = self._next_mult[b_idx]
-        rc = (r8 * mc).clamp(1e-8, 1e3).pow(_DISTORTION_EXPONENT)
-        rn = (r8 * mn).clamp(1e-8, 1e3).pow(_DISTORTION_EXPONENT)
+        exp = self.distortion_exponent
+        rc = (r8 * mc).clamp(1e-8, 1e3).pow(exp)
+        rn = (r8 * mn).clamp(1e-8, 1e3).pow(exp)
         e_curr = torch.where(bits >= 16, torch.zeros_like(rc), rc / (1.0 + rc))
         e_next = torch.where(bits <= 2, torch.ones_like(rn), rn / (1.0 + rn))
         delta_err = (e_next - e_curr).clamp(min=1e-9)
@@ -710,7 +720,13 @@ class _HeadRateTable:
         step_eoe = self.step_eoe.index_select(0, row_t)
         age = (next_id - fids_t).clamp(min=1).float().view(-1, 1, 1)
         recency = 1.0 + recent_frames / age
-        importance = rel_nov * (1.0 + qa_prob + hits) * recency
+        if self.novelty_power == 0.0:
+            nov_factor = 1.0
+        elif self.novelty_power == 1.0:
+            nov_factor = rel_nov
+        else:
+            nov_factor = rel_nov.pow(self.novelty_power)
+        importance = nov_factor * (1.0 + qa_prob + hits) * recency
         cost = self._compute_cost(bits, r8, eoe, importance)
         return dict(
             fids=fids,
@@ -2023,7 +2039,9 @@ class CacheSnapshot:
 class StreamingKVCache:
     def __init__(self, sink, budget_tokens, frame_tokens, recent_frames=2, group_size=128, profiler=None,
                  dtype=torch.float16, compression_granularity='layer', scoring_scope='segment',
-                 offload_enabled=False, position_bias=None, ema_alpha=0.2, qa_decay=_QA_DECAY):
+                 offload_enabled=False, position_bias=None, ema_alpha=0.2, qa_decay=_QA_DECAY,
+                 distortion_exponent=_DISTORTION_EXPONENT, novelty_clamp=_NOVELTY_CLAMP,
+                 novelty_power=_NOVELTY_POWER):
         self.profiler = profiler
         if isinstance(ema_alpha, bool) or not isinstance(ema_alpha, (int, float)) or not (0 < ema_alpha <= 1):
             raise ValueError('Invalid ema_alpha')
@@ -2031,6 +2049,18 @@ class StreamingKVCache:
         if isinstance(qa_decay, bool) or not isinstance(qa_decay, (int, float)) or not (0 < qa_decay <= 1):
             raise ValueError('Invalid qa_decay')
         self.qa_decay = float(qa_decay)
+        if (isinstance(distortion_exponent, bool) or not isinstance(distortion_exponent, (int, float))
+                or not math.isfinite(distortion_exponent) or distortion_exponent <= 0):
+            raise ValueError('Invalid distortion_exponent')
+        self.distortion_exponent = float(distortion_exponent)
+        if (isinstance(novelty_clamp, bool) or not isinstance(novelty_clamp, (int, float))
+                or not math.isfinite(novelty_clamp) or novelty_clamp < 1):
+            raise ValueError('Invalid novelty_clamp')
+        self.novelty_clamp = float(novelty_clamp)
+        if (isinstance(novelty_power, bool) or not isinstance(novelty_power, (int, float))
+                or not math.isfinite(novelty_power) or novelty_power < 0):
+            raise ValueError('Invalid novelty_power')
+        self.novelty_power = float(novelty_power)
         # For 1D RoPE models, average pre-RoPE keys for frame representatives so
         # intra-frame high-frequency phase cancellation and post-pruning spatial
         # RoPE skew are eliminated. 3D M-RoPE shares constant t within a frame and
@@ -2195,6 +2225,9 @@ class StreamingKVCache:
                 self.device,
                 self.group_size,
                 ema_alpha=self.ema_alpha,
+                distortion_exponent=self.distortion_exponent,
+                novelty_clamp=self.novelty_clamp,
+                novelty_power=self.novelty_power,
             )
             if self.compression_granularity == 'head' and not self.offload_enabled
             else None
@@ -3140,14 +3173,14 @@ class StreamingKVCache:
         return actual, max(actual, logical, 1), max(elements, 1)
 
     @staticmethod
-    def _distortion_at(r8, bits):
+    def _distortion_at(r8, bits, exponent=_DISTORTION_EXPONENT):
         if bits >= 16:
             return 0.0
         if bits <= 0:
             return 1.0
         mult = {8: 1.0, 4: 17.0, 2: 85.0}[bits]
         rb = min(max(r8 * mult, 1e-8), 1e3)
-        powered = rb ** _DISTORTION_EXPONENT
+        powered = rb ** exponent
         return powered / (1.0 + powered)
 
     def _frame_importance(self, frame, *, hits_override=None):
@@ -3164,13 +3197,20 @@ class StreamingKVCache:
             evict_hits = self._frame_eviction_score(frame)
         age = max(1, self.next_id - frame.frame_id)
         recency = 1.0 + self.recent_frames / age
-        return rel_novelty * (1.0 + qa_prob + evict_hits) * recency
+        if self.novelty_power == 0.0:
+            nov_factor = 1.0
+        elif self.novelty_power == 1.0:
+            nov_factor = rel_novelty
+        else:
+            nov_factor = rel_novelty ** self.novelty_power
+        return nov_factor * (1.0 + qa_prob + evict_hits) * recency
 
     def _lowering_heap_item(self, frame, from_bits):
         to_bits = from_bits // 2
         st = self._rate_stats.get(frame.frame_id)
         r8 = _DEFAULT_R8 if st is None else st.r8
-        delta_err = max(1e-9, self._distortion_at(r8, to_bits) - self._distortion_at(r8, from_bits))
+        delta_err = max(1e-9, self._distortion_at(r8, to_bits, self.distortion_exponent)
+                        - self._distortion_at(r8, from_bits, self.distortion_exponent))
         _, eff_bytes, elements = self._frame_lowering_bytes(frame, from_bits)
         cost = (elements * self._frame_importance(frame) * delta_err) / eff_bytes
         return (cost, frame.frame_id, from_bits)
@@ -3239,7 +3279,7 @@ class StreamingKVCache:
     def _evict_heap_item(self, frame, gen):
         st = self._rate_stats.setdefault(frame.frame_id, _FrameRateStats())
         r8 = st.r8
-        delta_err = max(1e-9, 1.0 - self._distortion_at(r8, 2))
+        delta_err = max(1e-9, 1.0 - self._distortion_at(r8, 2, self.distortion_exponent))
         if self.compression_granularity == 'head' and not self.offload_enabled:
             _, min_hits, rank_bytes, rank_elements, full_bytes, full_elements, is_full_frame = (
                 self._head_evict_summary(frame, st)
@@ -3573,7 +3613,8 @@ class StreamingKVCache:
                 rel = (val + 1e-4) / (self._novelty_ema + 1e-4)
                 if 0.85 <= rel <= 1.15:
                     rel = 1.0
-                st.rel_novelty = min(4.0, max(0.25, rel))
+                clamp_hi = self.novelty_clamp
+                st.rel_novelty = min(clamp_hi, max(1.0 / clamp_hi, rel))
                 self._novelty_ema = (1.0 - self.ema_alpha) * self._novelty_ema + self.ema_alpha * val
             st.novelty_ready = True
 

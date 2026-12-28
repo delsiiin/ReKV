@@ -1175,6 +1175,91 @@ class DynamicPyramidTests(unittest.TestCase):
                 self.assertIn(3, cache.frames)
                 self.assertTrue(all(n > 0 for n in cache.frames[3].layers[0].head_token_counts()))
 
+    def test_distortion_exponent_and_novelty_hyperparameters_wired_to_head_and_frame_schedulers(self):
+        from model.suprkv.runtime import StreamingConfig
+        for bad in (0.0, -1.0, float('inf'), float('nan'), True):
+            with self.assertRaises(ValueError):
+                StreamingConfig(distortion_exponent=bad)
+        for bad in (0.5, 0.0, -2.0, float('inf'), float('nan'), True):
+            with self.assertRaises(ValueError):
+                StreamingConfig(novelty_clamp=bad)
+        for bad in (-0.1, float('inf'), float('nan'), True):
+            with self.assertRaises(ValueError):
+                StreamingConfig(novelty_power=bad)
+        cfg = StreamingConfig(distortion_exponent=2.0, novelty_clamp=1.0, novelty_power=0.0)
+        self.assertEqual((cfg.distortion_exponent, cfg.novelty_clamp, cfg.novelty_power), (2.0, 1.0, 0.0))
+
+        torch.manual_seed(707)
+        sink = [(torch.zeros(2, 2, 16, dtype=torch.float32),
+                 torch.zeros(2, 2, 16, dtype=torch.float32))]
+        noise = 0.25 * torch.randn(2, 16, 16, dtype=torch.float32)
+        bg = torch.ones(2, 16, 16, dtype=torch.float32)
+        bg[:, :, 8:] = 0.0
+        bg = bg + noise
+        cut = torch.zeros(2, 16, 16, dtype=torch.float32)
+        cut[:, :, 8:] = 1.0
+        cut = cut + noise
+
+        def build_cache(granularity, *, distortion_exponent=1.25, novelty_clamp=4.0, novelty_power=1.0):
+            cache = StreamingKVCache(
+                sink, 10**9, 16, recent_frames=1, group_size=8, dtype=torch.float32,
+                compression_granularity=granularity,
+                distortion_exponent=distortion_exponent,
+                novelty_clamp=novelty_clamp,
+                novelty_power=novelty_power,
+            )
+            # Frame 0 -> Frame 1: slight perturbation establishes a small novelty_ema;
+            # Frame 2 -> Frame 3: orthogonal cut triggers upper clamp.
+            bg_slight = bg.clone()
+            bg_slight[:, :, 8] += 0.15
+            for f, kv in enumerate((bg, bg_slight, bg.clone(), cut, cut.clone())):
+                cache.append_frame(float(f), [(kv, kv)], score_keys=[kv])
+            cache.close_segment([torch.ones(2, 4, 16, dtype=torch.float32)])
+            return cache
+
+        # Headwise: novelty_clamp bounds rel_nov to [1/M, M], novelty_power scales importance,
+        # and distortion_exponent changes _compute_cost.
+        c_clamp2 = build_cache('head', distortion_exponent=1.25, novelty_clamp=2.0, novelty_power=1.0)
+        c_clamp6 = build_cache('head', distortion_exponent=1.25, novelty_clamp=6.0, novelty_power=1.0)
+        c_pow0 = build_cache('head', distortion_exponent=1.25, novelty_clamp=4.0, novelty_power=0.0)
+        c_pow2 = build_cache('head', distortion_exponent=1.25, novelty_clamp=4.0, novelty_power=2.0)
+        c_exp1 = build_cache('head', distortion_exponent=1.25, novelty_clamp=4.0, novelty_power=1.0)
+        c_exp2 = build_cache('head', distortion_exponent=2.0, novelty_clamp=4.0, novelty_power=1.0)
+
+        self.assertAlmostEqual(float(c_clamp2._head_table.rel_nov[c_clamp2._head_table.fid_to_row[3], 0, 0]), 2.0, places=5)
+        self.assertAlmostEqual(float(c_clamp6._head_table.rel_nov[c_clamp6._head_table.fid_to_row[3], 0, 0]), 6.0, places=5)
+
+        for c in (c_pow0, c_pow2, c_exp1, c_exp2):
+            c._head_table.sync_r8(c.frames, [0, 1, 2, 3], c.group_size)
+            c._head_table.sync_meta(c.frames, [0, 1, 2, 3], c.group_size)
+        st_pow0 = c_pow0._head_table.begin_event([3], c_pow0.next_id, c_pow0.recent_frames)
+        st_pow2 = c_pow2._head_table.begin_event([3], c_pow2.next_id, c_pow2.recent_frames)
+        st_exp1 = c_exp1._head_table.begin_event([3], c_exp1.next_id, c_exp1.recent_frames)
+        st_exp2 = c_exp2._head_table.begin_event([3], c_exp2.next_id, c_exp2.recent_frames)
+
+        # novelty_power=0 removes novelty scaling (recency only); power=2 squares rel_nov (4^2 = 16).
+        expected_recency = 1.0 + c_pow0.recent_frames / (c_pow0.next_id - 3)
+        self.assertAlmostEqual(float(st_pow0['importance'][0, 0, 0]), expected_recency, places=5)
+        self.assertAlmostEqual(float(st_pow2['importance'][0, 0, 0]), (4.0 ** 2) * expected_recency, places=5)
+        # Higher distortion_exponent lowers 16->8 marginal cost when r8 < 1 (r8^2 < r8^1.25).
+        self.assertGreater(float(st_exp1['cost'][0, 0, 0]), float(st_exp2['cost'][0, 0, 0]) * 5.0)
+
+        # Framewise: verify clamp, power, and distortion_exponent propagate identically.
+        f_clamp2 = build_cache('layer', distortion_exponent=1.25, novelty_clamp=2.0, novelty_power=1.0)
+        f_pow0 = build_cache('layer', distortion_exponent=1.25, novelty_clamp=4.0, novelty_power=0.0)
+        f_pow2 = build_cache('layer', distortion_exponent=1.25, novelty_clamp=4.0, novelty_power=2.0)
+        f_exp1 = build_cache('layer', distortion_exponent=1.25, novelty_clamp=4.0, novelty_power=1.0)
+        f_exp2 = build_cache('layer', distortion_exponent=2.0, novelty_clamp=4.0, novelty_power=1.0)
+        for c in (f_clamp2, f_pow0, f_pow2, f_exp1, f_exp2):
+            c._ensure_rate_stats([0, 1, 2, 3], check_novelty=True)
+        self.assertAlmostEqual(f_clamp2._rate_stats[3].rel_novelty, 2.0, places=5)
+        self.assertAlmostEqual(f_pow0._frame_importance(f_pow0.frames[3]), expected_recency, places=5)
+        self.assertAlmostEqual(f_pow2._frame_importance(f_pow2.frames[3]), (4.0 ** 2) * expected_recency, places=5)
+        self.assertGreater(
+            f_exp1._lowering_heap_item(f_exp1.frames[0], 16)[0],
+            f_exp2._lowering_heap_item(f_exp2.frames[0], 16)[0] * 5.0,
+        )
+
 
 if __name__ == '__main__':
     unittest.main()

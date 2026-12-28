@@ -37,6 +37,12 @@ def add_suprkv_arguments(parser):
                         help='EMA update coefficient for inter-frame distance; larger values respond faster to recent changes (default: 0.2).')
     parser.add_argument('--qa_decay', '--qa-decay', type=float, default=None,
                         help='Exponential decay factor in (0, 1] applied per question to prior QA probability and selective hit signals (default: 0.9).')
+    parser.add_argument('--distortion_exponent', '--distortion-exponent', type=float, default=None,
+                        help='Quantization distortion curve exponent (> 0) controlling bit-lowering vs eviction trade-off (default: 1.25).')
+    parser.add_argument('--novelty_clamp', '--novelty-clamp', type=float, default=None,
+                        help='Symmetric clamp upper bound (>= 1) for relative inter-frame novelty in [1/M, M]; 1.0 disables novelty scaling (default: 4.0).')
+    parser.add_argument('--novelty_power', '--novelty-power', type=float, default=None,
+                        help='Exponent (>= 0) controlling inter-frame novelty strength (rel_nov ** power); 0.0 disables novelty (default: 1.0).')
     parser.add_argument('--min_segment_frames', '--min-segment-frames', type=int, default=None,
                         help='Minimum number of sampled frames before visual changes can trigger a segment boundary (default: 4).')
     parser.add_argument('--max_segment_frames', '--max-segment-frames', type=int, default=None,
@@ -60,6 +66,9 @@ def config_overrides(args):
                   summarizer_model_path=getattr(args, 'summarizer_model_path', None),
                   recent_frames=args.recent_frames, group_size=args.group_size,
                   ema_alpha=args.ema_alpha, qa_decay=getattr(args, 'qa_decay', None),
+                  distortion_exponent=getattr(args, 'distortion_exponent', None),
+                  novelty_clamp=getattr(args, 'novelty_clamp', None),
+                  novelty_power=getattr(args, 'novelty_power', None),
                   min_segment_frames=args.min_segment_frames,
                   max_segment_frames=args.max_segment_frames,
                   summary_max_new_tokens=args.summary_max_new_tokens,
@@ -81,7 +90,8 @@ class SuPrKVMethod(Method):
     name = 'suprkv'
     defaults = dict(retrieve_size=64)
     options = ('retrieve_size', 'model_path', 'summarizer_model_path', 'scoring_strategy', 'compression_granularity', 'device', 'budget_tokens', 'qa_budget_tokens', 'recent_frames',
-               'group_size', 'ema_alpha', 'qa_decay', 'min_segment_frames', 'max_segment_frames', 'frame_score_batch_size', 'scoring_scope',
+               'group_size', 'ema_alpha', 'qa_decay', 'distortion_exponent', 'novelty_clamp', 'novelty_power',
+               'min_segment_frames', 'max_segment_frames', 'frame_score_batch_size', 'scoring_scope',
                'summary_max_new_tokens', 'max_new_tokens', 'packed_attention', 'offload_enabled')
 
     def add_arguments(self, parser):
@@ -95,6 +105,15 @@ class SuPrKVMethod(Method):
         qa_decay = getattr(args, 'qa_decay', None)
         if qa_decay is not None and (not math.isfinite(qa_decay) or not (0 < qa_decay <= 1)):
             raise ValueError('qa_decay must be in (0, 1]')
+        distortion_exponent = getattr(args, 'distortion_exponent', None)
+        if distortion_exponent is not None and (not math.isfinite(distortion_exponent) or distortion_exponent <= 0):
+            raise ValueError('distortion_exponent must be a positive finite number')
+        novelty_clamp = getattr(args, 'novelty_clamp', None)
+        if novelty_clamp is not None and (not math.isfinite(novelty_clamp) or novelty_clamp < 1):
+            raise ValueError('novelty_clamp must be a finite number >= 1')
+        novelty_power = getattr(args, 'novelty_power', None)
+        if novelty_power is not None and (not math.isfinite(novelty_power) or novelty_power < 0):
+            raise ValueError('novelty_power must be a finite number >= 0')
 
     def result_dir(self, args, dataset):
         budget = getattr(args, 'budget_tokens', None)
@@ -120,6 +139,15 @@ class SuPrKVMethod(Method):
         qa_decay = getattr(args, 'qa_decay', None)
         if qa_decay is not None and not math.isclose(qa_decay, 0.9, rel_tol=0.0, abs_tol=1e-9):
             directory += f'/qa_decay_{qa_decay:g}'
+        distortion_exponent = getattr(args, 'distortion_exponent', None)
+        if distortion_exponent is not None and not math.isclose(distortion_exponent, 1.25, rel_tol=0.0, abs_tol=1e-9):
+            directory += f'/distortion_exponent_{distortion_exponent:g}'
+        novelty_clamp = getattr(args, 'novelty_clamp', None)
+        if novelty_clamp is not None and not math.isclose(novelty_clamp, 4.0, rel_tol=0.0, abs_tol=1e-9):
+            directory += f'/novelty_clamp_{novelty_clamp:g}'
+        novelty_power = getattr(args, 'novelty_power', None)
+        if novelty_power is not None and not math.isclose(novelty_power, 1.0, rel_tol=0.0, abs_tol=1e-9):
+            directory += f'/novelty_power_{novelty_power:g}'
         if getattr(args, 'packed_attention', False):
             directory += '/packed_attention'
         if getattr(args, 'scoring_strategy', None) == 'frame_mean_query':

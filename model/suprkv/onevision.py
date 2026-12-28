@@ -167,7 +167,10 @@ class OneVisionEngine:
                                       offload_enabled=self.config.get('offload_enabled', False),
                                       position_bias=getattr(self.decoder, 'position_bias', None),
                                       ema_alpha=self.config.get('ema_alpha', 0.2),
-                                      qa_decay=self.config.get('qa_decay', 0.9))
+                                      qa_decay=self.config.get('qa_decay', 0.9),
+                                      distortion_exponent=self.config.get('distortion_exponent', 1.25),
+                                      novelty_clamp=self.config.get('novelty_clamp', 4.0),
+                                      novelty_power=self.config.get('novelty_power', 1.0))
         self.segmenter = (None if self.framewise_scoring else
                           OnlineSegmenter(self.config['ema_alpha'], self.config['min_segment_frames'],
                                           self.config['max_segment_frames']))

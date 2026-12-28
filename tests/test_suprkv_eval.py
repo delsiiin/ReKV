@@ -470,6 +470,7 @@ class SuPrKVEvalTests(unittest.TestCase):
         default_dir = method.result_dir(self.launcher_args(), 'rvs_ego')
         explicit_defaults = self.launcher_args(
             '--recent-frames', '2', '--group-size', '128', '--ema-alpha', '0.2', '--qa-decay', '0.9',
+            '--distortion-exponent', '1.25', '--novelty-clamp', '4.0', '--novelty-power', '1.0',
         )
         self.assertEqual(method.result_dir(explicit_defaults, 'rvs_ego'), default_dir)
         ablation_cases = [
@@ -477,6 +478,9 @@ class SuPrKVEvalTests(unittest.TestCase):
             (('--group-size', '64'), '/group_64'),
             (('--ema-alpha', '0.5'), '/ema_0.5'),
             (('--qa-decay', '0.75'), '/qa_decay_0.75'),
+            (('--distortion-exponent', '1.5'), '/distortion_exponent_1.5'),
+            (('--novelty-clamp', '2.0'), '/novelty_clamp_2'),
+            (('--novelty-power', '0'), '/novelty_power_0'),
             (('--packed-attention',), '/packed_attention'),
         ]
         seen = {default_dir}
@@ -487,18 +491,49 @@ class SuPrKVEvalTests(unittest.TestCase):
             seen.add(path)
         self.assertEqual(make_config(self.worker_args('--qa-decay', '0.75')).qa_decay, 0.75)
         self.assertEqual(make_config(self.worker_args('--qa_decay', '0.75')).qa_decay, 0.75)
+        cfg = make_config(self.worker_args('--distortion-exponent', '2.0',
+                                           '--novelty-clamp', '1.0',
+                                           '--novelty-power', '0.0'))
+        self.assertEqual(cfg.distortion_exponent, 2.0)
+        self.assertEqual(cfg.novelty_clamp, 1.0)
+        self.assertEqual(cfg.novelty_power, 0.0)
+        cfg_snake = make_config(self.worker_args('--distortion_exponent', '1.75',
+                                                 '--novelty_clamp', '2.5',
+                                                 '--novelty_power', '0.5'))
+        self.assertEqual(cfg_snake.distortion_exponent, 1.75)
+        self.assertEqual(cfg_snake.novelty_clamp, 2.5)
+        self.assertEqual(cfg_snake.novelty_power, 0.5)
+        worker_cli = method.worker_arguments(self.launcher_args(
+            '--distortion-exponent', '2.0', '--novelty-clamp', '1.0', '--novelty-power', '0.0',
+        ))
+        self.assertIn('--distortion_exponent', worker_cli)
+        self.assertIn('--novelty_clamp', worker_cli)
+        self.assertIn('--novelty_power', worker_cli)
+        self.assertEqual(worker_cli[worker_cli.index('--novelty_power') + 1], '0.0')
         for bad in ('0', '-0.1', '1.1'):
             with self.assertRaisesRegex(ValueError, 'qa_decay'):
                 method.validate(self.launcher_args('--qa-decay', bad))
+        for bad in ('0', '-0.5', 'inf', 'nan'):
+            with self.assertRaisesRegex(ValueError, 'distortion_exponent'):
+                method.validate(self.launcher_args('--distortion-exponent', bad))
+        for bad in ('0.5', '0', '-2', 'inf', 'nan'):
+            with self.assertRaisesRegex(ValueError, 'novelty_clamp'):
+                method.validate(self.launcher_args('--novelty-clamp', bad))
+        for bad in ('-0.1', 'inf', 'nan'):
+            with self.assertRaisesRegex(ValueError, 'novelty_power'):
+                method.validate(self.launcher_args('--novelty-power', bad))
         combined = method.result_dir(
             self.launcher_args('--compression-granularity', 'head', '--recent-frames', '4',
                                '--group-size', '64', '--ema-alpha', '0.3', '--qa-decay', '0.5',
+                               '--distortion-exponent', '1.5', '--novelty-clamp', '2.5', '--novelty-power', '0.5',
                                '--packed-attention',
                                '--scoring-strategy', 'frame_mean_query', '--scoring-scope', 'frame'),
             'rvs_ego',
         )
         self.assertTrue(combined.endswith(
-            '/compression_head/recent_4/group_64/ema_0.3/qa_decay_0.5/packed_attention/scoring_frame_mean_query/per_frame/batch_1'
+            '/compression_head/recent_4/group_64/ema_0.3/qa_decay_0.5'
+            '/distortion_exponent_1.5/novelty_clamp_2.5/novelty_power_0.5'
+            '/packed_attention/scoring_frame_mean_query/per_frame/batch_1'
         ))
 
 

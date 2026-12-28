@@ -33,6 +33,9 @@ class StreamingConfig:
     offload_enabled: bool = False
     qa_budget_tokens: int | None = None
     qa_decay: float = 0.9
+    distortion_exponent: float = 1.25
+    novelty_clamp: float = 4.0
+    novelty_power: float = 1.0
 
     def __post_init__(self):
         if type(self.offload_enabled) is not bool:
@@ -43,6 +46,15 @@ class StreamingConfig:
         if (isinstance(self.qa_decay, bool) or not isinstance(self.qa_decay, (int, float))
                 or not (0 < self.qa_decay <= 1)):
             raise ValueError('qa_decay must be in (0, 1]')
+        if (isinstance(self.distortion_exponent, bool) or not isinstance(self.distortion_exponent, (int, float))
+                or not math.isfinite(self.distortion_exponent) or self.distortion_exponent <= 0):
+            raise ValueError('distortion_exponent must be a positive finite number')
+        if (isinstance(self.novelty_clamp, bool) or not isinstance(self.novelty_clamp, (int, float))
+                or not math.isfinite(self.novelty_clamp) or self.novelty_clamp < 1):
+            raise ValueError('novelty_clamp must be a finite number >= 1')
+        if (isinstance(self.novelty_power, bool) or not isinstance(self.novelty_power, (int, float))
+                or not math.isfinite(self.novelty_power) or self.novelty_power < 0):
+            raise ValueError('novelty_power must be a finite number >= 0')
         if self.model_family not in ('onevision', 'qwen2_5_vl', 'video_llava'):
             raise ValueError('Unsupported SuPr-KV model_family')
         if self.compression_granularity not in ('layer', 'head'):
