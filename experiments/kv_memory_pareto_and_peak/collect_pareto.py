@@ -4,7 +4,7 @@
 Model: `llava_ov_7b` ONLY.
 Dataset: `rvs_ego` ONLY.
 Method configs: strictly follow `run_methods.sh` defaults, with `SuPr-KV` multi-budget
-settings (`2048`, `4096`, `6144`, `8192`, `10240` tokens).
+settings (`budget_tokens = qa_budget_tokens` in `2048`, `4096`, `6144`, `8192`, `10240` tokens).
 """
 from __future__ import annotations
 
@@ -286,10 +286,11 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "label": "SuPr-KV (2K)",
             "short_budget": "2K",
             "budget_tokens": 2048,
+            "qa_budget_tokens": 2048,
             "profile_id": "suprkv_2k",
             "result_candidates": [
-                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_2048/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
-                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_2048/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_2048/qa_budget_2048/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_2048/qa_budget_2048/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
             ],
         },
         {
@@ -299,10 +300,12 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "label": "SuPr-KV (4K)",
             "short_budget": "4K",
             "budget_tokens": 4096,
+            "qa_budget_tokens": 4096,
             "profile_id": "suprkv_4k",
+            "stats_jsonl": repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_4096/qa_budget_4096/compression_head/scoring_frame_mean_query/per_frame/batch_1/1_0.stats.jsonl",
             "result_candidates": [
-                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_4096/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
-                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_4096/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_4096/qa_budget_4096/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_4096/qa_budget_4096/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
             ],
         },
         {
@@ -312,10 +315,11 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "label": "SuPr-KV (6K)",
             "short_budget": "6K",
             "budget_tokens": 6144,
+            "qa_budget_tokens": 6144,
             "profile_id": "suprkv_6k",
             "result_candidates": [
-                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_6144/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
-                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_6144/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_6144/qa_budget_6144/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_6144/qa_budget_6144/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
             ],
         },
         {
@@ -325,11 +329,12 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "label": "SuPr-KV (8K)",
             "short_budget": "8K",
             "budget_tokens": 8192,
+            "qa_budget_tokens": 8192,
             "profile_id": "suprkv_8k",
-            "stats_jsonl": repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/compression_head/scoring_frame_mean_query/per_frame/batch_8/1_0.stats.jsonl",
+            "stats_jsonl": repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/qa_budget_8192/compression_head/scoring_frame_mean_query/per_frame/batch_1/1_0.stats.jsonl",
             "result_candidates": [
-                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
-                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/qa_budget_8192/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/qa_budget_8192/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
             ],
         },
         {
@@ -339,10 +344,11 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "label": "SuPr-KV (10K)",
             "short_budget": "10K",
             "budget_tokens": 10240,
+            "qa_budget_tokens": 10240,
             "profile_id": "suprkv_10k",
             "result_candidates": [
-                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_10240/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
-                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_10240/compression_head/scoring_frame_mean_query/per_frame/batch_8/results.json",
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_10240/qa_budget_10240/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_10240/qa_budget_10240/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
             ],
         },
         {
@@ -489,6 +495,7 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "label": sp["label"],
             "short_budget": sp.get("short_budget"),
             "budget_tokens": sp.get("budget_tokens"),
+            "qa_budget_tokens": sp.get("qa_budget_tokens"),
             "status": entry_status,
             "oom_at_frames": int(oom_meta["oom_at_frames"]) if oom_meta and "oom_at_frames" in oom_meta else None,
             "accuracy_pct": round(acc_pct, 4) if acc_pct is not None else None,
@@ -508,7 +515,7 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
         "experiment": "pareto_kv_cache_memory_per_hour_vs_rvs_ego_accuracy",
         "model": "llava_ov_7b",
         "dataset": "rvs_ego",
-        "config_policy": "run_methods.sh defaults on llava_ov_7b + rvs_ego; suprkv varies budget_tokens",
+        "config_policy": "run_methods.sh defaults on llava_ov_7b + rvs_ego; suprkv scales budget_tokens = qa_budget_tokens",
         "x_metric": "Persistent KV Cache Memory (GPU + CPU Offload, GiB / hour)",
         "x_direction": "lower_is_better",
         "y_metric": "RVS-ego Accuracy (%)",

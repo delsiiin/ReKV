@@ -537,7 +537,7 @@ def _plot_peak_memory_panel(
     ax: plt.Axes,
     peak_data: dict[str, Any],
     *,
-    suprkv_peak_profile: str = "suprkv_6k",
+    suprkv_peak_profile: str = "suprkv_4k",
 ) -> list[Any]:
     """Plot Subplot (b) with partitioned Y-axis and CPU-offload RAM bands."""
     _style_box_grid(ax)
@@ -842,7 +842,7 @@ def render_figure(
     out_base: Path,
     *,
     show_pending_kv_guides: bool = False,
-    suprkv_peak_profile: str = "suprkv_6k",
+    suprkv_peak_profile: str = "suprkv_4k",
 ) -> tuple[Path, Path]:
     configure_publication_style()
     pareto_data = json.loads(pareto_json.read_text(encoding="utf-8"))
@@ -936,8 +936,8 @@ def main() -> None:
     parser.add_argument("--hide-pending-kv-guides", action="store_true")
     parser.add_argument(
         "--suprkv-peak-profile",
-        default="suprkv_6k",
-        help="SuPr-KV budget profile plotted in Subplot (b) (default: suprkv_6k).",
+        default="suprkv_4k",
+        help="SuPr-KV budget profile plotted in Subplot (b) (default: suprkv_4k).",
     )
     args = parser.parse_args()
     render_figure(

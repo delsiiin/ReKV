@@ -2,7 +2,7 @@
 """Profile Peak GPU Memory vs. Input Frames (up to 3,000 frames) and 1-hour Persistent KV Cache.
 
 All baseline parameters strictly follow `run_methods.sh` on `llava_ov_7b` + `rvs_ego`.
-Only `suprkv` varies `budget_tokens` (2048, 4096, 6144, 8192, 10240).
+Only `suprkv` varies `budget_tokens` (with matching `qa_budget_tokens`: 2048, 4096, 6144, 8192, 10240).
 Supports 1 or more GPUs (`--gpus 0,1`), running at most ONE isolated subprocess per GPU at a time,
 streaming live progress to stdout and `outputs/per_method/<profile>.log`.
 
@@ -50,7 +50,7 @@ DEFAULT_QUESTION = "Did I serve gruel before serving potato balls?"
 
 
 def _suprkv_profile(budget_tokens: int, tag: str, *, in_subplot_b: bool) -> dict[str, Any]:
-    """Exact `suprkv_args` from `run_methods.sh`, varying only `budget_tokens`."""
+    """Exact `suprkv_args` from `run_methods.sh`, scaling `budget_tokens` & `qa_budget_tokens` together."""
     return {
         "style_key": "suprkv",
         "family": "suprkv",
@@ -63,15 +63,17 @@ def _suprkv_profile(budget_tokens: int, tag: str, *, in_subplot_b: bool) -> dict
         "params": {
             "retrieve_size": 64,
             "budget_tokens": budget_tokens,
-            "max_segment_frames": 32,
+            "qa_budget_tokens": budget_tokens,
             "recent_frames": 2,
-            "min_segment_frames": 4,
             "scoring_strategy": "frame_mean_query",
             "scoring_scope": "frame",
-            "frame_score_batch_size": 8,
-            "summary_max_new_tokens": 128,
+            "frame_score_batch_size": 1,
             "max_new_tokens": 256,
             "compression_granularity": "head",
+            "qa_decay": 0.9,
+            "distortion_exponent": 1.25,
+            "novelty_clamp": 4.0,
+            "novelty_power": 1.0,
         },
     }
 
@@ -230,10 +232,10 @@ PROFILES: dict[str, dict[str, Any]] = {
         "qa_max_new_tokens": 256,
         "params": {},
     },
-    # Additional SuPr-KV budget settings (2K, 4K, 6K, 8K, 10K; Subplot (b) uses 6K)
+    # Additional SuPr-KV budget settings (2K, 4K, 6K, 8K, 10K; Subplot (b) uses 4K matching run_methods.sh)
     "suprkv_2k": _suprkv_profile(2048, "2K", in_subplot_b=False),
-    "suprkv_4k": _suprkv_profile(4096, "4K", in_subplot_b=False),
-    "suprkv_6k": _suprkv_profile(6144, "6K", in_subplot_b=True),
+    "suprkv_4k": _suprkv_profile(4096, "4K", in_subplot_b=True),
+    "suprkv_6k": _suprkv_profile(6144, "6K", in_subplot_b=False),
     "suprkv_10k": _suprkv_profile(10240, "10K", in_subplot_b=False),
 }
 
@@ -298,15 +300,17 @@ def _load_runtime(profile: dict[str, Any], model_name: str):
             model_family=model_family(model_name),
             topk=p["retrieve_size"],
             budget_tokens=p["budget_tokens"],
+            qa_budget_tokens=p["qa_budget_tokens"],
             recent_frames=p["recent_frames"],
-            min_segment_frames=p["min_segment_frames"],
-            max_segment_frames=p["max_segment_frames"],
             scoring_strategy=p["scoring_strategy"],
             scoring_scope=p["scoring_scope"],
             frame_score_batch_size=p["frame_score_batch_size"],
             compression_granularity=p["compression_granularity"],
-            summary_max_new_tokens=p["summary_max_new_tokens"],
             max_new_tokens=p["max_new_tokens"],
+            qa_decay=p["qa_decay"],
+            distortion_exponent=p["distortion_exponent"],
+            novelty_clamp=p["novelty_clamp"],
+            novelty_power=p["novelty_power"],
         )
         return StreamingRuntime(cfg)
 

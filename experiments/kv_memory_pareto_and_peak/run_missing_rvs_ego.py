@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Run supplementary RVS-ego evaluations (`llava_ov_7b`) strictly inside `experiments/`.
 
-All presets match `run_methods.sh` defaults on `llava_ov_7b` + `rvs_ego` (`suprkv` varies
-`budget_tokens`), redirecting outputs to `experiments/kv_memory_pareto_and_peak/outputs/rvs_ego_runs/`.
+All presets match `run_methods.sh` defaults on `llava_ov_7b` + `rvs_ego` (`suprkv` scales
+`budget_tokens` and `qa_budget_tokens` together), redirecting outputs to `experiments/kv_memory_pareto_and_peak/outputs/rvs_ego_runs/`.
 """
 from __future__ import annotations
 
@@ -118,17 +118,16 @@ PRESETS: dict[str, list[str]] = {
             "--model", "llava_ov_7b",
             "--dataset", "rvs_ego",
             "--sample_fps", "0.5",
-            "--retrieve_size", "64",
+            "--qa_budget_tokens", str(budget),
             "--budget_tokens", str(budget),
-            "--max_segment_frames", "32",
             "--recent_frames", "2",
-            "--min_segment_frames", "4",
             "--scoring_strategy", "frame_mean_query",
             "--scoring_scope", "frame",
-            "--frame-score-batch-size", "8",
-            "--summary_max_new_tokens", "128",
             "--max_new_tokens", "256",
             "--compression-granularity", "head",
+            "--distortion_exponent", "1.25",
+            "--novelty_clamp", "4.0",
+            "--novelty_power", "1",
         ]
         for tag, budget in (("2k", 2048), ("4k", 4096), ("6k", 6144), ("8k", 8192), ("10k", 10240))
     },

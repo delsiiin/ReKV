@@ -1,7 +1,7 @@
 """Unified method styling and non-invasive persistent KV Cache memory accounting.
 
 All baseline configurations follow `run_methods.sh` on `llava_ov_7b` + `rvs_ego`;
-only `SuPr-KV` varies `budget_tokens`. All functions are strictly read-only over
+only `SuPr-KV` varies `budget_tokens` (with matching `qa_budget_tokens`). All functions are strictly read-only over
 external repository objects.
 """
 from __future__ import annotations
@@ -169,12 +169,16 @@ def measure_persistent_kv(method_family: str, runtime: Any, *, native_last_kv_by
         gpu_bytes = int(stats.get("persistent_cuda_bytes", stats.get("persistent_tensor_bytes", 0)))
         cpu_bytes = int(stats.get("offloaded_tensor_bytes", 0))
         total_bytes = gpu_bytes + cpu_bytes
+        bits = {str(k): int(v) for k, v in (stats.get("bits") or {}).items()}
+        head_bits = {str(k): int(v) for k, v in (stats.get("head_bits") or {}).items()}
         return {
             "total_bytes": total_bytes,
             "gpu_bytes": gpu_bytes,
             "cpu_bytes": cpu_bytes,
             "managed_total_bytes": int(stats.get("persistent_bytes", 0)) + int(stats.get("offloaded_bytes", 0)),
             "retained_frames": int(stats.get("retained_frames", 0)),
+            "bits": bits,
+            "head_bits": head_bits,
         }
 
     if method_family in ("rekv", "streamkv"):
