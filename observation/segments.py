@@ -267,9 +267,18 @@ def mean_segment_attention(query, key, heads, kv_heads, query_chunk=32, key_mask
         raise ValueError('Invalid Q/K dimensions or GQA head configuration')
     if not np.isfinite(query).all() or not np.isfinite(key).all():
         raise ValueError('Attention requires finite Q/K states')
-    if head is not None and (type(head) is not int or not 0 <= head < heads):
+    if head is None:
+        selected_heads = range(heads)
+    elif type(head) is int:
+        if not 0 <= head < heads:
+            raise ValueError('Invalid Query head')
+        selected_heads = [head]
+    elif isinstance(head, (list, tuple, range)):
+        selected_heads = list(head)
+        if not selected_heads or any(type(h) is not int or not 0 <= h < heads for h in selected_heads):
+            raise ValueError('Invalid Query head group')
+    else:
         raise ValueError('Invalid Query head')
-    selected_heads = range(heads) if head is None else [head]
     if key_mask is None:
         key_mask = np.ones(len(key), dtype=bool)
     key_mask = np.asarray(key_mask)
@@ -290,11 +299,13 @@ def mean_segment_attention(query, key, heads, kv_heads, query_chunk=32, key_mask
     return before / (len(selected_heads) * len(query)), after / (len(selected_heads) * len(query))
 
 
-def frame_query_attention(directory, result, segment_index, frame_index, layer, head='all'):
-    """Frame-mean pre-RoPE Q attends to every image key in its own segment."""
+def frame_query_attention(directory, result, segment_index, frame_index, layer, head='all', scope='segment'):
+    """Frame-mean pre-RoPE Q attends to image keys in its own segment or own frame."""
     experiment = result.get('segment_experiment', {})
     if 'frame_query_attention' not in experiment:
         raise ValueError('Frame Query means are unavailable; regenerate the observation')
+    if scope not in ('segment', 'frame'):
+        raise ValueError('Invalid scope; expected segment or frame')
     segments = experiment['segments']
     for value, upper, name in [(segment_index, len(segments), 'segment'),
                                 (frame_index, len(result['frames']), 'frame')]:
@@ -311,14 +322,27 @@ def frame_query_attention(directory, result, segment_index, frame_index, layer, 
     else:
         raise ValueError('Invalid layer')
     heads, kv_heads = result['model']['heads'], result['model']['kv_heads']
+    group = heads // kv_heads
     if head == 'all':
         selected_head = None
+        head_mode = 'all'
+        kv_head = None
+    elif isinstance(head, str) and head.startswith('kv:'):
+        suffix = head[3:]
+        if not (suffix.isascii() and suffix.isdigit() and 0 <= int(suffix) < kv_heads):
+            raise ValueError('Invalid KV head')
+        kv_head = int(suffix)
+        selected_head = range(kv_head * group, (kv_head + 1) * group)
+        head = f'kv:{kv_head}'
+        head_mode = 'kv_group'
     elif isinstance(head, str) and head.isascii() and head.isdigit() and 0 <= int(head) < heads:
         selected_head = int(head)
         head = str(selected_head)
+        kv_head = selected_head // group
+        head_mode = 'query'
     else:
         raise ValueError('Invalid Query head')
-    first, last = segment['start_frame'], segment['end_frame']
+    first, last = (frame_index, frame_index + 1) if scope == 'frame' else (segment['start_frame'], segment['end_frame'])
     count = result['sequence']['tokens_per_frame']
     total = (last - first) * count
     before, after = np.zeros(total), np.zeros(total)
@@ -339,9 +363,15 @@ def frame_query_attention(directory, result, segment_index, frame_index, layer, 
     after /= len(selected)
     offset = (frame_index - first) * count
     pre, post = before[offset:offset + count], after[offset:offset + count]
+    if head_mode == 'all':
+        head_desc = 'all heads'
+    elif head_mode == 'kv_group':
+        head_desc = f'the GQA query group of KV head {kv_head}'
+    else:
+        head_desc = 'the selected Query head'
     return dict(segment_index=segment_index, frame_index=frame_index, layer=layer, rope='pre',
-                head=head, query_heads=heads, kv_heads=kv_heads,
-                kv_head=None if selected_head is None else selected_head // (heads // kv_heads),
+                scope=scope, head=head, head_mode=head_mode, query_heads=heads, kv_heads=kv_heads,
+                kv_head=kv_head,
                 query_count=last-first, image_tokens=count, segment_tokens=total,
                 frame_token_start=result['frames'][frame_index]['token_start'],
                 pre_softmax=pre.tolist(), post_softmax=post.tolist(),
@@ -349,11 +379,15 @@ def frame_query_attention(directory, result, segment_index, frame_index, layer, 
                 frame_masses=[dict(frame_index=first+i, mass=float(row.sum()))
                               for i, row in enumerate(after.reshape(-1, count))],
                 segment_mass=float(after.sum()), scoring_strategy='frame_mean_query',
-                normalization='per frame query and head: softmax over all image tokens in the same segment; no causal mask',
-                aggregation=('separate mean of logits and probabilities over frame queries, '
-                             + ('all heads' if selected_head is None else 'the selected Query head')
-                             + ' and selected layers'),
-                compression_score='pre_softmax; each layer and frame thresholded at its own mean',
+                normalization=('per frame query and head: softmax over image tokens in the current frame; no causal mask'
+                               if scope == 'frame'
+                               else 'per frame query and head: softmax over all image tokens in the same segment; no causal mask'),
+                aggregation=('separate mean of logits and probabilities over '
+                             + ('current frame query, ' if scope == 'frame' else 'frame queries, ')
+                             + head_desc + ' and selected layers'),
+                compression_score=('pre_softmax; per-KV-head GQA mean thresholded at each frame mean'
+                                   if head_mode == 'kv_group'
+                                   else 'pre_softmax; each layer and frame thresholded at its own mean'),
                 positional_encoding='pre-RoPE Q/K; no rotation applied')
 
 

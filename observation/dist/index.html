@@ -60,8 +60,14 @@
       <label for="compressionCustomQuestions">自定义问题 · 每行一个</label><textarea id="compressionCustomQuestions" rows="4" placeholder="What is the person doing?&#10;What changed in the scene?"></textarea>
       <p class="field-note">可多选标注问题，也可输入自定义问题，合计最多 32 个。所有问题在最后一帧后依次回答，共用视频缓存；每题独立，不带入上一题回答。</p>
       <label for="compressionBudget">Memory budget / FP16 token 数</label><input id="compressionBudget" type="number" value="1024" min="1" max="10000000" required>
+      <label for="compressionQaBudget">QA 检索预算 / token 数（可选）</label><input id="compressionQaBudget" type="number" min="1" max="10000000" step="1" placeholder="默认 sink + topk × 帧token">
       <div class="field-pair"><div><label for="compressionRecent">Recent 保护帧数</label><input id="compressionRecent" type="number" value="2" min="1" max="128" required></div><div><label for="compressionTopk">检索帧数上限</label><input id="compressionTopk" type="number" value="64" min="1" max="512" required></div></div>
       <label for="compressionMaxSegment">每段最多帧数</label><input id="compressionMaxSegment" type="number" value="32" min="1" max="128" required>
+      <details class="pyramid-params">
+        <summary>金字塔调度参数（高级）</summary>
+        <div class="field-pair"><div><label for="compressionQaDecay">QA 衰减系数</label><input id="compressionQaDecay" type="number" value="0.9" min="0.001" max="1" step="any" required></div><div><label for="compressionDistortionExp">失真曲线指数</label><input id="compressionDistortionExp" type="number" value="1.25" min="0.05" step="any" required></div></div>
+        <div class="field-pair"><div><label for="compressionNoveltyClamp">新颖度上限</label><input id="compressionNoveltyClamp" type="number" value="4.0" min="1" step="any" required></div><div><label for="compressionNoveltyPower">新颖度幂次</label><input id="compressionNoveltyPower" type="number" value="1.0" min="0" step="any" required></div></div>
+      </details>
       <label class="check-label"><input id="observeHeadRetrieval" type="checkbox"> 对比各 KV head 独立 Top-K 与实际选帧</label>
       <label class="check-label"><input id="observeHeadBudget" type="checkbox"> EgoSchema 逐头帧预算实验（覆盖、配额交换、五选一问答）</label>
       <div id="headBudgetControls" hidden>
@@ -97,15 +103,26 @@
     <section class="panel"><div class="panel-heading"><div><h2>压缩前后显存</h2><p id="compressionMemoryNote" class="muted"></p></div></div><div id="compressionMemoryTable" class="compression-scroll"></div><div id="compressionMemoryChart"></div><label for="compressionFrame">选择输入进度</label><input id="compressionFrame" type="range" min="0" max="0" value="0"><p id="compressionFrameReadout" class="spatial-readout" aria-live="polite"></p><p class="tiny">持久 KV 统计去重后的张量 storage，含量化参数与位置索引；CUDA 分配量包含模型和工作缓冲。峰值单独测量。预算在每个评分批次或段提交完成后强制满足。</p></section>
     <section id="compressionFrameStatesPanel" class="panel">
       <div class="panel-heading"><div><h2>每帧缓存状态</h2><p id="compressionFrameStatesMeta" class="muted"></p></div><button id="compressionFrameStatesCsv" type="button" class="text-button">↓ 当前状态 CSV</button></div>
-      <div class="cache-state-controls"><label for="compressionStateSide">缓存版本<select id="compressionStateSide"><option value="after">压缩后</option><option value="before">压缩前 · 原精度</option></select></label><label for="compressionStateLayer">语言模型层<select id="compressionStateLayer"><option value="all">全部层 · 每层平均</option></select></label><button id="compressionStateFinal" class="text-button" type="button">查看最终状态</button></div>
+      <div class="cache-state-controls"><label for="compressionStateSide">缓存版本<select id="compressionStateSide"><option value="after">压缩后</option><option value="before">压缩前 · 原精度</option></select></label><label for="compressionStateLayer">语言模型层<select id="compressionStateLayer"><option value="all">全部层 · 每层平均</option></select></label><label for="compressionStateHead">KV Head<select id="compressionStateHead"><option value="all">全部 KV head 平均</option></select></label><button id="compressionStateFinal" class="text-button" type="button">查看最终状态</button></div>
       <div class="cache-playback-controls">
         <button id="compressionStatePrev" class="text-button" type="button">← 上一步</button><button id="compressionStatePlay" class="text-button" type="button" aria-pressed="false">播放</button><button id="compressionStateNext" class="text-button" type="button">下一步 →</button>
         <label for="compressionStateSpeed">回放速度<select id="compressionStateSpeed"><option value="1000">1× · 每步 1 秒</option><option value="500">2×</option><option value="250">4×</option></select></label>
         <label id="compressionStateFollowLabel" class="check-label" hidden><input id="compressionStateFollow" type="checkbox" checked> 实时跟随最新状态</label>
       </div><label for="compressionStateProgress" class="tiny">缓存状态进度（与上方显存曲线同步）</label><input id="compressionStateProgress" type="range" min="0" max="0" value="0"><p id="compressionStatePlaybackStatus" class="tiny" aria-live="polite"></p>
-      <div class="cache-state-legend"><span><i class="cache-bit-16"></i>原精度</span><span><i class="cache-bit-8"></i>8bit</span><span><i class="cache-bit-4"></i>4bit</span><span><i class="cache-bit-2"></i>2bit</span><span><i class="cache-bit-deleted"></i>已删除</span></div>
-      <p class="tiny">同一 segment 使用相同底色，左侧色线标记分段；底色与精度色条含义不同。与进度滑块联动，各层独立压缩；全部层视图展示每层平均数量及层间范围，不把跨层计数当作单帧 token 数。K/V 共用的一个 token 位置计一次，sink 不计入帧。平均位宽仅统计剩余 token，不含量化参数与填充。</p>
+      <div class="cache-state-legend"><span><i class="cache-bit-16"></i>原精度</span><span><i class="cache-bit-8"></i>8bit</span><span><i class="cache-bit-4"></i>4bit</span><span><i class="cache-bit-2"></i>2bit</span><span><i class="cache-bit-0"></i>单 head 0-bit 淘汰</span><span><i class="cache-bit-deleted"></i>低分剪枝 / 已删除</span></div>
+      <p class="tiny">同一 segment 使用相同底色，左侧色线标记分段；底色与精度色条含义不同。支持按层或单个 KV head 查看，直观区分低分 token 剪枝与单 head 0-bit 淘汰。K/V 共用的一个 token 位置计一次，sink 不计入帧。</p>
+      <div id="compressionPyramidWrap" hidden>
+        <details>
+          <summary>Layer × KV Head 金字塔位宽分布矩阵（当前快照）</summary>
+          <p id="compressionPyramidMeta" class="tiny"></p>
+          <div id="compressionPyramidMatrix" class="compression-scroll"></div>
+        </details>
+      </div>
       <div id="compressionFrameStates" class="compression-scroll"></div>
+    </section>
+    <section id="compressionRateDiagPanel" class="panel" hidden>
+      <div class="panel-heading"><div><h2>金字塔调度信号诊断（_HeadRateTable）</h2><p id="compressionRateDiagMeta" class="muted"></p></div><button id="compressionRateDiagJson" type="button" class="text-button">↓ 诊断 JSON</button></div>
+      <div id="compressionRateDiagSummary" class="compression-scroll"></div>
     </section>
     <section class="panel"><div class="panel-heading"><div><h2>各阶段耗时与新增开销</h2><p class="muted">互斥阶段计时：子阶段从父阶段扣除，避免重复累计。CUDA 在计时边界同步。</p></div><button id="compressionCsv" type="button" class="text-button">↓ 开销 CSV</button></div><div id="compressionCostChart"></div><div id="compressionCostTable" class="compression-scroll"></div><p id="compressionTimingNote" class="tiny"></p></section>
     <section id="compressionSummariesPanel" class="panel" hidden>
@@ -123,13 +140,13 @@
     </section>
     <section class="panel"><div class="panel-heading"><h2>多问题 · 压缩前后回答</h2><span id="compressionAnswerStatus" class="tag"></span></div><label for="compressionAnswerQuestion">查看问题</label><select id="compressionAnswerQuestion"></select><p id="compressionQuestion" class="answer-question"></p><p id="compressionContext" class="muted"></p><div class="answer-columns"><div><div class="eyebrow">BEFORE / 原精度</div><p id="compressionBeforeAnswer" class="answer-text"></p><p id="compressionBeforeMeta" class="tiny"></p></div><div class="reference-answer"><div class="eyebrow">AFTER / 压缩缓存</div><p id="compressionAfterAnswer" class="answer-text"></p><p id="compressionAfterMeta" class="tiny"></p></div></div><details><summary>参考答案（不参与推理）</summary><p id="compressionReference"></p></details></section>
     <section id="headRetrievalPanel" class="panel" hidden>
-      <div class="panel-heading"><h2>KV head 独立 Top-K 与层实际 Top-K</h2><a id="headRetrievalDownload" class="text-button" download hidden>↓ 当前层原始分数 JSON</a></div>
+      <div class="panel-heading"><h2>KV head 检索选帧与层并集对照</h2><a id="headRetrievalDownload" class="text-button" download hidden>↓ 当前层原始分数 JSON</a></div>
       <p id="headRetrievalQuestion" class="answer-question"></p>
       <div class="cache-state-controls">
         <label>缓存版本<select id="headRetrievalSide"><option value="before">压缩前</option><option value="after">压缩后</option></select></label>
         <label>语言模型层<select id="headRetrievalLayer"></select></label>
       </div>
-      <p class="muted">每个 KV head 汇总本组 Query head 的原始分数，在相同名额下独立选帧。表头标出本层实际用于回答的帧。每行的重合率为共同入选帧数除以该 head 独立入选帧数。「仅评分」从分子和分母中都扣除近期保护帧。</p>
+      <p id="headRetrievalDesc" class="muted">展示各 KV head 实际按 token 预算独立选出的帧与层并集的对照，区分单 head 0-bit 淘汰与整帧淘汰；兼容旧版共享 Top-K 记录。</p>
       <p id="headRetrievalLegend" class="tiny" aria-live="polite"></p>
       <div id="headRetrievalMap" class="compression-scroll"></div>
       <div id="headRetrievalPages" class="cache-state-controls" hidden>
@@ -192,17 +209,18 @@
       <p class="tiny">RoPE 前取原生 q_proj / k_proj 输出，RoPE 后取模型实际旋转后的 Q/K，均使用原生 GQA head 对应关系。两组采用相同的 summary-Key mask。summary 仍独立编码，RoPE 使用各自输入的原生位置编号（未将 summary 重定位到视频之后）。遮罩作用于观察分布，不改变原模型 forward；这是跨输入 QK 对照，并非完整上下文中的原生注意力。</p>
     </section>
     <section id="frameQueryPanel" class="panel" hidden>
-      <div class="panel-heading"><div><h2>帧均值 Query → 本段 Key 注意力分布</h2><p id="frameQueryMeta" class="muted"></p></div><button id="exportFrameQueryCsv" class="text-button" type="button" disabled>↓ 当前帧 CSV</button></div>
+      <div class="panel-heading"><div><h2>帧均值 Query → Key 注意力分布</h2><p id="frameQueryMeta" class="muted"></p></div><button id="exportFrameQueryCsv" class="text-button" type="button" disabled>↓ 当前帧 CSV</button></div>
       <div class="similarity-controls">
+        <label for="frameQueryScope">评分范围<select id="frameQueryScope"><option value="segment">Segment 分段（段内交叉）</option><option value="frame">逐帧独立（frame）</option></select></label>
         <label for="frameQueryLayer">注意力层<select id="frameQueryLayer"></select></label>
-        <label for="frameQueryHead">Query Head<select id="frameQueryHead"></select></label>
+        <label for="frameQueryHead">Head / GQA 组<select id="frameQueryHead"></select></label>
         <label for="frameQuerySegment">Segment / Query 与 Key<select id="frameQuerySegment"></select></label>
         <label for="frameQueryFrame">段内图片帧<select id="frameQueryFrame"></select></label>
       </div>
-      <p class="muted">每帧图片 token 的 RoPE 前 Q 沿 token 维求均值，保留各 head，再按帧序组成段 Query。默认平均全部 heads；选择单个 Query Head 后仅平均本段帧 Query，使用原生 GQA 对应的 KV head。全部层模式再平均各层同编号 head。检索本段全部图片 Key，无因果遮罩；切帧不改变 softmax 归一化范围。段、帧和层与上方面板联动，Head 独立选择。</p>
+      <p class="muted">每帧图片 token 的 RoPE 前 Q 沿 token 维求均值，保留各 head。支持切换 Segment 分段与逐帧独立（frame）范围，并可选择全部 Heads 平均、单个 KV Head（GQA 组平均，对齐逐 KV head 压缩口径）或单个 Query Head。</p>
       <p id="frameQueryMass" class="muted"></p><div id="frameQueryMaps"></div>
       <p id="frameQueryReadout" class="spatial-readout" aria-live="polite"></p>
-      <p class="tiny">各图独立使用当前帧 min–max 色阶，跨 head 比较请读取原始分数。实际压缩使用全部 heads 平均的 Softmax 前分数，逐层按帧内均值分类；单 head 与全部层剪枝图仅作预览。普通观察来自完整视频 prefill，实际压缩来自流式上下文，Q/K 数值可能不同。</p>
+      <p class="tiny">各图独立使用当前帧 min–max 色阶，跨 head 比较请读取原始分数。逐帧 + KV Head（GQA 组平均）视图的 Softmax 前帧内均值剪枝与线上 --scoring_strategy frame_mean_query --scoring_scope frame --compression-granularity head 公式一致；普通观察来自完整视频 prefill，实际压缩来自流式上下文，Q/K 数值可能不同。</p>
     </section>
     <section id="answerPanel" class="panel" hidden><div class="panel-heading"><h2>模型回答</h2><span id="answerStatus" class="tag"></span></div><p id="answerQuestion" class="answer-question"></p><div class="answer-columns"><div><div class="eyebrow">MODEL RESPONSE</div><p id="modelAnswer" class="answer-text"></p></div><div class="reference-answer"><div class="eyebrow">REFERENCE ANSWER</div><p id="referenceAnswer" class="answer-text"></p></div></div><p id="answerMeta" class="muted"></p></section>
     <details id="inputDetails" class="panel" hidden><summary>本次模型输入与采样信息</summary><pre id="inputMetadata"></pre></details>

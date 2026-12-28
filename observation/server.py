@@ -30,6 +30,7 @@ def validate_params(raw, dataset, default_dtype='float16'):
                'max_new_tokens', 'video_window_size', 'segment_enabled', 'segment_ema_alpha',
                'segment_threshold_multiplier', 'segment_min_frames', 'summary_max_new_tokens',
                'compression_budget_tokens', 'compression_topk', 'compression_recent_frames', 'compression_max_segment_frames',
+               'qa_budget_tokens', 'qa_decay', 'distortion_exponent', 'novelty_clamp', 'novelty_power',
                'question_indices', 'custom_questions', 'summarizer_model_path', 'scoring_strategy', 'compression_granularity',
                'frame_score_batch_size', 'scoring_scope', 'offload_enabled', 'observe_head_retrieval',
                'observe_head_budget', 'head_budget_videos', 'head_budget_calibration'}
@@ -149,6 +150,27 @@ def validate_params(raw, dataset, default_dtype='float16'):
             raise ValueError('检索帧数不能小于 recent 保护帧数')
         if compression['compression_max_segment_frames'] < segment['segment_min_frames']:
             raise ValueError('段帧数上限不能小于最少帧数')
+        qa_budget = raw.get('qa_budget_tokens')
+        if qa_budget is not None and (type(qa_budget) is not int or not 1 <= qa_budget <= 10000000):
+            raise ValueError('qa_budget_tokens must be a positive integer or null')
+        compression['qa_budget_tokens'] = qa_budget
+        qa_decay = raw.get('qa_decay', 0.9)
+        if type(qa_decay) not in (int, float) or not math.isfinite(qa_decay) or not (0 < qa_decay <= 1):
+            raise ValueError('qa_decay must be finite and in (0, 1]')
+        compression['qa_decay'] = float(qa_decay)
+        distortion_exponent = raw.get('distortion_exponent', 1.25)
+        if (type(distortion_exponent) not in (int, float)
+                or not math.isfinite(distortion_exponent) or distortion_exponent <= 0):
+            raise ValueError('distortion_exponent must be a positive finite number')
+        compression['distortion_exponent'] = float(distortion_exponent)
+        novelty_clamp = raw.get('novelty_clamp', 4.0)
+        if type(novelty_clamp) not in (int, float) or not math.isfinite(novelty_clamp) or novelty_clamp < 1:
+            raise ValueError('novelty_clamp must be a finite number >= 1')
+        compression['novelty_clamp'] = float(novelty_clamp)
+        novelty_power = raw.get('novelty_power', 1.0)
+        if type(novelty_power) not in (int, float) or not math.isfinite(novelty_power) or novelty_power < 0:
+            raise ValueError('novelty_power must be a finite number >= 0')
+        compression['novelty_power'] = float(novelty_power)
     return dict(sample_id=sample_id, dtype=dtype, max_frames=max_frames, sample_fps=float(fps),
                 start_time=float(start), mode=mode, question_index=question, max_new_tokens=max_new_tokens,
                 video_window_size=video_window, **segment, **compression)
@@ -193,7 +215,11 @@ class ObservationService:
                 paths += sorted(p for p in summary_path.iterdir() if p.is_file())
         signature = [(str(p), p.stat().st_size, p.stat().st_mtime_ns) for p in paths]
         code = hashlib.sha256()
-        for p in sorted(list(Path(__file__).parent.glob('*.py')) + list((ROOT/'model/suprkv').glob('*.py')) + [ROOT/'model/rekv/patch.py']):
+        source_files = (list(Path(__file__).parent.glob('*.py'))
+                        + list((ROOT/'model/suprkv').glob('*.py'))
+                        + list((ROOT/'model/suprkv').glob('*.c'))
+                        + [ROOT/'model/rekv/patch.py'])
+        for p in sorted(source_files):
             code.update(p.read_bytes())
         versions = {name: importlib.metadata.version(name) for name in ['torch', 'transformers', 'numpy']}
         value = dict(params=params, files=signature, code=code.hexdigest(), versions=versions,
@@ -293,7 +319,7 @@ class ObservationService:
                 result['segment_experiment']['token_similarity']['url'] = f'/api/token-similarity/{job_id}'
                 result['segment_experiment']['segment_attention']['url'] = f'/api/segment-attention/{job_id}'
                 result['segment_experiment']['frame_query_attention']['url'] = f'/api/frame-query-attention/{job_id}'
-            result.update(schema_version=31, job_id=job_id, sample=record, parameters=params,
+            result.update(schema_version=32, job_id=job_id, sample=record, parameters=params,
                           sampling=sampling, total_elapsed_seconds=time.monotonic() - started)
             check_cancel()
             temporary = directory / 'result.tmp'
@@ -353,14 +379,14 @@ class ObservationService:
             result = json.loads((directory / 'result.json').read_text(encoding='utf-8'))
             return segment_attention(directory, result, summary, segment, frame, layer, rope)
 
-    def frame_query_attention(self, job_id, segment, frame, layer, head='all'):
+    def frame_query_attention(self, job_id, segment, frame, layer, head='all', scope='segment'):
         from observation.segments import frame_query_attention
         if not re.fullmatch(r'[a-f0-9]{24}', job_id):
             raise ValueError('Invalid job id')
         with self.similarity_lock:
             directory = self.cache / job_id
             result = json.loads((directory / 'result.json').read_text(encoding='utf-8'))
-            return frame_query_attention(directory, result, segment, frame, layer, head)
+            return frame_query_attention(directory, result, segment, frame, layer, head, scope=scope)
 
 
 def handler_for(service):
@@ -407,10 +433,11 @@ def handler_for(service):
                 if match:
                     query = parse_qs(parsed.query, keep_blank_values=True)
                     required = {'segment', 'frame', 'layer'}
-                    if not required <= set(query) <= required | {'head'} or any(len(v) != 1 for v in query.values()):
-                        raise ValueError('Expected segment, frame, layer and optional head exactly once')
-                    return self.send_json(service.frame_query_attention(match[1], int(query['segment'][0]),
-                        int(query['frame'][0]), query['layer'][0], query.get('head', ['all'])[0]))
+                    if not required <= set(query) <= required | {'head', 'scope'} or any(len(v) != 1 for v in query.values()):
+                        raise ValueError('Expected segment, frame, layer and optional head/scope exactly once')
+                    return self.send_json(service.frame_query_attention(
+                        match[1], int(query['segment'][0]), int(query['frame'][0]),
+                        query['layer'][0], query.get('head', ['all'])[0], query.get('scope', ['segment'])[0]))
                 match = re.fullmatch(r'/api/segment-attention/([a-f0-9]{24})', path)
                 if match:
                     query = parse_qs(parsed.query, keep_blank_values=True)

@@ -1953,7 +1953,20 @@ class CacheSnapshot:
                 owner._record_snapshot_selective(self.question_id, layer, (is_selective,) * num_heads)
         selected.sort(key=chronological)
         if self.on_retrieval is not None:
-            self.on_retrieval(layer, [f.frame_id for f in available], head_scores, [f.frame_id for f in selected])
+            if getattr(self.on_retrieval, '_accepts_head_details', False):
+                details = dict(
+                    selected_by_head=ids_by_head,
+                    budget_tokens=budget_tokens,
+                    sink_tokens=int(self.sink[layer][0].shape[1]),
+                    head_token_counts={
+                        str(f.frame_id): list(f.layers[layer].head_token_counts())
+                        for f in (*available, *recent)
+                    },
+                )
+                self.on_retrieval(layer, [f.frame_id for f in available], head_scores,
+                                  [f.frame_id for f in selected], details=details)
+            else:
+                self.on_retrieval(layer, [f.frame_id for f in available], head_scores, [f.frame_id for f in selected])
         return selected, ids_by_head
 
     def retrieve_layer(self, layer, query, topk=64, profiler=None, *,
@@ -3243,19 +3256,25 @@ class StreamingKVCache:
     def _enforce_budget_headwise(self, candidate_ids):
         table = self._head_table
         cand_set = set(candidate_ids)
-        table.sync_novelty(self.frames)
-        table.sync_r8(self.frames, candidate_ids, self.group_size, candidate_set=cand_set)
-        table.sync_meta(self.frames, candidate_ids, self.group_size, candidate_set=cand_set)
-        event_state = table.begin_event(candidate_ids, self.next_id, self.recent_frames)
+        with measure(self.profiler, 'budget_planning'):
+            table.sync_novelty(self.frames)
+            table.sync_r8(self.frames, candidate_ids, self.group_size, candidate_set=cand_set)
+            table.sync_meta(self.frames, candidate_ids, self.group_size, candidate_set=cand_set)
+            event_state = table.begin_event(candidate_ids, self.next_id, self.recent_frames)
         if event_state is None:
             return
         ran_quantization = False
         while self._persistent_ledger.total >= self.budget:
             deficit = self._persistent_ledger.total - self.budget + 1
-            has_lower, has_evict, planned = table.plan_batch(event_state, deficit)
+            with measure(self.profiler, 'budget_planning'):
+                has_lower, has_evict, planned = table.plan_batch(event_state, deficit)
             if not planned:
                 break
-            if has_lower:
+            if has_lower and has_evict:
+                ran_quantization = True
+                with measure(self.profiler, 'head_budget_update'):
+                    deleted_fids, refined_slots = self._apply_head_updates_batch(planned)
+            elif has_lower:
                 ran_quantization = True
                 with measure(self.profiler, 'quantization'):
                     deleted_fids, refined_slots = self._apply_head_lowering_batch(planned)
@@ -3266,7 +3285,8 @@ class StreamingKVCache:
                         pass
                 with measure(self.profiler, 'frame_eviction'):
                     deleted_fids, refined_slots = self._apply_head_eviction_batch(planned)
-            table.refresh_event_r8(event_state, deleted_fids, refined_slots)
+            with measure(self.profiler, 'budget_planning'):
+                table.refresh_event_r8(event_state, deleted_fids, refined_slots)
 
     def _apply_head_updates_batch(self, selected):
         from .batch_quantization import update_compact_layers
@@ -4331,6 +4351,127 @@ class StreamingKVCache:
                     open_frames=len(self._open_ids),
                     bits=dict(self._bits), head_bits=dict(self._head_bits),
                     counts=dict(self.counts), last_event=dict(self.last_event))
+
+    @torch.inference_mode()
+    def rate_table_diagnostics(self, *, max_frames=256):
+        """Detached CPU summary and per-slot snapshot of `_HeadRateTable` scheduling signals."""
+        table = self._head_table
+        if table is None or not self.frames:
+            return None
+        resident_fids = [
+            fid for fid in sorted(self.frames)
+            if self.frames[fid].closed and any(e.high_offsets is not None for e in self.frames[fid].layers)
+        ]
+        if not resident_fids:
+            return None
+        table.sync_novelty(self.frames)
+        cand_set = set(resident_fids)
+        table.sync_r8(self.frames, resident_fids, self.group_size, candidate_set=cand_set)
+        table.sync_meta(self.frames, resident_fids, self.group_size, candidate_set=cand_set)
+        state = table.begin_event(resident_fids, self.next_id, self.recent_frames)
+        if state is None:
+            return None
+        fids = state['fids']
+        row_t = state['row_t']
+        bits_arr = state['bits'].cpu().tolist()
+        rel_nov_arr = table.rel_nov.index_select(0, row_t).cpu().tolist()
+        r8_arr = state['r8'].cpu().tolist()
+        qa_prob_arr = table.qa_prob.index_select(0, row_t).cpu().tolist()
+        hits_arr = state['hits'].cpu().tolist()
+        imp_arr = state['importance'].cpu().tolist()
+        cost_arr = state['cost'].cpu().tolist()
+        recent = set(self.recent_ids)
+
+        def clean_float(val):
+            return round(float(val), 6) if math.isfinite(val) else None
+
+        bit_dist = {'16': 0, '8': 0, '4': 0, '2': 0, '0': 0}
+        layer_head_summary = []
+        for l_idx in range(table.num_layers):
+            h_cnt = table.kv_heads[l_idx]
+            layer_rows = []
+            for h_idx in range(h_cnt):
+                bcounts = {'16': 0, '8': 0, '4': 0, '2': 0, '0': 0}
+                alive = 0
+                bit_sum = 0.0
+                nov_sum = 0.0
+                r8_sum = 0.0
+                qa_sum = 0.0
+                hit_sum = 0.0
+                for m_idx in range(len(fids)):
+                    b = int(bits_arr[m_idx][l_idx][h_idx])
+                    key = str(b) if str(b) in bcounts else '0'
+                    bcounts[key] += 1
+                    bit_dist[key] += 1
+                    if b > 0:
+                        alive += 1
+                        bit_sum += b
+                        nv = rel_nov_arr[m_idx][l_idx][h_idx]
+                        r8v = r8_arr[m_idx][l_idx][h_idx]
+                        if math.isfinite(nv):
+                            nov_sum += nv
+                        if math.isfinite(r8v):
+                            r8_sum += r8v
+                    qv = qa_prob_arr[m_idx][l_idx][h_idx]
+                    hv = hits_arr[m_idx][l_idx][h_idx]
+                    if math.isfinite(qv):
+                        qa_sum += qv
+                    if math.isfinite(hv):
+                        hit_sum += hv
+                layer_rows.append(dict(
+                    layer=l_idx, head=h_idx,
+                    alive_frames=alive,
+                    total_resident_frames=len(fids),
+                    bit_counts=bcounts,
+                    mean_bits=round(bit_sum / alive, 4) if alive else None,
+                    mean_rel_nov=round(nov_sum / alive, 4) if alive else None,
+                    mean_r8=round(r8_sum / alive, 6) if alive else None,
+                    total_qa_prob=round(qa_sum, 6),
+                    total_hits=round(hit_sum, 4),
+                ))
+            layer_head_summary.append(layer_rows)
+
+        if max_frames is None or len(fids) <= max_frames:
+            sample_indices = list(range(len(fids)))
+            truncated = False
+        else:
+            step = max(1, len(fids) // max_frames)
+            sample_indices = list(range(0, len(fids), step))
+            if sample_indices[-1] != len(fids) - 1:
+                sample_indices.append(len(fids) - 1)
+            truncated = True
+
+        frame_rows = []
+        for m_idx in sample_indices:
+            fid = fids[m_idx]
+            frame_rows.append(dict(
+                frame_id=fid,
+                protected=fid in recent,
+                bits=[[int(bits_arr[m_idx][l][h]) for h in range(table.kv_heads[l])] for l in range(table.num_layers)],
+                rel_nov=[[clean_float(rel_nov_arr[m_idx][l][h]) for h in range(table.kv_heads[l])] for l in range(table.num_layers)],
+                r8=[[clean_float(r8_arr[m_idx][l][h]) for h in range(table.kv_heads[l])] for l in range(table.num_layers)],
+                qa_prob=[[clean_float(qa_prob_arr[m_idx][l][h]) for h in range(table.kv_heads[l])] for l in range(table.num_layers)],
+                hits=[[clean_float(hits_arr[m_idx][l][h]) for h in range(table.kv_heads[l])] for l in range(table.num_layers)],
+                importance=[[clean_float(imp_arr[m_idx][l][h]) for h in range(table.kv_heads[l])] for l in range(table.num_layers)],
+                cost=[[clean_float(cost_arr[m_idx][l][h]) if int(bits_arr[m_idx][l][h]) > 0 else None
+                       for h in range(table.kv_heads[l])] for l in range(table.num_layers)],
+            ))
+        return dict(
+            num_layers=table.num_layers,
+            kv_heads=list(table.kv_heads),
+            resident_frame_count=len(fids),
+            frames_truncated=truncated,
+            config=dict(
+                ema_alpha=table.ema_alpha,
+                qa_decay=self.qa_decay,
+                distortion_exponent=table.distortion_exponent,
+                novelty_clamp=table.novelty_clamp,
+                novelty_power=table.novelty_power,
+            ),
+            bit_distribution=bit_dist,
+            layer_head_summary=layer_head_summary,
+            frames=frame_rows,
+        )
 
     def audit_accounting(self):
         """Slow independent verification for tests/debugging, never budget checks."""

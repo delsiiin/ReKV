@@ -48,3 +48,14 @@
 .budget-curves svg { display: block; width: 100%; max-height: 220px; }
 .budget-curves text, .budget-legend, .budget-curves figcaption { font-size: 12px; color: var(--muted); fill: var(--muted); }
 .budget-legend { display: flex; gap: 1.2em; justify-content: center; }
+/* Pyramid mixed-precision, per-head 0-bit eviction and rate diagnostics. */
+.cache-bit-0 { background: #c96f63; }
+.retrieval-matrix .head-evicted { color: #6e261f; background: #e8cfc9; }
+.pyramid-params { margin: 12px 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: #fafcfd; }
+.pyramid-params summary { font-weight: 600; color: var(--ink); }
+.pyramid-matrix { border-collapse: separate; border-spacing: 3px; width: 100%; font-size: 11px; font-variant-numeric: tabular-nums; margin: 10px 0 14px; }
+.pyramid-matrix th, .pyramid-matrix td { padding: 4px 6px; text-align: center; background: #f7f9fa; border-radius: 3px; white-space: nowrap; }
+.pyramid-matrix th { color: var(--muted); font-weight: 600; }
+.pyramid-cell-bar { display: flex; height: 8px; min-width: 56px; border-radius: 2px; overflow: hidden; background: #e5ecef; margin-bottom: 2px; }
+.pyramid-cell-bar > span { display: block; height: 100%; }
+.pyramid-matrix td small { display: block; font-size: 10px; color: var(--muted); }

@@ -54,26 +54,49 @@ def head_probabilities(logits, heads, dim, *, history_count=None, causal_questio
     return probabilities.reshape(heads, -1, scores.shape[1], hist).mean((1, 2)).cpu().numpy()
 
 
-def allocations(prob, k):
+def allocations(prob, k, alive=None):
     heads, frames = prob.shape
-    if k == 0:
+    if k == 0 or frames == 0:
         return np.zeros(heads, dtype=int)
-    winners = np.argsort(-prob.ravel(), kind='stable')[:heads*k]
+    if alive is not None:
+        alive_arr = np.asarray(alive, dtype=bool)
+        masked = np.where(alive_arr, prob, -np.inf)
+        total = min(heads * k, int(alive_arr.sum()))
+        if total == 0:
+            return np.zeros(heads, dtype=int)
+        winners = np.argsort(-masked.ravel(), kind='stable')[:total]
+    else:
+        winners = np.argsort(-prob.ravel(), kind='stable')[:heads*k]
     return np.bincount(winners // frames, minlength=heads)
 
 
 def fixed_allocation(fractions, slots, capacity):
     target = np.asarray(fractions) * slots
+    cap = np.broadcast_to(np.asarray(capacity), target.shape)
     counts = np.zeros(len(target), dtype=int)
-    for _ in range(slots):
-        deficit = np.where(counts < capacity, target - counts, -np.inf)
+    limit = min(int(slots), int(cap.sum()))
+    for _ in range(limit):
+        deficit = np.where(counts < cap, target - counts, -np.inf)
+        if not np.isfinite(deficit).any():
+            break
         counts[deficit.argmax()] += 1
     return counts
 
 
-def pick_frames(orders, quotas, candidates, recent):
-    return [sorted([candidates[j] for j in order[:n]] + list(recent))
-            for order, n in zip(orders, quotas, strict=True)]
+def pick_frames(orders, quotas, candidates, recent, alive=None):
+    if alive is None:
+        return [sorted([candidates[j] for j in order[:n]] + list(recent))
+                for order, n in zip(orders, quotas, strict=True)]
+    picked = []
+    for h, (order, n) in enumerate(zip(orders, quotas, strict=True)):
+        row = []
+        for j in order:
+            if len(row) >= n:
+                break
+            if alive[h][j]:
+                row.append(candidates[j])
+        picked.append(sorted(row + list(recent)))
+    return picked
 
 
 def prefix_lengths(cache):
@@ -138,30 +161,35 @@ class RetrievalProbe:
         candidates = [f.frame_id for f in available]
         recent = self.snapshot.recent_ids
         heads = self.snapshot.sink[layer][0].shape[0]
+        alive = np.array([[f.layers[layer].head_token_counts()[h] > 0 for f in available]
+                          for h in range(heads)], dtype=bool)
+        alive_counts = alive.sum(axis=1)
         k = min(topk-len(recent), len(candidates))
         prob = prob_tensor.cpu().numpy()
-        orders = np.argsort(-prob, axis=1, kind='stable')
-        quotas = np.full(heads, k)
+        masked_prob = np.where(alive, prob, -np.inf)
+        orders = np.argsort(-masked_prob, axis=1, kind='stable')
+        quotas = np.minimum(np.full(heads, k), alive_counts)
         if self.policy == 'native':
             orders = [native_order] * heads
         elif self.policy == 'shared_prob':
             orders = [np.argsort(-prob.mean(axis=0), kind='stable')] * heads
         elif self.policy == 'adaptive':
-            quotas = allocations(prob, k)
+            quotas = allocations(prob, k, alive=alive)
         elif self.policy == 'fixed':
-            quotas = fixed_allocation(self.fixed[layer], heads*k, len(candidates))
+            quotas = fixed_allocation(self.fixed[layer], heads*k, alive_counts)
         elif self.policy == 'full':
-            quotas[:] = len(candidates)
+            quotas = alive_counts.copy()
             self.full_queries.append(query.detach())
             if not batched:
                 self.full_keys[layer] = question_key.detach()
         elif self.policy != 'equal':
             raise ValueError(f'Unknown policy {self.policy}')
-        ids = pick_frames(orders, quotas, candidates, recent)
+        ids = pick_frames(orders, quotas, candidates, recent, alive=alive)
         past = self.materialize(layer, ids, position_bias, query.dtype)
         sink = self.snapshot.sink[layer][0].shape[1]
         self.layers.append(dict(candidate_ids=candidates, selected=ids, history_quotas=quotas.tolist(),
-                                visual_tokens=[n-sink for n in prefix_lengths(past)], prob=prob))
+                                visual_tokens=[n-sink for n in prefix_lengths(past)], prob=prob,
+                                alive=alive))
         return past, tuple(sorted(set(itertools.chain.from_iterable(ids))))
 
 
@@ -208,7 +236,7 @@ def reference_curves(engine, probe, past):
             frame_mass = cumulative[torch.as_tensor(boundaries, device=q.device)].diff().tolist()
             by_id = dict(zip(rec['selected'][h], frame_mass, strict=True))
             order = np.argsort(-rec['prob'][h], kind='stable')
-            history = np.array([by_id[f] for f in rec['candidate_ids']])
+            history = np.array([by_id.get(f, 0.0) for f in rec['candidate_ids']])
             rows.append(dict(history_mass=float(history.sum()), mass_by_frame=history.tolist(),
                              rank=order.tolist(), coverage=(history[order].cumsum()/history.sum()).tolist()
                              if history.sum() > 0 else None))
@@ -257,30 +285,42 @@ def score_swaps(engine, probe, equal_past, score, layers, requested, rng):
     for layer in layers:
         rec = probe.layers[layer]
         p = rec['prob']
-        orders = np.argsort(-p, axis=1, kind='stable')
-        k = rec['history_quotas'][0]
-        amount = min(requested, k, p.shape[1]-k)
-        if not amount or len(p) < 2:
+        alive = rec.get('alive')
+        masked_p = np.where(alive, p, -np.inf) if alive is not None else p
+        orders = np.argsort(-masked_p, axis=1, kind='stable')
+        quotas_base = rec['history_quotas']
+        alive_counts = alive.sum(axis=1) if alive is not None else np.full(len(p), p.shape[1], dtype=int)
+        if len(p) < 2:
             continue
-        pairs = list(itertools.permutations(range(len(p)), 2))
-        def gain(pair):
-            donor, dest = pair
-            return float(p[dest, orders[dest, k:k+amount]].sum() - p[donor, orders[donor, k-amount:k]].sum())
-        best = max(pairs, key=gain)
-        others = [pair for pair in pairs if pair not in (best, best[::-1])]
-        directions = [('suggested', best), ('reverse', best[::-1])]
+        pairs = []
+        for donor, dest in itertools.permutations(range(len(p)), 2):
+            amt = min(requested, int(quotas_base[donor]), int(alive_counts[dest]) - int(quotas_base[dest]))
+            if amt > 0:
+                pairs.append((donor, dest, amt))
+        if not pairs:
+            continue
+        def gain(triple):
+            donor, dest, amt = triple
+            kd, kr = int(quotas_base[donor]), int(quotas_base[dest])
+            return float(p[dest, orders[dest, kr:kr+amt]].sum() - p[donor, orders[donor, kd-amt:kd]].sum())
+        best_donor, best_dest, best_amt = max(pairs, key=gain)
+        pair_map = {(d, r): a for d, r, a in pairs}
+        directions = [('suggested', (best_donor, best_dest, best_amt))]
+        if (best_dest, best_donor) in pair_map:
+            directions.append(('reverse', (best_dest, best_donor, pair_map[(best_dest, best_donor)])))
+        others = [(d, r, a) for d, r, a in pairs if (d, r) not in ((best_donor, best_dest), (best_dest, best_donor))]
         if others:
-            directions.append(('random', rng.choice(others)))
-        for direction, (donor, dest) in directions:
-            quotas = list(rec['history_quotas'])
+            directions.append(('random', others[int(rng.randrange(len(others)))]))
+        for direction, (donor, dest, amount) in directions:
+            quotas = list(quotas_base)
             quotas[donor] -= amount
             quotas[dest] += amount
-            ids = pick_frames(orders, quotas, rec['candidate_ids'], probe.snapshot.recent_ids)
+            ids = pick_frames(orders, quotas, rec['candidate_ids'], probe.snapshot.recent_ids, alive=alive)
             past = list(equal_past)
             past[layer] = probe.materialize(layer, ids, engine.decoder.position_bias, engine.dtype)
             result = score(past)
             results.append(dict(layer=layer, amount=amount, direction=direction, donor=donor, recipient=dest,
-                                predicted_mass_gain=gain((donor, dest)), selected=ids,
+                                predicted_mass_gain=gain((donor, dest, amount)), selected=ids,
                                 visual_tokens=[n-engine.sink_tokens for n in prefix_lengths(past[layer])], **result))
     return results
 
@@ -302,7 +342,7 @@ def mc_inputs(engine, question, options):
 
 
 def serial_layers(probe):
-    return [{k: v for k, v in row.items() if k != 'prob'} for row in probe.layers]
+    return [{k: v for k, v in row.items() if k not in ('prob', 'alive')} for row in probe.layers]
 
 
 def observe_snapshot(engine, snapshot, doc, calibration, fixed, layers, amount, seed, max_new_tokens):

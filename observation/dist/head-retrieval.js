@@ -92,6 +92,37 @@ function compareKvHeadTopk(layer, trace) {
   const recent = new Set(trace.recent_frame_ids), actual = new Set(layer.selected_frame_ids);
   const candidates = new Set(layer.frame_ids);
   const actualRanked = layer.selected_frame_ids.filter(id => candidates.has(id));
+  if (Array.isArray(layer.selected_by_head)) {
+    const tokenCounts = layer.head_token_counts ?? {};
+    const headHistSets = layer.selected_by_head.map(row => new Set(row.filter(id => candidates.has(id))));
+    const sharedAll = new Set(actualRanked.filter(id => headHistSets.every(s => s.has(id))));
+    const heads = layer.selected_by_head.map((row, h) => {
+      const picked = headHistSets[h];
+      const evicted = new Set(layer.frame_ids.filter(id => {
+        const counts = tokenCounts[String(id)];
+        return Array.isArray(counts) && h < counts.length && counts[h] <= 0;
+      }));
+      let usedTokens = layer.sink_tokens ?? 0;
+      for (const id of row) {
+        const counts = tokenCounts[String(id)];
+        if (Array.isArray(counts) && h < counts.length) usedTokens += counts[h];
+      }
+      const ranked = [...picked].sort((a, b) => a - b);
+      return {
+        picked,
+        evicted,
+        usedTokens,
+        common: ranked.filter(id => sharedAll.has(id)),
+        headOnly: ranked.filter(id => !sharedAll.has(id)),
+        actualOnly: actualRanked.filter(id => !picked.has(id)),
+      };
+    });
+    return {
+      mode: 'per_head_budget',
+      budgetTokens: layer.budget_tokens ?? trace.qa_budget_tokens ?? null,
+      recent, actual, candidates, actualRanked, sharedAll, heads,
+    };
+  }
   const group = layer.scores.length / trace.kv_heads;
   if (!Number.isInteger(group) || group < 1) throw new Error('Query head 与 KV head 数量不匹配');
 
@@ -105,22 +136,38 @@ function compareKvHeadTopk(layer, trace) {
     const order = Array.from(totals.keys()).sort((i, j) => totals[j] - totals[i] || i - j);
     const ranked = order.slice(0, actualRanked.length).map(i => layer.frame_ids[i]);
     const picked = new Set(ranked);
-    heads.push({picked, common: ranked.filter(id => actual.has(id)),
+    heads.push({picked, evicted: new Set(), usedTokens: null, common: ranked.filter(id => actual.has(id)),
       headOnly: ranked.filter(id => !actual.has(id)), actualOnly: actualRanked.filter(id => !picked.has(id))});
   }
-  return {recent, actual, candidates, actualRanked, heads};
+  return {mode: 'shared_topk', budgetTokens: null, recent, actual, candidates, actualRanked, heads};
 }
 
 function renderHeadRetrievalSets() {
-  const {recent, actual, actualRanked, heads} = headRetrieval.comparison;
+  const {mode, budgetTokens, recent, actual, actualRanked, sharedAll, heads} = headRetrieval.comparison;
   const ids = values => [...values].sort((a, b) => a - b).join(', ') || '—';
-  $('headRetrievalLegend').textContent = '本层实际选中 ' + actual.size + ' 帧（评分 ' + actualRanked.length +
-    '，近期保护 ' + recent.size + '）。';
-  const rows = heads.map((head, i) => ['KV ' + i, ids([...head.picked, ...recent]),
-    ids(head.common), ids(head.headOnly), ids(head.actualOnly)]);
-  $('headRetrievalSetTable').replaceChildren(
-    node('p', '', '实际 Top-K（含保护帧） · ' + ids(actual)),
-    compressionTable(['KV head', '独立 Top-K（含保护帧）', '共同评分入选', '仅 KV head 入选', '仅实际入选'], rows));
+  if (mode === 'per_head_budget') {
+    $('headRetrievalLegend').textContent = '逐 KV head 独立预算检索 · 层并集 ' + actual.size + ' 帧（历史并集 ' + actualRanked.length +
+      '，全 head 共选 ' + sharedAll.size + '，近期保护 ' + recent.size + (budgetTokens != null ? '，预算 ' + budgetTokens + ' tok/head' : '') + '）。';
+    const rows = heads.map((head, i) => [
+      'KV ' + i + (head.usedTokens != null ? ' (' + head.usedTokens + ' tok)' : ''),
+      ids([...head.picked, ...recent]),
+      ids(head.common),
+      ids(head.headOnly),
+      ids(head.actualOnly),
+      ids(head.evicted),
+    ]);
+    $('headRetrievalSetTable').replaceChildren(
+      node('p', '', '层实际并集（含保护帧） · ' + ids(actual)),
+      compressionTable(['KV head', '实际选中（含保护帧）', '全 head 共选', '部分 head 选中', '仅其他 head 选中', '该 head 0-bit 淘汰'], rows));
+  } else {
+    $('headRetrievalLegend').textContent = '本层实际选中 ' + actual.size + ' 帧（评分 ' + actualRanked.length +
+      '，近期保护 ' + recent.size + '）。';
+    const rows = heads.map((head, i) => ['KV ' + i, ids([...head.picked, ...recent]),
+      ids(head.common), ids(head.headOnly), ids(head.actualOnly)]);
+    $('headRetrievalSetTable').replaceChildren(
+      node('p', '', '实际 Top-K（含保护帧） · ' + ids(actual)),
+      compressionTable(['KV head', '独立 Top-K（含保护帧）', '共同评分入选', '仅 KV head 入选', '仅实际入选'], rows));
+  }
   $('headRetrievalSets').hidden = false;
 }
 
@@ -133,17 +180,18 @@ function formatHeadOverlap(shared, picked) {
 function renderHeadRetrieval() {
   const {layer, comparison, page} = headRetrieval;
   if (!layer) return;
-  const {recent, actual, candidates, heads} = comparison;
+  const {mode, budgetTokens, recent, actual, actualRanked, candidates, heads} = comparison;
+  const isPerHead = mode === 'per_head_budget';
   const sharedRecent = [...recent].filter(id => actual.has(id)).length;
   const frames = state.compression.frames;
   const start = page * retrievalPageSize, visible = frames.slice(start, start + retrievalPageSize);
   const table = node('table', 'retrieval-matrix'), header = table.createTHead().insertRow();
-  table.setAttribute('aria-label', 'Layer ' + layer.layer + ' 独立选帧与实际选帧对照');
+  table.setAttribute('aria-label', 'Layer ' + layer.layer + (isPerHead ? ' 逐 head 实际选帧与层并集对照' : ' 独立选帧与实际选帧对照'));
   header.append(node('th', '', 'KV head / 帧 ID'));
   for (const frame of visible) {
     const id = frame.index, col = node('th', '', id + ' · ' + fmt(frame.timestamp, 1) + 's');
-    const status = recent.has(id) ? '近期保护' : actual.has(id) ? '✓ 实际入选' :
-      candidates.has(id) ? '实际未选' : '已淘汰';
+    const status = recent.has(id) ? '近期保护' : actual.has(id) ? (isPerHead ? '✓ 并集入选' : '✓ 实际入选') :
+      candidates.has(id) ? '未选中' : '整帧淘汰';
     col.append(node('small', '', status));
     col.scope = 'col';
     header.append(col);
@@ -152,15 +200,28 @@ function renderHeadRetrieval() {
   heads.forEach((head, index) => {
     const row = body.insertRow(), label = node('th', '', 'KV ' + index);
     label.scope = 'row';
-    const shared = head.common.length, picked = head.picked.size;
-    label.append(node('small', '', '重合率 ' + formatHeadOverlap(shared + sharedRecent, picked + recent.size)),
-                 node('small', '', '仅评分 ' + formatHeadOverlap(shared, picked)));
+    const picked = head.picked.size;
+    if (isPerHead) {
+      label.append(
+        node('small', '', '选中 ' + (picked + recent.size) + ' 帧 · 占并集 ' + formatHeadOverlap(picked, actualRanked.length)),
+        node('small', '', (head.usedTokens != null ? head.usedTokens + (budgetTokens != null ? '/' + budgetTokens : '') + ' tok' : '') + (head.evicted.size ? ' · 0bit淘汰 ' + head.evicted.size : '')));
+    } else {
+      const shared = head.common.length;
+      label.append(node('small', '', '重合率 ' + formatHeadOverlap(shared + sharedRecent, picked + recent.size)),
+                   node('small', '', '仅评分 ' + formatHeadOverlap(shared, picked)));
+    }
     row.append(label);
     for (const {index: id} of visible) {
       const cell = row.insertCell();
       if (recent.has(id)) { cell.className = 'protected'; cell.textContent = '保护'; }
-      else if (!candidates.has(id)) { cell.className = 'unscored'; cell.textContent = '淘汰'; }
-      else if (head.picked.has(id) && actual.has(id)) { cell.className = 'both'; cell.textContent = '共同'; }
+      else if (!candidates.has(id)) { cell.className = 'unscored'; cell.textContent = '整帧淘汰'; }
+      else if (head.evicted?.has(id)) { cell.className = 'head-evicted'; cell.textContent = '0bit淘汰'; }
+      else if (isPerHead) {
+        if (head.picked.has(id) && comparison.sharedAll.has(id)) { cell.className = 'both'; cell.textContent = '共选'; }
+        else if (head.picked.has(id)) { cell.className = 'head-only'; cell.textContent = '本 head'; }
+        else if (actual.has(id)) { cell.className = 'actual-only'; cell.textContent = '他 head'; }
+        else { cell.textContent = '未选'; }
+      } else if (head.picked.has(id) && actual.has(id)) { cell.className = 'both'; cell.textContent = '共同'; }
       else if (head.picked.has(id)) { cell.className = 'head-only'; cell.textContent = '仅 KV'; }
       else if (actual.has(id)) { cell.className = 'actual-only'; cell.textContent = '仅实际'; }
       else { cell.textContent = '均未选'; }

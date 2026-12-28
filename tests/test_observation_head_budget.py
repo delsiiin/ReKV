@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from observation.head_budget import RetrievalProbe, head_probabilities, allocations, fixed_allocation, reference_curves
+from observation.head_budget import RetrievalProbe, head_probabilities, allocations, fixed_allocation, pick_frames, reference_curves
 from model.rekv.attention.rope import RotaryEmbeddingESM
 from model.suprkv.cache import StreamingKVCache
 from model.suprkv.ragged_cache import from_frames
@@ -96,3 +96,39 @@ class HeadBudgetTests(unittest.TestCase):
             expected = rotate_at(torch.cat(keys), torch.arange(n, device=device)-torch.cat(source), rope)
             torch.testing.assert_close(result.key[start:start+n], expected, rtol=2e-5, atol=2e-5)
             torch.testing.assert_close(result.value[start:start+n], torch.cat(values))
+
+    def test_head_budget_helpers_skip_per_head_zero_bit_evicted_frames(self):
+        prob = np.array([[0.9, 0.05, 0.05], [0.8, 0.15, 0.05]])
+        # Frame 0 evicted on head 1 only.
+        alive = np.array([[True, True, True], [False, True, True]])
+        self.assertEqual(allocations(prob, 1, alive=alive).tolist(), [1, 1])
+        self.assertEqual(fixed_allocation([0.5, 0.5], 5, alive.sum(axis=1)).tolist(), [3, 2])
+        orders = np.argsort(-np.where(alive, prob, -np.inf), axis=1, kind='stable')
+        picked = pick_frames(orders, [2, 2], [10, 20, 30], [99], alive=alive)
+        self.assertEqual(picked, [[10, 20, 99], [20, 30, 99]])
+        # Verify RetrievalProbe + reference_curves handle a 0-token evicted head frame cleanly.
+        rope = RotaryEmbeddingESM(4)
+        sink = torch.zeros(2, 1, 8)
+        cache = StreamingKVCache([(sink, sink)], 10000, 2, recent_frames=1, dtype=torch.float32,
+                                 compression_granularity='head')
+        for i in range(4):
+            kv = torch.zeros(2, 2, 8)
+            cache.append_frame(i, [(kv, kv)], score_keys=[kv], rope_start=1 + i * 2)
+        cache.close_segment([torch.zeros(1, 4, 8)])
+        # Drop head 1 on frame 0 to simulate per-head 0-bit eviction.
+        f0 = cache.frames[0]
+        cache.frames[0] = f0.__class__(
+            f0.frame_id, f0.timestamp, f0.segment_id,
+            (f0.layers[0].drop_heads({1}),),
+            closed=True, rope_start=f0.rope_start, token_count=f0.token_count,
+        )
+        snapshot = cache.acquire_snapshot(1)
+        q = torch.zeros(1, 4, 2, 8)
+        qk = torch.zeros(1, 2, 2, 8)
+        probe = RetrievalProbe(snapshot, 'full')
+        past, _ = probe.retrieve_layer(0, q, topk=3, profiler=None, position_bias=rope, batched=False, question_key=qk)
+        self.assertNotIn(0, probe.layers[0]['selected'][1])
+        self.assertIn(0, probe.layers[0]['selected'][0])
+        engine = SimpleNamespace(decoder=SimpleNamespace(position_bias=rope))
+        curves = reference_curves(engine, probe, [past])
+        self.assertEqual(curves[0]['heads'][1]['mass_by_frame'][0], 0.0)

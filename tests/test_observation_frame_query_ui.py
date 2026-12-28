@@ -44,7 +44,7 @@ class Element {
   }
 }
 const elements = {};
-globalThis.$ = id => elements[id] ??= new Element(/(Segment|Frame|Layer|Head|Summary|Rope)$/.test(id) ? 'select' : 'div');
+globalThis.$ = id => elements[id] ??= new Element(/(Segment|Frame|Layer|Head|Summary|Rope|Scope)$/.test(id) ? 'select' : 'div');
 globalThis.node = (tag, cls = '', text = '') => { const el = new Element(tag, text); if (cls) el.classes.add(cls); return el; };
 globalThis.svgNode = (tag, attrs = {}, text = '') => { const el = node(tag, '', text); for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v); return el; };
 globalThis.fmt = value => String(value);
@@ -71,7 +71,8 @@ globalThis.renderSegmentAttention = () => summaryRenders++;
 globalThis.renderFrameQuery = () => frameRenders++;
 initFrameQuery();
 assert(!$('frameQueryPanel').hidden && $('frameQueryLayer').value === 'all', 'initialize default layer');
-assert($('frameQueryHead').value === 'all' && $('frameQueryHead').options.length === 5, 'default mean and all Query head choices');
+assert($('frameQueryHead').value === 'all' && $('frameQueryHead').options.length === 7, 'default mean, KV head groups, and all Query head choices');
+assert($('frameQueryScope').value === 'segment', 'default segment scope');
 $('frameQueryHead').value = '3';
 $('segmentAttentionSegment').value = '0'; $('segmentAttentionFrame').value = '0'; $('segmentAttentionLayer').value = 'all';
 $('segmentAttentionSummary').value = '1'; $('segmentAttentionRope').value = 'post';
@@ -113,8 +114,13 @@ async function main() {
   const csv = frameQueryCsv(data).split('\n').map(row => row.split(','));
   assert(csv.length === 3 && csv[1][9] === '-2' && csv[1][11] === '0' && csv[1][13] === '1', 'CSV logits threshold/pruning');
   assert(csv[2][10] === '0.3' && csv[2][13] === '0', 'CSV probability and retained token');
-  assert(csv[0][15] === 'query_head' && csv[1][15] === '3' && csv[1][16] === '1', 'CSV zero-based Query and KV heads');
-  const third = render(); clearFrameQuery(); pending[3].resolve(response(data)); await third;
+  assert(csv[0][15] === 'query_head' && csv[1][15] === '3' && csv[1][16] === '1' && csv[0][17] === 'scope', 'CSV zero-based Query, KV heads and scope');
+  $('frameQueryScope').value = 'frame'; $('frameQueryHead').value = 'kv:1'; $('frameQueryScope').emit('change');
+  assert(pending[3].url.includes('scope=frame') && pending[3].url.includes('head=kv%3A1') || pending[3].url.includes('head=kv:1'), 'scope and KV head group sent in API request');
+  pending[3].resolve(response({...data, scope:'frame', head:'kv:1', head_mode:'kv_group', kv_head:1, query_count:1}));
+  await Promise.resolve(); await Promise.resolve();
+  assert($('frameQueryMeta').textContent.includes('逐帧独立 (frame)') && $('frameQueryMeta').textContent.includes('KV Head 2（GQA 组平均）'), 'render frame scope and KV head group label');
+  const third = render(); clearFrameQuery(); pending[4].resolve(response(data)); await third;
   assert(frameQueryState.data === null && $('frameQueryPanel').hidden, 'clear prevents late response from repopulating panel');
   delete state.result.segment_experiment.frame_query_attention;
   initFrameQuery(); assert($('frameQueryMeta').textContent.includes('重新生成') && $('frameQueryFrame').disabled && $('frameQueryHead').disabled, 'legacy cache message');

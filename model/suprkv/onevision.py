@@ -265,11 +265,12 @@ class OneVisionEngine:
                     self.summarizer_error = failure
                     self.summarizer_features = []
                     summary_feature = None
-        contexts = self.encoding_prefix.contexts(self.cache,
-            capture_scores=self.compression_enabled,
-            capture_frame_query=self.compression_enabled and self.scoring_strategy == 'frame_mean_query',
-            max_position_embeddings=getattr(self.decoder.config, 'max_position_embeddings', None),
-            position_bias=getattr(self.decoder, 'position_bias', None))
+        with measure(self.profiler, 'encoding_prefix'):
+            contexts = self.encoding_prefix.contexts(self.cache,
+                capture_scores=self.compression_enabled,
+                capture_frame_query=self.compression_enabled and self.scoring_strategy == 'frame_mean_query',
+                max_position_embeddings=getattr(self.decoder.config, 'max_position_embeddings', None),
+                position_bias=getattr(self.decoder, 'position_bias', None))
         self._set_window('encode')
         self.decoder(inputs_embeds=feature, past_key_values=contexts, use_cache=True, return_dict=True)
         # Single-pass fast path for frame-local headwise scoring with batch_size=1:
@@ -289,15 +290,16 @@ class OneVisionEngine:
             commit_began = time.monotonic()
             record = dict(segment_id=self.cache.segment_id, scoring_strategy=self.scoring_strategy,
                           summary_enabled=False, scoring_scope='frame', scored_frames=1)
-            try:
-                self.cache.append_and_close_frame(
-                    timestamp, captured, score_keys=s_keys, frame_queries=f_queries,
-                    rope_start=rope_start, _take_ownership=True, return_stats=False,
-                )
-            finally:
-                del captured, s_keys, f_queries
-                self.encoding_prefix.prune(self.cache.frames)
-                self.clear_segment()
+            with measure(self.profiler, 'segment_commit'):
+                try:
+                    self.cache.append_and_close_frame(
+                        timestamp, captured, score_keys=s_keys, frame_queries=f_queries,
+                        rope_start=rope_start, _take_ownership=True, return_stats=False,
+                    )
+                finally:
+                    del captured, s_keys, f_queries
+                    self.encoding_prefix.prune(self.cache.frames)
+                    self.clear_segment()
             self.timings['score_compress_seconds'] += time.monotonic() - commit_began
             self.last_summary = record
             if self.cache.last_event is not None:

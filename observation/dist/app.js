@@ -143,6 +143,11 @@ function parameters() {
       compression_granularity: $('compressionGranularity').value,
       offload_enabled: $('compressionOffload').checked,
       observe_head_retrieval: $('observeHeadRetrieval').checked,
+      qa_budget_tokens: $('compressionQaBudget').value === '' ? null : Number($('compressionQaBudget').value),
+      qa_decay: Number($('compressionQaDecay').value),
+      distortion_exponent: Number($('compressionDistortionExp').value),
+      novelty_clamp: Number($('compressionNoveltyClamp').value),
+      novelty_power: Number($('compressionNoveltyPower').value),
       ...($('observeHeadBudget').checked ? {observe_head_budget: true,
         head_budget_videos: Number($('budgetEvaluation').value), head_budget_calibration: Number($('budgetCalibration').value)} : {}),
       ...($('compressionScoring').value === 'frame_mean_query' ?

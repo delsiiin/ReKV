@@ -158,6 +158,51 @@ class FrameQueryTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_params(dict(params, scoring_strategy=strategy), dataset)
 
+    def test_frame_scope_and_kv_head_group_aggregation(self):
+        for kv_idx in range(2):
+            expected_seg = np.mean([self.reference(0, 0, 2, head=h) for h in range(kv_idx * 2, (kv_idx + 1) * 2)], axis=0)
+            seg_pieces = [frame_query_attention(self.root, self.result, 0, f, '0', f'kv:{kv_idx}', scope='segment')
+                          for f in range(2)]
+            for measure, row in zip(('pre_softmax', 'post_softmax'), expected_seg):
+                np.testing.assert_allclose(np.concatenate([p[measure] for p in seg_pieces]), row, atol=1e-12)
+            self.assertEqual(seg_pieces[0]['head'], f'kv:{kv_idx}')
+            self.assertEqual(seg_pieces[0]['head_mode'], 'kv_group')
+            self.assertEqual(seg_pieces[0]['kv_head'], kv_idx)
+            self.assertEqual(seg_pieces[0]['scope'], 'segment')
+
+            expected_frame = np.mean([self.reference(0, 1, 2, head=h) for h in range(kv_idx * 2, (kv_idx + 1) * 2)], axis=0)
+            frame_only = frame_query_attention(self.root, self.result, 0, 1, '0', f'kv:{kv_idx}', scope='frame')
+            np.testing.assert_allclose(frame_only['pre_softmax'], expected_frame[0], atol=1e-12)
+            np.testing.assert_allclose(frame_only['post_softmax'], expected_frame[1], atol=1e-12)
+            self.assertEqual(frame_only['scope'], 'frame')
+            self.assertEqual(frame_only['query_count'], 1)
+            self.assertEqual(frame_only['segment_tokens'], 3)
+            self.assertAlmostEqual(frame_only['segment_mass'], 1.0)
+
+        for bad_head in ('kv:', 'kv:-1', 'kv:2', 'kv:all'):
+            with self.assertRaisesRegex(ValueError, 'head'):
+                frame_query_attention(self.root, self.result, 0, 0, '0', bad_head)
+        for bad_scope in ('invalid', '', None):
+            with self.assertRaisesRegex(ValueError, 'scope'):
+                frame_query_attention(self.root, self.result, 0, 0, '0', 'all', scope=bad_scope)
+
+        job = 'b' * 24
+        (self.root / job).mkdir()
+        for name in ('token_keys', 'frame_query_means'):
+            (self.root / name).rename(self.root / job / name)
+        (self.root / job / 'result.json').write_text(json.dumps(self.result))
+        service = ObservationService.__new__(ObservationService)
+        service.cache = self.root; service.similarity_lock = threading.Lock()
+        handler = handler_for(service).__new__(handler_for(service))
+        handler.send_json = Mock()
+        handler.path = f'/api/frame-query-attention/{job}?segment=0&frame=1&layer=0&head=kv:1&scope=frame'
+        handler.do_GET()
+        payload = handler.send_json.call_args.args[0]
+        self.assertEqual(payload['scope'], 'frame')
+        self.assertEqual(payload['head'], 'kv:1')
+        self.assertEqual(payload['kv_head'], 1)
+        self.assertEqual(payload['query_count'], 1)
+
 
 if __name__ == '__main__':
     unittest.main()

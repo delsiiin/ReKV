@@ -245,35 +245,30 @@ CSV 导出所显示的全部模式及其前后分数、阈值、剪枝标记、s
 原有末尾窗口注意力、独立文字余弦相似度和问答计算仍保持各自口径。
 更新后需重启服务并重新生成一次，以采集 RoPE 后状态；之后切换无需重新运行模型。
 
-## 帧均值 Query → 本段 Key
+## 帧均值 Query → Key 注意力分布
 
 普通视频/问题观察启用分段后，新增独立的帧均值 Query 热图，与 summary–segment 面板双向联动
 segment、帧和层；summary 来源和原面板的 RoPE 模式独立保留。
 
 每层采集视频 `q_proj` 的 RoPE 前输出，仅沿每帧图片 token 维以 FP32 求均值，保留各 Query head，
-按帧顺序组成 `[帧数, query heads, head_dim]` 的观察窗口。Key 是同段全部图片 token 的 RoPE 前 K。
+按帧顺序组成 `[帧数, query heads, head_dim]` 的观察窗口。支持切换 **Segment 分段**（同段全部图片 token 的 RoPE 前 K）与 **逐帧独立（`frame`）**（仅本帧图片 token 的 RoPE 前 K）。
 使用原生 GQA head 对应计算 `QKᵀ / √head_dim`，不包含提示词、summary、其他段或因果遮罩。
-热图分别展示平均 logits 和每个帧 Query/head 在整段 softmax 后的平均概率；全部层视图最后平均各层结果。
-“Query Head”默认选全部 Heads 平均；选择具体层与 Head 可查看每层每个 Query head 的分布，
-此时仅平均段内帧 Query，不再平均 heads。全部层 + 单 head 会平均各层同编号 head 的结果。
-页面 Head 编号从 1 开始，并显示原生 GQA 对应的 KV Head；切层、切帧或联动 summary 面板时保留 Head 选择。
-切帧只切展示向量，整段概率和为 1；同时提供帧内均值剪枝预览、token 读数与 CSV。
-热力图、剪枝阈值、帧/段权重和与 CSV 均使用所选 head 的结果。各图色阶独立缩放，跨 head 比较需读取原始分数。
-单 Q head 和全部层剪枝预览不等于实际压缩的分类结果：默认按层聚合全部 heads，逐 KV head 模式仍需聚合同一 GQA 组的 Q heads；流式上下文也与普通观察不同。
+热图分别展示平均 logits 和每个帧 Query/head 在归一化范围内的 softmax 平均概率；全部层视图最后平均各层结果。
+“Head / GQA 组”支持三种视图：全部 Heads 平均（`head=all`）、单个 **KV Head（GQA 组平均，`head=kv:<h>`，与 `--compression-granularity head` 线上分区口径一致）**、以及单个 Query Head（`head=<q>`）。
+逐帧独立 + KV Head（GQA 组平均）的 Softmax 前帧内均值剪枝预览与 `--scoring_strategy frame_mean_query --scoring_scope frame --compression-granularity head` 的评分公式一致（普通观察仍基于完整视频 prefill，流式上下文数值可能不同）。
 
 仅保存 `frame_query_means/video-{layer}.npy`（FP32，形状 `[视频帧数, query heads × head_dim]`），
 复用 `token_keys/video-{layer}.npy`，不保存完整视频 Q。结果元数据位于
 `segment_experiment.frame_query_attention`。接口为：
 
 ```text
-GET /api/frame-query-attention/{job_id}?segment=0&frame=0&layer=0&head=0
+GET /api/frame-query-attention/{job_id}?segment=0&frame=0&layer=0&head=kv:0&scope=frame
 ```
 
 `layer` 支持 `all` 或从 0 开始的层号，frame 必须属于 segment。
-可选 `head` 为 `all`（默认，兼容原接口）或从 0 开始的 Query head 编号。
+可选 `head` 为 `all`（默认）、`kv:<kv_head>`（从 0 开始的 KV head GQA 组）或从 0 开始的 Query head 编号；可选 `scope` 为 `segment`（默认）或 `frame`。
 返回 `pre_softmax`、`post_softmax`、`pre_frame_mean`、`post_frame_mean`、`frame_masses`、`segment_mass` 与计算口径，
-另含 `head`、`query_heads`、`kv_heads` 和 `kv_head`（全部 heads 模式为 null）。
-CSV 增加 `query_head` 和 `kv_head` 列，编号从 0 开始；文件名包含 head 选择。
+另含 `scope`、`head`、`head_mode`、`query_heads`、`kv_heads` 和 `kv_head`。CSV 增加 `query_head`、`kv_head` 和 `scope` 列。
 已有帧均值 Q 与 Key 缓存可直接计算单 head 分布，无需额外保存模型状态。
 旧缓存缺少帧均值 Q 时需重启服务、刷新页面并重新生成观察数据。
 普通观察使用完整视频 prefill，实际压缩使用流式上下文；公式一致，Q/K 数值不保证一致。
@@ -339,17 +334,13 @@ python -m unittest discover -s tests -p 'test_observation*.py' -v
 
 重启服务、刷新页面，在左侧「观察输入」选择 **KV 压缩前后对照**。设置 FP16-token 等价 memory budget（默认 1024）、recent 帧数（默认 2）、检索帧数上限（默认 64）和段帧数上限（默认 32），再点击「运行压缩对照」。EMA 和 summary 参数沿用左侧输入；默认 summary 策略分段并生成摘要，不受注意力观察的启用复选框影响。`frame_mean_query` 在 layer/head 两种粒度下均可通过「评分范围」切换原 Segment 分段评分与逐帧独立评分，默认保留 Segment。
 
-### 各 KV head 独立 Top-K 与层实际 Top-K
+### KV head 检索选帧与层并集对照
 
 勾选「对比各 KV head 独立 Top-K 与实际选帧」并运行压缩对照。在「多问题 · 压缩前后回答」选题，再在对照图中切换层和缓存版本。对于已经采集逐 head 分数的任务，可直接打开观察服务的 `/?retrieval=<任务ID>`，从原始记录查看所有问题和层。
 
-表头给出本层实际选中的帧，每行对应一个 KV head。独立选帧时，先将该 KV head 对应的连续一组 Query head 的原始检索分数逐帧相加，再按分数降序取帧。并列时沿用检索器记录的候选列顺序。每个 KV head 都保留相同的近期保护帧，使用与该层实际相同的历史选帧数。本层实际 Top-K 直接读取问答时记录的 `selected_frame_ids`。
+当前 SuPr-KV 默认启用**逐 KV head 独立 token 预算检索**（`retrieval_mode="per_head_budget"`）：每层记录每个 KV head 实际选中的帧 `selected_by_head`、跨 head 并集 `selected_frame_ids`、逐帧存活 token 计数 `head_token_counts` 以及单 head token 预算 `budget_tokens`。对照图直接展示各 KV head 的真实选帧（共选 / 本 head 选中 / 其他 head 选中）、各 head 实际占用 token 数，并区分「单 head 0-bit 淘汰」与「整帧淘汰」。对于不含 `selected_by_head` 的旧版任务，界面和导出脚本自动沿用原共享 Top-K 对比逻辑。
 
-图中分别标出共同入选、仅该 KV head 入选、仅该层实际入选和均未选的帧。每个 KV head 行首显示**重合率 = 共同入选帧数 ÷ 该 head 独立入选帧数**，括号内给出原始计数。第一项包含近期保护帧，「仅评分」从两个集合中都移除保护帧后再计算。候选帧不足 K 时以该 head 实际挑出的数量为分母，分母为 0 时显示「—」。翻页仅改变可见帧，两项重合率始终使用该层的完整选帧集合。
-
-保护帧单独着色。淘汰帧没有评分，仍在候选集中的 CPU 卸载帧照常参与排名。展开「查看本层完整帧 ID 集合」可读取实际和各 head 的完整 Top-K 及差集。
-
-API 在 `POST /api/jobs` 的 `mode="compression"` 下接受布尔参数 `observe_head_retrieval`，默认关闭。启用后，检索阶段的耗时包含采集分数和写盘。每侧每题的 `answers[].head_retrieval` 记录 `kv_heads`、`recent_frame_ids` 和按层排列的 `layer_files`。这些文件与 `result.json` 位于同一目录，`scores[h][j]` 为 head `h` 对 `frame_ids[j]` 的分数，`selected_frame_ids` 为该层实际送入问答的帧。页面按需读取当前层，也可下载该层 JSON。
+API 在 `POST /api/jobs` 的 `mode="compression"` 下接受布尔参数 `observe_head_retrieval`，默认关闭。启用后，检索阶段的耗时包含采集分数和写盘。每侧每题的 `answers[].head_retrieval` 记录 `kv_heads`、`recent_frame_ids`、`qa_budget_tokens` 和按层排列的 `layer_files`。页面按需读取当前层，也可下载该层 JSON。
 
 要并排查看同一问题的全部层，可用 Matplotlib 导出总览图。每个 KV head 行名后的两个百分比依次为完整 Top-K 重合率和仅评分帧重合率。`--question` 使用本次运行中从 1 开始的问题 ID，`--side` 可选 `before` 或 `after`。默认 PNG 保存在结果目录。
 
@@ -385,8 +376,11 @@ Segment 模式及其他评分组合隐藏 N 设置，服务端按默认 1 归一
 
 结果包含：
 
-- **显存**：持久 KV 张量字节、编码结束时 `torch.cuda.memory_allocated`、全程 `max_memory_allocated` 分别比较；显示节省量、比例及可拖动的逐帧曲线。负的节省量表示增加。KV 载荷包括 scale/offset、索引及检索代表向量，不包括 Python 元数据；预算仍按管理器总字节检查。CUDA 总量包含模型权重与临时张量，allocator reserved 不作为节省量。
-- **开销**：初始化、视觉编码、视频入库、分段、summary 生成、summary Query 提取、token 评分、量化、低分 token 删除、整帧淘汰、段提交、问题检索、KV 读取/反量化/拼接和答案生成，增加可选摘要模型的视觉编码后共 15 个互斥阶段。CUDA 在边界同步，父阶段扣除子阶段。表格给出压缩前、压缩后及差值，支持 CSV 下载；未触发阶段为 0，失败侧为缺失值。
+- **显存**：持久 KV 张量字节、编码前缀反量化工作内存（`encoding_prefix_working_bytes`）、编码结束时 `torch.cuda.memory_allocated`、全程 `max_memory_allocated` 分别比较；显示节省量、比例及可拖动的逐帧曲线。负的节省量表示增加。顶部卡片同时报告整帧淘汰数与逐 head 淘汰数（`evicted_head_frames`）以及 `head_bits`（`16/8/4/2/0`）分布。
+- **开销**：共 18 个互斥阶段，除原有阶段外新增 `encoding_prefix`（编码前缀反量化与整理）、`budget_planning`（金字塔预算规划）和 `head_budget_update`（逐 head 降位与淘汰融合更新），且 `frame_score_batch_size=1` 单次快速路径同样归入 `segment_commit` 子阶段。CUDA 在边界同步，父阶段扣除子阶段。
+- **金字塔参数与调度诊断**：`mode="compression"` 支持透传 `qa_budget_tokens`、`qa_decay`（默认 0.9）、`distortion_exponent`（默认 1.25）、`novelty_clamp`（默认 4.0）和 `novelty_power`（默认 1.0），全部进入缓存指纹；`head` 粒度压缩结束后导出 `runs.after.head_rate_diagnostics`，展示各 `(Layer, KV Head)` 的位宽分布、均值新颖度、`r8`、`qa_prob` 与 `hits` 并支持下载完整 JSON。
+- **每帧缓存状态与长视频增量快照**：支持按层和单个 **KV Head** 查看，区分「低分 token 剪枝」与「单 head 0-bit 淘汰」，并提供当前快照的 **`Layer × KV Head` 金字塔位宽分布矩阵**。当视频超过 64 帧时，后端对 `timeline` 自动启用增量帧状态（`frame_states_delta`，每 32 帧及末尾写入关键帧），避免 $O(T^2 \cdot L \cdot H)$ 的序列化与 JSON 体积膨胀；前端自动透明还原。
+- **问答激活同步**：多问题问答将各 `(layer, KV head)` 真实检索激活 `head_activations` 回写至 `record_activation`，与 `StreamingRuntime.ask()` 保持一致。
 - **回答**：支持勾选多个标注问题，或输入自定义问题（每行一个），合计 1–32 题。每侧只编码一次视频，在最后一帧后按列表顺序独立回答，共用视频缓存，不带入上一题的回答。通过问题下拉框切换压缩前后回答、命中帧及生成终止原因；参考答案只用于展示，不作为输入。
 - **命中折线图**：横轴分别为帧 ID 和 Segment ID，纵轴为问题检索命中次数。灰色虚线表示原精度，青色实线表示压缩缓存。可查看全部问题累计值或单题的 0/1 命中，悬停或键盘聚焦数据点查看数值，并导出当前统计范围的 CSV。跨层检索同一帧每题只计一次，包含 recent 帧；某段任意成员帧命中则该段本题计一次，不将段内帧次数相加。两侧都使用压缩侧实际观察到的分段进行聚合；基线本身仍不执行分段。压缩侧失败时 Segment 统计缺失，已淘汰帧仍保留在帧曲线中。
 

@@ -10,7 +10,7 @@ import numpy as np
 from transformers import Qwen2Config, Qwen2ForCausalLM
 
 from observation.data import EgoSchemaDataset
-from observation.suprkv import compare, retrieval_statistics
+from observation.suprkv import compare, retrieval_statistics, expand_timeline_frame_states
 from observation.engine import Cancelled, ObservationEngine
 from observation.server import validate_params, ObservationService
 from model.suprkv.cache import tensor_storage_bytes
@@ -185,6 +185,22 @@ class CompressionParameterTests(unittest.TestCase):
                 validate_params(dict(params, **bad), dataset)
         normal = validate_params(dict(sample_id='sample'), dataset)
         self.assertNotIn('compression_budget_tokens', normal)
+        self.assertIsNone(params['qa_budget_tokens'])
+        self.assertEqual(params['qa_decay'], 0.9)
+        self.assertEqual(params['distortion_exponent'], 1.25)
+        self.assertEqual(params['novelty_clamp'], 4.0)
+        self.assertEqual(params['novelty_power'], 1.0)
+        custom = validate_params(dict(sample_id='sample', mode='compression', qa_budget_tokens=4096,
+                                      qa_decay=0.85, distortion_exponent=1.5, novelty_clamp=3.0, novelty_power=0.5), dataset)
+        self.assertEqual(custom['qa_budget_tokens'], 4096)
+        self.assertAlmostEqual(custom['qa_decay'], 0.85)
+        self.assertAlmostEqual(custom['distortion_exponent'], 1.5)
+        self.assertAlmostEqual(custom['novelty_clamp'], 3.0)
+        self.assertAlmostEqual(custom['novelty_power'], 0.5)
+        for bad in [dict(qa_budget_tokens=0), dict(qa_budget_tokens=True), dict(qa_decay=0.0), dict(qa_decay=1.5),
+                    dict(distortion_exponent=0.0), dict(novelty_clamp=0.5), dict(novelty_power=-0.1)]:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                validate_params(dict(params, **bad), dataset)
 
     def test_cache_key_covers_compression_config_and_quantizer_source(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -208,6 +224,11 @@ class CompressionParameterTests(unittest.TestCase):
                 frame_params = dict(params, scoring_strategy='frame_mean_query', compression_granularity='head')
                 self.assertNotEqual(service.cache_key(frame_params), service.cache_key(dict(frame_params, scoring_scope='frame')))
                 self.assertNotEqual(service.cache_key(frame_params), service.cache_key(dict(frame_params, frame_score_batch_size=3)))
+                self.assertNotEqual(key, service.cache_key(dict(params, qa_budget_tokens=4096)))
+                self.assertNotEqual(key, service.cache_key(dict(params, qa_decay=0.8)))
+                self.assertNotEqual(key, service.cache_key(dict(params, distortion_exponent=1.5)))
+                self.assertNotEqual(key, service.cache_key(dict(params, novelty_clamp=2.0)))
+                self.assertNotEqual(key, service.cache_key(dict(params, novelty_power=0.5)))
                 self.assertNotEqual(key, service.cache_key(dict(params, custom_questions=['another question'])))
                 external = dict(params, summarizer_model_path='llava-hf/llava-onevision-qwen2-0.5b-ov-hf')
                 self.assertNotEqual(key, service.cache_key(external))
@@ -537,9 +558,9 @@ class CompressionModelTests(unittest.TestCase):
         self.assertEqual(result['status'], 'complete')
         self.assertEqual(result['runs']['after']['cache']['counts']['compressions'], 0)
         states = result['runs']['after']['timeline'][-1]['frame_states']
-        # Before pruning, KV values are unchanged, but each classified head
-        # needs its own int32 source-token index instead of one shared index.
-        extra_indices = len(states['frames'])*states['tokens_per_frame']*sum(h-1 for h in states['kv_heads'])*4
+        # Uncompressed baseline shares one canonical arange(tokens_per_frame) across all
+        # (frame, layer) slots, whereas classified head-mode stores distinct per-head int32 indices.
+        extra_indices = (len(states['frames']) * sum(states['kv_heads']) - 1) * states['tokens_per_frame'] * 4
         self.assertEqual(result['memory']['persistent_kv']['saved_bytes'], -extra_indices)
         self.assertEqual(result['runs']['before']['answer']['answer'], result['runs']['after']['answer']['answer'])
 
@@ -550,7 +571,10 @@ class CompressionModelTests(unittest.TestCase):
         self.assertEqual(result['status'], 'complete')
         self.assertEqual(result['config']['compression_granularity'], 'layer')
         self.assertEqual(result['runs']['after']['cache']['compression_granularity'], 'layer')
-        self.assertEqual(result['memory']['persistent_kv']['saved_bytes'], 0)
+        states = result['runs']['after']['timeline'][-1]['frame_states']
+        # Baseline shares one canonical arange(tokens_per_frame); classified layer-mode holds per-(frame, layer) partitions.
+        extra_indices = (len(states['frames']) * states['layer_count'] - 1) * states['tokens_per_frame'] * 4
+        self.assertEqual(result['memory']['persistent_kv']['saved_bytes'], -extra_indices)
         self.assertEqual(result['runs']['before']['answer']['answer'], result['runs']['after']['answer']['answer'])
 
     @torch.inference_mode()
@@ -627,6 +651,69 @@ class CompressionModelTests(unittest.TestCase):
                     cancel_on_frame, lambda: None)
         self.assertFalse(hasattr(self.llm.model, '_old_forward'))
         self.assertFalse(hasattr(self.llm.model, 'position_bias'))
+
+    @torch.inference_mode()
+    def test_headwise_pyramid_diagnostics_retrieval_details_and_delta_timeline(self):
+        from model.suprkv.cache import StreamingKVCache
+        seen_head_activations = []
+        orig_record = StreamingKVCache.record_activation
+        def spy_record(cache_self, question_id, frame_ids, *, head_activations=None):
+            seen_head_activations.append(head_activations)
+            return orig_record(cache_self, question_id, frame_ids, head_activations=head_activations)
+
+        params = dict(
+            self.params,
+            compression_granularity='head',
+            scoring_strategy='frame_mean_query',
+            scoring_scope='frame',
+            frame_score_batch_size=1,
+            compression_budget_tokens=600,
+            qa_budget_tokens=600,
+            qa_decay=0.85,
+            distortion_exponent=1.5,
+            novelty_clamp=3.0,
+            novelty_power=0.5,
+            observe_head_retrieval=True,
+            timeline_delta=True,
+        )
+        with tempfile.TemporaryDirectory() as directory, patch.object(StreamingKVCache, 'record_activation', spy_record):
+            result = compare(self.observer, list(range(4)), self.frames, self.record, params,
+                             lambda *_: None, lambda: None, artifact_dir=Path(directory))['compression_experiment']
+            self.assertEqual(result['status'], 'complete', result['runs'])
+            self.assertEqual(result['config']['qa_budget_tokens'], 600)
+            self.assertAlmostEqual(result['config']['qa_decay'], 0.85)
+            self.assertAlmostEqual(result['config']['distortion_exponent'], 1.5)
+            self.assertAlmostEqual(result['config']['novelty_clamp'], 3.0)
+            self.assertAlmostEqual(result['config']['novelty_power'], 0.5)
+            self.assertTrue(seen_head_activations and all(act is not None for act in seen_head_activations))
+            after = result['runs']['after']
+            self.assertIn('encoding_prefix_working', result['memory'])
+            stage_ids = {s['id'] for s in result['stages']}
+            self.assertTrue({'encoding_prefix', 'budget_planning', 'head_budget_update'} <= stage_ids)
+            self.assertIn('encoding_prefix', after['timings'])
+            self.assertIn('head_rate_diagnostics', after)
+            diag = after['head_rate_diagnostics']
+            self.assertEqual(diag['num_layers'], 2)
+            self.assertEqual(diag['kv_heads'], [2, 2])
+            self.assertEqual(diag['config']['distortion_exponent'], 1.5)
+            self.assertEqual(len(diag['layer_head_summary']), 2)
+            # Verify per-head retrieval artifact records actual selected_by_head & token counts.
+            trace = after['answer']['head_retrieval']
+            self.assertEqual(trace['qa_budget_tokens'], 600)
+            layer0 = json.loads((Path(directory) / trace['layer_files'][0]).read_text())
+            self.assertEqual(layer0['retrieval_mode'], 'per_head_budget')
+            self.assertEqual(len(layer0['selected_by_head']), 2)
+            self.assertEqual(layer0['budget_tokens'], 600)
+            self.assertIn('head_token_counts', layer0)
+            # Verify delta-encoded timeline expands cleanly and matches full run.
+            self.assertIn('frame_states', after['timeline'][0])
+            self.assertIn('frame_states_delta', after['timeline'][1])
+            self.assertIn('frame_states', after['timeline'][-1])
+            expanded = expand_timeline_frame_states(after['timeline'])
+            self.assertEqual(len(expanded), len(after['timeline']))
+            self.assertEqual(expanded[-1], after['timeline'][-1]['frame_states'])
+            self.assertEqual(len(expanded[1]['frames']), 2)
+            json.dumps(result, allow_nan=False)
 
 
 if __name__ == '__main__':

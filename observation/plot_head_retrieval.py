@@ -13,28 +13,58 @@ from matplotlib.patches import Patch
 import numpy as np
 
 
-NEITHER, BOTH, HEAD_ONLY, ACTUAL_ONLY, RECENT, EVICTED, ACTUAL = range(7)
-COLORS = ['#f5f7f8', '#087d78', '#edb75d', '#c1a6df', '#9ec3dd', '#d5dadd', '#344c59']
-LABELS = ['Neither', 'Both', 'KV head only', 'Actual only', 'Protected', 'Evicted', 'Actual selection']
+NEITHER, BOTH, HEAD_ONLY, ACTUAL_ONLY, RECENT, EVICTED, ACTUAL, HEAD_EVICTED = range(8)
+COLORS = ['#f5f7f8', '#087d78', '#edb75d', '#c1a6df', '#9ec3dd', '#d5dadd', '#344c59', '#e8cfc9']
+LABELS = ['Neither', 'Both / All heads', 'KV head only', 'Other heads / Actual only', 'Protected', 'Frame evicted', 'Actual / Union', 'Head 0-bit evicted']
 
 
 def selection_matrix(layer, trace, positions):
-    """First row is the recorded selection. Subsequent rows compare individual KV heads."""
+    """First row is the recorded layer selection (or union). Subsequent rows compare individual KV heads."""
     candidates = layer['frame_ids']
     columns = np.array([positions[i] for i in candidates], dtype=int)
-    actual = np.isin(candidates, layer['selected_frame_ids'])
     kv_heads = trace['kv_heads']
+    cells = np.full((1 + kv_heads, len(positions)), EVICTED, dtype=np.uint8)
+    selected_by_head = layer.get('selected_by_head')
+    if selected_by_head is not None:
+        union_set = set(layer['selected_frame_ids'])
+        actual = np.isin(candidates, layer['selected_frame_ids'])
+        head_token_counts = layer.get('head_token_counts') or {}
+        if len(columns):
+            cells[0, columns] = np.where(actual, ACTUAL, NEITHER)
+            cells[1:, columns] = np.where(actual, ACTUAL_ONLY, NEITHER)
+        recent_set = set(trace['recent_frame_ids'])
+        head_hist_sets = [set(row) - recent_set for row in selected_by_head]
+        shared_all = set.intersection(*head_hist_sets) if head_hist_sets else set()
+        for head, picked_set in enumerate(head_hist_sets):
+            for fid, col in zip(candidates, columns):
+                counts = head_token_counts.get(str(fid))
+                if counts is not None and head < len(counts) and counts[head] <= 0:
+                    cells[1 + head, col] = HEAD_EVICTED
+                elif fid in picked_set:
+                    cells[1 + head, col] = BOTH if fid in shared_all else HEAD_ONLY
+                elif fid in union_set:
+                    cells[1 + head, col] = ACTUAL_ONLY
+                else:
+                    cells[1 + head, col] = NEITHER
+        recent_cols = [positions[i] for i in trace['recent_frame_ids'] if i in positions]
+        if recent_cols:
+            cells[:, recent_cols] = RECENT
+        return cells
+
+    actual = np.isin(candidates, layer['selected_frame_ids'])
     scores = np.asarray(layer['scores'], dtype=np.float64)
     group = scores.shape[0] // kv_heads
     totals = scores.reshape(kv_heads, group, len(candidates)).sum(axis=1)
     order = np.argsort(-totals, axis=1, kind='stable')[:, :actual.sum()]
 
-    cells = np.full((1 + kv_heads, len(positions)), EVICTED, dtype=np.uint8)
-    cells[0, columns] = np.where(actual, ACTUAL, NEITHER)
-    cells[1:, columns] = np.where(actual, ACTUAL_ONLY, NEITHER)
+    if len(columns):
+        cells[0, columns] = np.where(actual, ACTUAL, NEITHER)
+        cells[1:, columns] = np.where(actual, ACTUAL_ONLY, NEITHER)
     for head, selected in enumerate(order):
         cells[1 + head, columns[selected]] = np.where(actual[selected], BOTH, HEAD_ONLY)
-    cells[:, [positions[i] for i in trace['recent_frame_ids']]] = RECENT
+    recent_cols = [positions[i] for i in trace['recent_frame_ids'] if i in positions]
+    if recent_cols:
+        cells[:, recent_cols] = RECENT
     return cells
 
 
@@ -101,7 +131,7 @@ def main():
                  "KV rows show overlap with actual selection (full Top-K | scored frames only)",
                  fontsize=13)
     fig.legend(handles=[Patch(color=COLORS[i], label=LABELS[i]) for i in
-                        (ACTUAL, BOTH, HEAD_ONLY, ACTUAL_ONLY, NEITHER, RECENT, EVICTED)],
+                        (ACTUAL, BOTH, HEAD_ONLY, ACTUAL_ONLY, NEITHER, RECENT, HEAD_EVICTED, EVICTED)],
                loc='outside lower center', ncols=4, frameon=False, fontsize=9)
     output = args.output or args.result.with_name(f'head-retrieval-{args.side}-q{args.question}.png')
     fig.savefig(output, dpi=160)

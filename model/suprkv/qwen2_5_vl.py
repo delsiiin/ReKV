@@ -267,12 +267,13 @@ class Qwen2_5_VLEngine(OneVisionEngine):
                     self.summarizer_features = []
                     summary_feature = None
         positions_3d = build_video_mrope_positions(t_pos, grid_hw[0], grid_hw[1], self.sink_tokens, self.device)
-        contexts = self.encoding_prefix.contexts(
-            self.cache,
-            capture_scores=self.compression_enabled,
-            capture_frame_query=self.compression_enabled and self.scoring_strategy == 'frame_mean_query',
-            positions=positions_3d,
-        )
+        with measure(self.profiler, 'encoding_prefix'):
+            contexts = self.encoding_prefix.contexts(
+                self.cache,
+                capture_scores=self.compression_enabled,
+                capture_frame_query=self.compression_enabled and self.scoring_strategy == 'frame_mean_query',
+                positions=positions_3d,
+            )
         self._set_window('encode')
         self.decoder(inputs_embeds=feature, past_key_values=contexts, use_cache=True, return_dict=True)
         if (self.compression_enabled and self.framewise_scoring
@@ -289,16 +290,17 @@ class Qwen2_5_VLEngine(OneVisionEngine):
             commit_began = time.monotonic()
             record = dict(segment_id=self.cache.segment_id, scoring_strategy=self.scoring_strategy,
                           summary_enabled=False, scoring_scope='frame', scored_frames=1)
-            try:
-                self.cache.append_and_close_frame(
-                    ts_end, kv, score_keys=sk, frame_queries=fq,
-                    rope_start=t_pos, grid_hw=grid_hw,
-                    _take_ownership=True, return_stats=False,
-                )
-            finally:
-                del kv, sk, fq
-                self.encoding_prefix.prune(self.cache.frames)
-                self.clear_segment()
+            with measure(self.profiler, 'segment_commit'):
+                try:
+                    self.cache.append_and_close_frame(
+                        ts_end, kv, score_keys=sk, frame_queries=fq,
+                        rope_start=t_pos, grid_hw=grid_hw,
+                        _take_ownership=True, return_stats=False,
+                    )
+                finally:
+                    del kv, sk, fq
+                    self.encoding_prefix.prune(self.cache.frames)
+                    self.clear_segment()
             self.timings['score_compress_seconds'] += time.monotonic() - commit_began
             self.last_summary = record
             if self.cache.last_event is not None:

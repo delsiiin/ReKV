@@ -1,8 +1,51 @@
 'use strict';
-const cachePlayback = {timer: null, live: null, revision: null, liveSide: null, stopped: false, rowSignatures: new Map()};
+const cachePlayback = {timer: null, live: null, revision: null, liveSide: null, stopped: false, rowSignatures: new Map(), resolved: new WeakMap()};
 const mib = value => value == null ? '—' : `${fmt(value / 1048576, 2)} MiB`;
 const millis = value => value == null ? '—' : `${fmt(value * 1000, 2)} ms`;
 const deltaMs = value => value == null ? '—' : `${value > 0 ? '+' : ''}${fmt(value * 1000, 2)} ms`;
+function resolveFrameStates(timeline, index) {
+  if (!timeline?.length || index < 0 || index >= timeline.length) return null;
+  const point = timeline[index];
+  if (point.frame_states) return point.frame_states;
+  if (!point.frame_states_delta) return null;
+  let cache = cachePlayback.resolved.get(timeline);
+  if (!cache) { cache = new Map(); cachePlayback.resolved.set(timeline, cache); }
+  if (cache.has(index)) return cache.get(index);
+  let baseIdx = point.frame_states_delta.base_index ?? index - 1;
+  while (baseIdx > 0 && !timeline[baseIdx]?.frame_states) baseIdx--;
+  const baseSnap = timeline[baseIdx]?.frame_states;
+  if (!baseSnap) return null;
+  const map = new Map(baseSnap.frames.map(f => [f.frame_id, f]));
+  let meta = baseSnap;
+  for (let i = baseIdx + 1; i <= index; i++) {
+    const p = timeline[i];
+    if (p.frame_states) {
+      map.clear();
+      p.frame_states.frames.forEach(f => map.set(f.frame_id, f));
+      meta = p.frame_states;
+    } else if (p.frame_states_delta) {
+      for (const f of p.frame_states_delta.changed ?? []) map.set(f.frame_id, f);
+      meta = p.frame_states_delta;
+    }
+  }
+  const ordered = [...map.keys()].sort((a, b) => a - b).map(id => map.get(id));
+  const snap = {
+    layer_count: meta.layer_count, tokens_per_frame: meta.tokens_per_frame,
+    kv_heads: meta.kv_heads, count_unit: meta.count_unit,
+    bit_order: meta.bit_order, full_precision_dtype: meta.full_precision_dtype,
+    frames: ordered,
+  };
+  cache.set(index, snap);
+  return snap;
+}
+function formatHeadBits(headBits) {
+  if (!headBits) return '';
+  const parts = ['16', '8', '4', '2', '0']
+    .map(b => [b, Number(headBits[b] ?? headBits[Number(b)] ?? 0)])
+    .filter(([, n]) => n > 0)
+    .map(([b, n]) => `${b === '16' ? '原精度' : b === '0' ? '0bit' : b + 'bit'}:${n}`);
+  return parts.length ? parts.join(' / ') : '';
+}
 function compressionTable(headers, rows) {
   const table = node('table', 'compression-table'), head = node('thead'), tr = node('tr');
   headers.forEach(text => tr.append(node('th', '', text))); head.append(tr); table.append(head);
@@ -28,15 +71,21 @@ function renderCompressionResult(result, url, cached) {
   if (e.config?.offload_enabled) {
     $('compressionLabel').textContent += ` · CPU 卸载开启 / ${after.cache?.offloaded_frames ?? 0} 帧`;
   }
+  if (e.config?.qa_budget_tokens != null) {
+    $('compressionLabel').textContent += ` · QA 预算 ${e.config.qa_budget_tokens} tok`;
+  }
   $('compressionJson').hidden = false; $('compressionJson').href = url;
   const memory = e.memory, saved = memory.persistent_kv;
   const gpu = e.method.cache_device.startsWith('cuda');
+  const evictedHeads = after.cache?.counts?.evicted_head_frames ?? 0;
+  const headBitsText = formatHeadBits(after.cache?.head_bits);
   $('compressionCards').replaceChildren(
     metricCard(gpu ? '持久 KV 节省显存' : '持久 KV 节省内存', mib(saved?.saved_bytes), saved ? `减少 ${pct(saved.saved_fraction)} · 含量化参数与索引` : '对照不完整，无法计算'),
     metricCard('运行峰值显存差值', mib(memory.cuda_peak?.saved_bytes), '压缩前 − 压缩后；负数表示峰值增加'),
-    metricCard('压缩事件 / 淘汰帧', after.status === 'complete' ? `${after.cache.counts.compressions} / ${after.cache.counts.evicted_frames}` : '—', after.status === 'complete' ? `预算 ${mib(after.cache.budget_bytes)} · 保留 ${after.cache.retained_frames} 帧` : after.error));
+    metricCard('压缩 / 整帧淘汰 / 逐 head 淘汰', after.status === 'complete' ? `${after.cache.counts.compressions} / ${after.cache.counts.evicted_frames} / ${evictedHeads}` : '—', after.status === 'complete' ? `预算 ${mib(after.cache.budget_bytes)} · 保留 ${after.cache.retained_frames} 帧${headBitsText ? ' · ' + headBitsText : ''}` : after.error));
   const rows = [
     ['持久 KV 张量', memory.persistent_kv],
+    ...(memory.encoding_prefix_working ? [['编码前缀反量化工作内存', memory.encoding_prefix_working]] : []),
     ['编码完成时 CUDA 分配量', memory.cuda_allocated],
     ['整个运行的 CUDA 分配峰值', memory.cuda_peak],
   ].map(([label, item]) => [label, mib(item?.before_bytes), mib(item?.after_bytes), mib(item?.saved_bytes), pct(item?.saved_fraction)]);
@@ -76,6 +125,48 @@ function renderCompressionResult(result, url, cached) {
   renderCompressionCostChart(e.stages);
   renderCompressionMemoryChart(e);
   renderCompressionFrameStates();
+  renderHeadRateDiagnostics(after.head_rate_diagnostics ?? null);
+}
+function renderHeadRateDiagnostics(diag) {
+  const panel = $('compressionRateDiagPanel');
+  if (!panel) return;
+  if (!diag || !diag.layer_head_summary?.length) {
+    panel.hidden = true;
+    $('compressionRateDiagSummary')?.replaceChildren();
+    return;
+  }
+  panel.hidden = false;
+  const cfg = diag.config ?? {};
+  $('compressionRateDiagMeta').textContent = `常驻 ${diag.resident_frame_count} 帧 · 位宽槽位分布 ${formatHeadBits(diag.bit_distribution)} · qa_decay=${cfg.qa_decay ?? '—'} · distortion_exp=${cfg.distortion_exponent ?? '—'} · novelty_clamp=${cfg.novelty_clamp ?? '—'} · novelty_power=${cfg.novelty_power ?? '—'}`;
+  const rows = [];
+  diag.layer_head_summary.forEach(layerRows => {
+    layerRows.forEach(item => {
+      const bc = item.bit_counts ?? {};
+      rows.push([
+        `L${item.layer} / H${item.head}`,
+        `${item.alive_frames} / ${item.total_resident_frames}`,
+        `${bc['16'] ?? 0} / ${bc['8'] ?? 0} / ${bc['4'] ?? 0} / ${bc['2'] ?? 0} / ${bc['0'] ?? 0}`,
+        item.mean_bits == null ? '—' : fmt(item.mean_bits, 2),
+        item.mean_rel_nov == null ? '—' : fmt(item.mean_rel_nov, 3),
+        item.mean_r8 == null ? '—' : fmt(item.mean_r8, 4),
+        fmt(item.total_qa_prob, 4),
+        fmt(item.total_hits, 2),
+      ]);
+    });
+  });
+  $('compressionRateDiagSummary').replaceChildren(compressionTable(
+    ['层 / KV Head', '存活帧', '16 / 8 / 4 / 2 / 0 bit 帧数', '平均位宽', '均值新颖度', '均值 r8', '累计 qa_prob', '累计 hits'],
+    rows,
+  ));
+}
+if ($('compressionRateDiagJson')) {
+  $('compressionRateDiagJson').addEventListener('click', () => {
+    const diag = state.compression?.compression_experiment?.runs?.after?.head_rate_diagnostics;
+    if (!diag) return;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(diag, null, 2)], {type: 'application/json;charset=utf-8'}));
+    const link = node('a'); link.href = url; link.download = 'head-rate-diagnostics.json'; link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
 }
 function csvg(tag, attrs = {}, text) {
   const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
@@ -235,9 +326,28 @@ $('compressionCsv').addEventListener('click', () => {
 });
 
 
+function populateHeadSelector(snapshot) {
+  const headSelect = $('compressionStateHead');
+  if (!headSelect) return;
+  const maxHeads = Math.max(0, ...(snapshot?.kv_heads ?? []));
+  const previous = headSelect.value;
+  headSelect.replaceChildren(node('option', '', '全部 KV head 平均'));
+  headSelect.options[0].value = 'all';
+  for (let h = 0; h < maxHeads; h++) {
+    const option = node('option', '', `KV Head ${h}`);
+    option.value = String(h);
+    headSelect.append(option);
+  }
+  headSelect.value = [...headSelect.options].some(o => o.value === previous) ? previous : 'all';
+  headSelect.disabled = !maxHeads;
+}
 function prepareCompressionFrameStates(experiment) {
   const snapshots = experiment.runs.after.timeline ?? experiment.runs.before.timeline ?? [];
-  const sample = snapshots.find(point => point.frame_states)?.frame_states;
+  let sample = null;
+  for (let i = snapshots.length - 1; i >= 0; i--) {
+    sample = resolveFrameStates(snapshots, i);
+    if (sample) break;
+  }
   $('compressionFrame').max = Math.max(0, snapshots.length-1);
   $('compressionFrame').value = Math.max(0, snapshots.length-1);
   const select = $('compressionStateLayer');
@@ -246,6 +356,7 @@ function prepareCompressionFrameStates(experiment) {
     const option = node('option', '', `第 ${i+1} 层`); option.value = i; select.append(option);
   }
   select.value = 'all'; select.disabled = !sample;
+  populateHeadSelector(sample);
   $('compressionStateSide').value = experiment.runs.after.status === 'complete' ? 'after' : 'before';
   $('compressionStateFinal').disabled = !sample;
 }
@@ -257,22 +368,60 @@ function selectedFrameState() {
   if (!timeline?.length) return null;
   const index = Math.min(Number($('compressionFrame').value), timeline.length-1);
   const point = timeline[index];
-  if (!point.frame_states) return null;
-  return {result, side, index, point, snapshot: point.frame_states, layer: $('compressionStateLayer').value};
+  const snapshot = resolveFrameStates(timeline, index);
+  if (!snapshot) return null;
+  return {result, side, index, point, snapshot, layer: $('compressionStateLayer').value, head: $('compressionStateHead')?.value ?? 'all'};
 }
-function frameStateNumbers(snapshot, record, layer) {
+function frameStateNumbers(snapshot, record, layer, head = 'all') {
   if (!record) return null; // Not encoded yet; distinguish this from an evicted frame.
-  const all = layer === 'all';
-  const rows = record.counts ?? Array.from({length: snapshot.layer_count}, () => [0, 0, 0, 0]);
-  const selected = all ? rows : [rows[Number(layer)]];
+  const allLayers = layer === 'all';
+  const fullBits = snapshot.full_precision_dtype === 'float32' ? 32 : 16;
+  const bitWeights = [fullBits, 8, 4, 2];
+  const original = snapshot.tokens_per_frame;
+  if (record.status === 'evicted' || !record.counts) {
+    return {counts: [0, 0, 0, 0], remaining: 0, original, headEvicted: 0, pruned: original, deleted: original, min: 0, max: 0, bits: null};
+  }
+  const layerIndices = allLayers ? Array.from({length: snapshot.layer_count}, (_, i) => i) : [Number(layer)];
+  const hasHeadCounts = Array.isArray(record.head_counts) && record.head_counts.length === snapshot.layer_count;
   const counts = [0, 0, 0, 0];
-  selected.forEach(row => row.forEach((count, i) => { counts[i] += count; }));
-  const remaining = counts.reduce((sum, n) => sum+n, 0);
-  const bitSum = counts.reduce((sum, n, i) => sum+n*[snapshot.full_precision_dtype === 'float32' ? 32 : 16, 8, 4, 2][i], 0);
-  const totals = selected.map(row => row.reduce((sum, n) => sum+n, 0));
-  return {counts: counts.map(n => n/selected.length), remaining: remaining/selected.length,
-    original: snapshot.tokens_per_frame, deleted: snapshot.tokens_per_frame-remaining/selected.length,
-    min: Math.min(...totals), max: Math.max(...totals), bits: remaining ? bitSum/remaining : null};
+  let headEvictedSum = 0;
+  let prunedSum = 0;
+  const totals = [];
+  for (const l of layerIndices) {
+    if (hasHeadCounts) {
+      const hRows = record.head_counts[l];
+      const selectedHeads = head === 'all' ? hRows : (Number(head) < hRows.length ? [hRows[Number(head)]] : []);
+      if (!selectedHeads.length) continue;
+      let layerRem = 0;
+      for (const hRow of selectedHeads) {
+        const rem = hRow[0] + hRow[1] + hRow[2] + hRow[3];
+        layerRem += rem;
+        for (let b = 0; b < 4; b++) counts[b] += hRow[b] / selectedHeads.length;
+        if (rem === 0) headEvictedSum += original / selectedHeads.length;
+        else prunedSum += Math.max(0, original - rem) / selectedHeads.length;
+      }
+      totals.push(layerRem / selectedHeads.length);
+    } else {
+      const row = record.counts[l];
+      const rem = row[0] + row[1] + row[2] + row[3];
+      for (let b = 0; b < 4; b++) counts[b] += row[b];
+      prunedSum += Math.max(0, original - rem);
+      totals.push(rem);
+    }
+  }
+  const denom = Math.max(1, totals.length);
+  const meanCounts = counts.map(n => n / denom);
+  const remaining = meanCounts.reduce((s, n) => s + n, 0);
+  const bitSum = meanCounts.reduce((s, n, i) => s + n * bitWeights[i], 0);
+  const headEvicted = headEvictedSum / denom;
+  const pruned = prunedSum / denom;
+  return {
+    counts: meanCounts, remaining, original,
+    headEvicted, pruned, deleted: Math.max(0, original - remaining),
+    min: totals.length ? Math.min(...totals) : 0,
+    max: totals.length ? Math.max(...totals) : 0,
+    bits: remaining > 0 ? bitSum / remaining : null,
+  };
 }
 function cacheStateLabel(record, numbers) {
   if (!record) return '未编码';
@@ -280,9 +429,59 @@ function cacheStateLabel(record, numbers) {
   if (record.status === 'offloaded') return 'CPU 卸载 · 可检索';
   if (record.protected) return record.status === 'open' ? 'Recent 保护 · 未闭段' : 'Recent 保护';
   if (record.status === 'open') return '未闭段 · 原精度';
+  if (numbers.remaining === 0 && numbers.headEvicted > 0) return '当前 head 0-bit 淘汰';
+  if (numbers.headEvicted > 0 && numbers.counts.slice(1).some(n => n > 0)) return '混合精度 + 部分 head 淘汰';
+  if (numbers.headEvicted > 0) return '部分 head 0-bit 淘汰';
   if (numbers.counts.slice(1).some(n => n > 0)) return '混合精度';
-  if (numbers.deleted > 0) return '已删低分 token';
+  if (numbers.pruned > 0) return '已删低分 token';
   return '原精度保留';
+}
+function renderPyramidMatrix(snapshot) {
+  const wrap = $('compressionPyramidWrap'), target = $('compressionPyramidMatrix'), meta = $('compressionPyramidMeta');
+  if (!wrap || !target) return;
+  const residents = snapshot.frames.filter(f => f.status !== 'evicted' && !f.protected && Array.isArray(f.head_counts));
+  const maxHeads = Math.max(0, ...(snapshot.kv_heads ?? []));
+  if (!residents.length || !maxHeads) { wrap.hidden = true; target.replaceChildren(); return; }
+  wrap.hidden = false;
+  meta.textContent = `统计当前快照中 ${residents.length} 个常驻非保护帧在每个 (Layer, KV Head) 上的主位宽分布（16/8/4/2/0-bit 帧数）。`;
+  const table = node('table', 'pyramid-matrix');
+  const thead = table.createTHead().insertRow();
+  thead.append(node('th', '', 'Layer'));
+  for (let h = 0; h < maxHeads; h++) thead.append(node('th', '', `KV ${h}`));
+  const tbody = table.createTBody();
+  for (let l = 0; l < snapshot.layer_count; l++) {
+    const tr = tbody.insertRow();
+    tr.append(node('th', '', `L${l}`));
+    const hCount = snapshot.kv_heads?.[l] ?? maxHeads;
+    for (let h = 0; h < maxHeads; h++) {
+      const td = tr.insertCell();
+      if (h >= hCount) { td.textContent = '—'; continue; }
+      const bcnt = [0, 0, 0, 0, 0]; // 16, 8, 4, 2, 0
+      let tokSum = 0, bitWeighted = 0;
+      for (const f of residents) {
+        const row = f.head_counts[l]?.[h];
+        if (!row) continue;
+        const tot = row[0] + row[1] + row[2] + row[3];
+        if (tot === 0) { bcnt[4]++; continue; }
+        tokSum += tot;
+        bitWeighted += row[0]*16 + row[1]*8 + row[2]*4 + row[3]*2;
+        const dom = [row[0], row[1], row[2], row[3]].reduce((best, v, idx, arr) => v > arr[best] ? idx : best, 0);
+        bcnt[dom]++;
+      }
+      const meanB = tokSum > 0 ? bitWeighted / tokSum : 0;
+      const bar = node('div', 'pyramid-cell-bar');
+      const cls = ['16', '8', '4', '2', '0'];
+      bcnt.forEach((n, idx) => {
+        if (!n) return;
+        const seg = node('span', 'cache-bit-' + cls[idx]);
+        seg.style.width = `${100 * n / residents.length}%`;
+        bar.append(seg);
+      });
+      td.title = `L${l} H${h} · 16b:${bcnt[0]} 8b:${bcnt[1]} 4b:${bcnt[2]} 2b:${bcnt[3]} 0b:${bcnt[4]} · 均值 ${meanB ? fmt(meanB, 1) + 'b' : '0b'}`;
+      td.append(bar, node('small', '', meanB ? `${fmt(meanB, 1)}b` : '0b'));
+    }
+  }
+  target.replaceChildren(table);
 }
 const tokenCount = n => n == null ? '—' : Number.isInteger(n) ? String(n) : fmt(n, 1);
 function renderCompressionFrameStates() {
@@ -292,16 +491,19 @@ function renderCompressionFrameStates() {
   updateCachePlaybackControls(selected);
   if (!selected) {
     $('compressionFrameStatesMeta').textContent = '本侧没有逐帧缓存状态。旧缓存需重新生成压缩对照。';
+    if ($('compressionPyramidWrap')) $('compressionPyramidWrap').hidden = true;
     return;
   }
-  const {result, side, point, snapshot, layer} = selected;
+  const {result, side, point, snapshot, layer, head} = selected;
   const records = new Map(snapshot.frames.map(frame => [frame.frame_id, frame]));
-  $('compressionFrameStatesMeta').textContent = `${side==='after'?'压缩后':'压缩前'} · 输入到帧 ${point.frame_index+1} (${fmt(point.timestamp,2)}s) · ${point.kind==='flush'?'末段提交完成':'当前帧入库后'} · ${layer==='all'?`全部 ${snapshot.layer_count} 层，每层平均`:`第 ${Number(layer)+1} 层`}${snapshot.count_unit==='mean_tokens_per_kv_head'?' · token 数按 KV head 平均':''}`;
-  const table = compressionTable(['帧 / 时间', '状态', '剩余 / 原始 token', '精度分布', '已删除 token', '剩余平均位宽'], []);
+  const headText = head === 'all' ? (snapshot.count_unit === 'mean_tokens_per_kv_head' ? ' · token 数按 KV head 平均' : '') : ` · KV Head ${head}`;
+  $('compressionFrameStatesMeta').textContent = `${side==='after'?'压缩后':'压缩前'} · 输入到帧 ${point.frame_index+1} (${fmt(point.timestamp,2)}s) · ${point.kind==='flush'?'末段提交完成':'当前帧入库后'} · ${layer==='all'?`全部 ${snapshot.layer_count} 层，每层平均`:`第 ${Number(layer)+1} 层`}${headText}`;
+  renderPyramidMatrix(snapshot);
+  const table = compressionTable(['帧 / 时间', '状态', '剩余 / 原始 token', '精度分布', '剪枝 / head 淘汰', '剩余平均位宽'], []);
   table.classList.add('cache-state-table');
   let previousSegment = null;
   result.frames.forEach((frame, index) => {
-    const record = records.get(index), numbers = frameStateNumbers(snapshot, record, layer);
+    const record = records.get(index), numbers = frameStateNumbers(snapshot, record, layer, head);
     const row = node('tr'); row.dataset.frameId = index; row.dataset.cacheStatus = record?.status ?? 'pending';
     row.dataset.remainingTokens = numbers?.remaining ?? ''; row.dataset.bitCounts = JSON.stringify(numbers?.counts ?? null);
     const segmentId = record?.segment_id;
@@ -313,7 +515,7 @@ function renderCompressionFrameStates() {
       if (previousSegment !== segmentId) row.classList.add('cache-segment-start');
     }
     previousSegment = segmentId;
-    const signatureKey = `${side}/${layer}/${index}`, signature = JSON.stringify([record?.status,record?.protected,record?.counts]);
+    const signatureKey = `${side}/${layer}/${head}/${index}`, signature = JSON.stringify([record?.status,record?.protected,record?.counts,record?.head_counts]);
     if (cachePlayback.rowSignatures.has(signatureKey) && cachePlayback.rowSignatures.get(signatureKey)!==signature) row.classList.add('cache-state-changed');
     cachePlayback.rowSignatures.set(signatureKey,signature);
 
@@ -324,24 +526,29 @@ function renderCompressionFrameStates() {
     else if (record && side==='before') info.append(node('small', 'cache-state-range', '基线未分段'));
     const statusCell = node('td'); statusCell.append(node('span', record?.protected ? 'tag cache-protected' : 'tag', cacheStateLabel(record, numbers)));
     const retained = node('td', '', numbers ? `${tokenCount(numbers.remaining)} / ${numbers.original}` : '—');
-    if (numbers && layer==='all') retained.append(node('small', 'cache-state-range', `各层范围 ${numbers.min}–${numbers.max}`));
+    if (numbers && layer==='all') retained.append(node('small', 'cache-state-range', `各层范围 ${tokenCount(numbers.min)}–${tokenCount(numbers.max)}`));
     const precision = node('td'), bar = node('div', 'cache-state-bar');
     if (numbers) {
-      const values = [...numbers.counts, numbers.deleted], labels = ['原精度', '8bit', '4bit', '2bit', '已删除'], classes = ['16', '8', '4', '2', 'deleted'];
+      const values = [...numbers.counts, numbers.headEvicted, numbers.pruned];
+      const labels = ['原精度', '8bit', '4bit', '2bit', '单 head 0-bit 淘汰', '低分剪枝'];
+      const classes = ['16', '8', '4', '2', '0', 'deleted'];
       values.forEach((count, i) => {
         if (!count) return;
         const segment = node('span', 'cache-bit-'+classes[i]); segment.style.width = `${100*count/numbers.original}%`;
         segment.title = `${labels[i]}：${tokenCount(count)}${layer==='all'?' / 层平均':''}`; bar.append(segment);
       });
       bar.setAttribute('role', 'img'); bar.setAttribute('aria-label', labels.map((label, i)=>`${label} ${tokenCount(values[i])}`).join('，'));
-      precision.append(bar, node('small', 'cache-state-counts', numbers.counts.map((n,i)=>`${labels[i]} ${tokenCount(n)}`).join(' · ')));
+      const countSummary = numbers.counts.map((n,i)=>`${labels[i]} ${tokenCount(n)}`).join(' · ') + (numbers.headEvicted > 0 ? ` · 0bit淘汰 ${tokenCount(numbers.headEvicted)}` : '');
+      precision.append(bar, node('small', 'cache-state-counts', countSummary));
     } else { bar.classList.add('cache-state-pending'); precision.append(bar, node('small', 'muted', '尚未进入缓存')); }
-    row.append(info, statusCell, retained, precision, node('td', '', tokenCount(numbers?.deleted)), node('td', '', numbers?.bits == null ? '—' : `${fmt(numbers.bits, 2)} bit`));
+    const delText = numbers ? (numbers.headEvicted > 0 ? `${tokenCount(numbers.pruned)} / ${tokenCount(numbers.headEvicted)}` : tokenCount(numbers.deleted)) : '—';
+    row.append(info, statusCell, retained, precision, node('td', '', delText), node('td', '', numbers?.bits == null ? '—' : `${fmt(numbers.bits, 2)} bit`));
     table.tBodies[0].append(row);
   });
   target.append(table);
 }
 $('compressionStateLayer').addEventListener('change', renderCompressionFrameStates);
+if ($('compressionStateHead')) $('compressionStateHead').addEventListener('change', renderCompressionFrameStates);
 $('compressionStateSide').addEventListener('change', () => {
   stopCachePlayback(); pauseLiveFollowing(); const selected=selectedFrameState();
   if(selected) { $('compressionFrame').max=selected.result.compression_experiment.runs[selected.side].timeline.length-1; $('compressionFrame').value=selected.index; }
@@ -356,11 +563,11 @@ $('compressionStateFinal').addEventListener('click', () => {
 });
 $('compressionFrameStatesCsv').addEventListener('click', () => {
   const selected = selectedFrameState(); if (!selected) return;
-  const {result, side, point, snapshot, layer} = selected, records = new Map(snapshot.frames.map(frame=>[frame.frame_id,frame]));
-  const rows = ['side,progress_frame,progress_kind,frame_id,timestamp,segment_id,layer,status,protected,remaining_tokens,original_tokens,fp16_tokens,int8_tokens,int4_tokens,int2_tokens,deleted_tokens,mean_bits'];
+  const {result, side, point, snapshot, layer, head} = selected, records = new Map(snapshot.frames.map(frame=>[frame.frame_id,frame]));
+  const rows = ['side,progress_frame,progress_kind,frame_id,timestamp,segment_id,layer,kv_head,status,protected,remaining_tokens,original_tokens,fp16_tokens,int8_tokens,int4_tokens,int2_tokens,deleted_tokens,head_evicted_tokens,mean_bits'];
   result.frames.forEach((frame, index) => {
-    const record = records.get(index), numbers = frameStateNumbers(snapshot, record, layer);
-    rows.push([side,point.frame_index,point.kind,index,frame.timestamp,record?.segment_id??'',layer==='all'?'mean':layer,record?.status??'pending',Number(record?.protected??false),numbers?.remaining??'',numbers?.original??'',...(numbers?.counts??['','','','']),numbers?.deleted??'',numbers?.bits??''].join(','));
+    const record = records.get(index), numbers = frameStateNumbers(snapshot, record, layer, head);
+    rows.push([side,point.frame_index,point.kind,index,frame.timestamp,record?.segment_id??'',layer==='all'?'mean':layer,head==='all'?'mean':head,record?.status??'pending',Number(record?.protected??false),numbers?.remaining??'',numbers?.original??'',...(numbers?.counts??['','','','']),numbers?.deleted??'',numbers?.headEvicted??'',numbers?.bits??''].join(','));
   });
   const url = URL.createObjectURL(new Blob(['\ufeff'+rows.join('\n')], {type:'text/csv;charset=utf-8'}));
   const link = node('a'); link.href=url; link.download='kv-frame-states.csv'; link.click(); setTimeout(()=>URL.revokeObjectURL(url),1000);
@@ -431,7 +638,7 @@ function renderCompressionLive(job) {
     $('compressionStateFollow').checked=true; $('compressionStateFollow').disabled=false;
     const select=$('compressionStateLayer'); select.replaceChildren(node('option','','全部层 · 每层平均')); select.options[0].value='all';
     for(let i=0;i<update.point.frame_states.layer_count;i++){const option=node('option','',`第 ${i+1} 层`);option.value=i;select.append(option);}
-    select.disabled=false; $('compressionStateFinal').disabled=false;
+    select.disabled=false; populateHeadSelector(update.point.frame_states); $('compressionStateFinal').disabled=false;
   }
   cachePlayback.revision=update.revision; cachePlayback.liveSide=update.side;
   const timeline=cachePlayback.live.compression_experiment.runs[update.side].timeline;
@@ -462,4 +669,6 @@ function finishCompressionLive(status) {
 document.addEventListener('observation:clear',()=>{
   stopCachePlayback(); cachePlayback.live=null; cachePlayback.revision=null; cachePlayback.liveSide=null; cachePlayback.rowSignatures.clear(); cachePlayback.stopped=false;
   $('compressionResults').classList.remove('is-live'); $('compressionStateFollowLabel').hidden=true;
+  if ($('compressionRateDiagPanel')) $('compressionRateDiagPanel').hidden=true;
+  if ($('compressionPyramidWrap')) $('compressionPyramidWrap').hidden=true;
 });
