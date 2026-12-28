@@ -110,7 +110,8 @@ def _scatter(DESC, RANKS, N, H: tl.constexpr, D: tl.constexpr,
     vp = tl.where(high, tl.load(desc + 4), tl.load(desc + 7)).to(tl.pointer_type(DTYPE))
     tl.store(kp + target * D + d, k, valid)
     tl.store(vp + target * D + d, v, valid)
-    ids = tl.load(tl.load(desc + 2).to(tl.pointer_type(tl.int32)) + t, valid & (d == 0), 0)
+    src_ip = tl.load(desc + 2)
+    ids = tl.where(src_ip != 0, tl.load(src_ip.to(tl.pointer_type(tl.int32)) + t, valid & (d == 0) & (src_ip != 0), 0), t)
     ip = tl.where(high, tl.load(desc + 5), tl.load(desc + 8)).to(tl.pointer_type(tl.int32))
     tl.store(ip + target, ids, valid & (d == 0))
 
@@ -177,12 +178,21 @@ def partition_frames(entries, scores):
     return outputs
 
 
-def score_and_partition_frame_local(queries, keys, entries):
-    """Score and partition all (layer, frame) items with one host synchronization."""
+def score_and_partition_frame_local(queries, keys, entries, *, num_frames=0):
+    """Score and partition all (layer, frame) items with one host synchronization.
+
+    `entries` items may be either `LayerFrame` objects or `(high_k, high_v)` tensor pairs
+    (identity `0..tokens-1` indices without allocating per-layer `arange`).
+    When `num_frames > 0` (entries ordered layer-major `[layer * num_frames + f_idx]`),
+    all layers of the same frame share one contiguous low-partition buffer (3 allocations
+    per frame instead of `3 * num_layers`) since all layers of a frame drop `low_*` together.
+    """
     count = len(keys)
     heads, tokens, dim = keys[0].shape
     device = keys[0].device
-    dtype = entries[0].high_k.dtype
+    first_e = entries[0]
+    is_raw_pairs = isinstance(first_e, tuple)
+    dtype = first_e[0].dtype if is_raw_pairs else first_e.high_k.dtype
     q_batch = torch.stack(queries).to(device=device, dtype=torch.float32).contiguous()
     k_batch = torch.stack(keys)
     scores = torch.empty((count, heads, tokens), device=device, dtype=torch.float32)
@@ -201,22 +211,65 @@ def score_and_partition_frame_local(queries, keys, entries):
     host_status = status.tolist()  # Single readback across all layers and frames.
     if host_status[-1] or any(n < 0 for n in host_status[:-1]):
         raise ValueError('Nonfinite frame Q/K or attention scores')
+
+    # Precompute offsets and optionally pack per-frame low partitions into 3 shared buffers per frame.
+    high_offs_list = []
+    low_offs_list = []
+    for idx in range(count):
+        row = host_status[idx * heads:(idx + 1) * heads]
+        ho, lo = [0], [0]
+        for n in row:
+            ho.append(ho[-1] + n)
+            lo.append(lo[-1] + tokens - n)
+        high_offs_list.append(ho)
+        low_offs_list.append(lo)
+
+    pack_low = num_frames > 0 and count % num_frames == 0
+    if pack_low:
+        frame_low_totals = [0] * num_frames
+        for idx, lo in enumerate(low_offs_list):
+            frame_low_totals[idx % num_frames] += lo[-1]
+        frame_low_bufs = [
+            (
+                torch.empty((tot, dim), dtype=dtype, device=device),
+                torch.empty((tot, dim), dtype=dtype, device=device),
+                torch.empty(tot, dtype=torch.int32, device=device),
+            )
+            for tot in frame_low_totals
+        ]
+        frame_low_cursors = [0] * num_frames
+
     outputs, descriptors = [], []
     for idx, entry in enumerate(entries):
-        row = host_status[idx * heads:(idx + 1) * heads]
-        high_offsets, low_offsets = [0], [0]
-        for n in row:
-            high_offsets.append(high_offsets[-1] + n)
-            low_offsets.append(low_offsets[-1] + tokens - n)
+        high_offsets = high_offs_list[idx]
+        low_offsets = low_offs_list[idx]
         hk = torch.empty((high_offsets[-1], dim), dtype=dtype, device=device)
         hv = torch.empty_like(hk)
         hi = torch.empty(high_offsets[-1], dtype=torch.int32, device=device)
-        lk = torch.empty((low_offsets[-1], dim), dtype=dtype, device=device)
-        lv = torch.empty_like(lk)
-        li = torch.empty(low_offsets[-1], dtype=torch.int32, device=device)
-        descriptors.append([x.data_ptr() for x in
-                            (entry.high_k, entry.high_v, entry.high_indices, hk, hv, hi, lk, lv, li)]
-                           + high_offsets[:-1] + low_offsets[:-1])
+        ln = low_offsets[-1]
+        if pack_low:
+            f_idx = idx % num_frames
+            cur = frame_low_cursors[f_idx]
+            frame_low_cursors[f_idx] = cur + ln
+            blk_k, blk_v, blk_i = frame_low_bufs[f_idx]
+            lk = blk_k[cur:cur + ln]
+            lv = blk_v[cur:cur + ln]
+            li = blk_i[cur:cur + ln]
+        else:
+            lk = torch.empty((ln, dim), dtype=dtype, device=device)
+            lv = torch.empty_like(lk)
+            li = torch.empty(ln, dtype=torch.int32, device=device)
+        if is_raw_pairs:
+            src_k, src_v = entry
+            src_i_ptr = 0
+        else:
+            src_k, src_v = entry.high_k, entry.high_v
+            src_i_ptr = entry.high_indices.data_ptr()
+        descriptors.append([
+            src_k.data_ptr(), src_v.data_ptr(), src_i_ptr,
+            hk.data_ptr(), hv.data_ptr(), hi.data_ptr(),
+            lk.data_ptr(), lv.data_ptr(), li.data_ptr(),
+        ] + high_offsets[:-1] + low_offsets[:-1])
         outputs.append(dict(high_k=hk, high_v=hv, high_indices=hi,
                             low_k=lk, low_v=lv, low_indices=li,
                             high_offsets=tuple(high_offsets), low_offsets=tuple(low_offsets)))

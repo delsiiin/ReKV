@@ -111,7 +111,7 @@ def lower_heads(requests, group_size):
     return out
 
 
-def update_compact_layers(layer_requests, group_size):
+def update_compact_layers(layer_requests, group_size, *, empty_factory=None):
     """Directly allocate and populate updated LayerFrame KV for mixed per-head lowering and eviction.
 
     `layer_requests` is a list of `(entry, lower_map: dict[int, int], evict_set: set[int])`.
@@ -178,6 +178,9 @@ def update_compact_layers(layer_requests, group_size):
                     cur = replace(cur, high_k=new_hk, high_v=new_hv, high_offsets=new_hk.head_offsets, bits=new_hk.bits)
             if evict_set:
                 cur = cur.drop_heads(evict_set)
+            if (empty_factory is not None and cur.bits == 0 and cur.high_offsets is not None
+                    and cur.high_offsets[-1] == 0 and not cur.low_indices.numel()):
+                cur = empty_factory(cur)
             results.append(cur)
         return results
 
@@ -210,12 +213,15 @@ def update_compact_layers(layer_requests, group_size):
             new_head_offs_t = tuple(new_head_offs)
             total_toks = new_head_offs[-1]
             if total_toks == 0:
-                empty_kv = torch.empty((0, dim), dtype=dtype, device=device)
-                empty_ids = torch.empty(0, dtype=entry.high_indices.dtype, device=device)
-                results.append(replace(
-                    entry, high_indices=empty_ids, high_k=empty_kv, high_v=torch.empty_like(empty_kv),
-                    high_offsets=new_head_offs_t, bits=0,
-                ))
+                if empty_factory is not None and not entry.low_indices.numel():
+                    results.append(empty_factory(entry))
+                else:
+                    empty_kv = torch.empty((0, dim), dtype=dtype, device=device)
+                    empty_ids = torch.empty(0, dtype=entry.high_indices.dtype, device=device)
+                    results.append(replace(
+                        entry, high_indices=empty_ids, high_k=empty_kv, high_v=torch.empty_like(empty_kv),
+                        high_offsets=new_head_offs_t, bits=0,
+                    ))
                 continue
             new_high_indices = torch.empty(total_toks, dtype=entry.high_indices.dtype, device=device)
             src_i_ptr = entry.high_indices.data_ptr()

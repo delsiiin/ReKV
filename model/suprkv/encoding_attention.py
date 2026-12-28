@@ -3,7 +3,7 @@ import torch
 from dataclasses import dataclass
 
 
-@dataclass
+@dataclass(slots=True)
 class EncodingSegments:
     """Ordered post-RoPE pieces; join only at the consuming attention layer."""
     parts: tuple
@@ -14,6 +14,21 @@ class EncodingSegments:
                           torch.cat([v for _, v in self.parts], 1)[None])
 
 
+@dataclass(slots=True)
+class CachedLayerEncodingPlan:
+    """Pre-validated GPU copy/head descriptors for one layer's EncodingSegments."""
+    head_desc: torch.Tensor
+    hist_desc: torch.Tensor
+    num_hist: int
+    num_kv_heads: int
+    total_tokens: int
+    longest: int
+    frame_tokens: int
+    device: torch.device
+    dtype: torch.dtype
+    dim: int
+
+
 def supported(query):
     return (query.is_cuda and torch.version.cuda is not None and query.shape[0] == 1
             and query.shape[-2] > 0 and query.shape[-1] in (16, 32, 64, 128)
@@ -21,7 +36,7 @@ def supported(query):
             and not torch.is_grad_enabled())
 
 
-def attend(query, key, value, heads):
+def attend(query, key, value, heads, *, plan: CachedLayerEncodingPlan | None = None):
     """Each GQA group sees its own prefix and the causal current-frame tail.
 
     Inputs are post-RoPE. No positions are changed, and no persistent encoding
@@ -34,6 +49,14 @@ def attend(query, key, value, heads):
         raise ValueError('Current-frame K/V must match the query and KV head count')
     if any(t.device != query.device or t.dtype != query.dtype for t in (key, value)):
         raise ValueError('Current-frame K/V must share the query device and dtype')
+    if (plan is not None and plan.frame_tokens == count and plan.dim == dim
+            and plan.num_kv_heads == len(heads) and plan.device == query.device and plan.dtype == query.dtype):
+        from .encoding_kernels import pack_and_attend_cached
+        return pack_and_attend_cached(
+            query.contiguous(), key, value,
+            plan.head_desc, plan.hist_desc, plan.num_hist,
+            plan.num_kv_heads, plan.total_tokens, max(plan.longest, count),
+        )
     if any(isinstance(head, EncodingSegments) for head in heads):
         return _attend_segments(query, key, value, heads)
     descriptors, offset, longest = [], 0, 0

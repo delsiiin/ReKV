@@ -272,6 +272,37 @@ class OneVisionEngine:
             position_bias=getattr(self.decoder, 'position_bias', None))
         self._set_window('encode')
         self.decoder(inputs_embeds=feature, past_key_values=contexts, use_cache=True, return_dict=True)
+        # Single-pass fast path for frame-local headwise scoring with batch_size=1:
+        # avoids intermediate unclassified Frame and transient score_key/score_query ledger churn.
+        if (self.compression_enabled and self.framewise_scoring
+                and self.scoring_strategy == 'frame_mean_query'
+                and self.frame_score_batch_size == 1
+                and self.cache.compression_granularity == 'head'
+                and not self.frame_info and not self.cache._open_ids):
+            captured = [context.captured for context in contexts]
+            s_keys = [context.score_key for context in contexts]
+            f_queries = [context.frame_query for context in contexts]
+            rope_start = contexts[0].position_start
+            del contexts
+            self.timings['encode_seconds'] += time.monotonic() - began - closed_seconds
+            self.check_cancel()
+            commit_began = time.monotonic()
+            record = dict(segment_id=self.cache.segment_id, scoring_strategy=self.scoring_strategy,
+                          summary_enabled=False, scoring_scope='frame', scored_frames=1)
+            try:
+                self.cache.append_and_close_frame(
+                    timestamp, captured, score_keys=s_keys, frame_queries=f_queries,
+                    rope_start=rope_start, _take_ownership=True, return_stats=False,
+                )
+            finally:
+                del captured, s_keys, f_queries
+                self.encoding_prefix.prune(self.cache.frames)
+                self.clear_segment()
+            self.timings['score_compress_seconds'] += time.monotonic() - commit_began
+            self.last_summary = record
+            if self.cache.last_event is not None:
+                self.cache.last_event.update(record)
+            return
         self.cache.append_frame(timestamp, [context.captured for context in contexts],
                                 score_keys=[context.score_key for context in contexts] if self.compression_enabled else None,
                                 frame_queries=[context.frame_query for context in contexts]
@@ -292,24 +323,25 @@ class OneVisionEngine:
         if (self.cache.persistent_bytes() >= self.cache.budget or
                 (len(self.frame_info) >= self.frame_score_batch_size if self.framewise_scoring else
                  self.segmenter.count >= self.segmenter.max_frames)):
-            self.close_segment()
+            self.close_segment(return_stats=False)
 
     @torch.inference_mode()
     @stage('segment_commit')
-    def close_segment(self, reset_segmenter=True):
+    def close_segment(self, reset_segmenter=True, *, return_stats=True):
         """Flush pending frames; in framewise mode this commits a scoring batch."""
         self.check_cancel()
         if not self.compression_enabled:
-            return self.stats(self.cache.close_uncompressed_segment())
+            return self.stats(self.cache.close_uncompressed_segment(return_stats=return_stats)) if return_stats else self.cache.close_uncompressed_segment(return_stats=False)
         if not self.frame_info:
-            return self.stats()
+            return self.stats() if return_stats else None
         if self.scoring_strategy == 'frame_mean_query':
             began = time.monotonic()
             record = dict(segment_id=self.cache.segment_id, scoring_strategy=self.scoring_strategy,
                           summary_enabled=False, scoring_scope='frame' if self.framewise_scoring else 'segment',
                           scored_frames=len(self.frame_info))
             try:
-                cache_stats = self.cache.close_segment(None, scoring_strategy=self.scoring_strategy)
+                cache_stats = self.cache.close_segment(None, scoring_strategy=self.scoring_strategy,
+                                                       return_stats=return_stats)
             finally:
                 self.encoding_prefix.prune(self.cache.frames)
                 self.clear_segment()
@@ -317,10 +349,11 @@ class OneVisionEngine:
             self.last_summary = record
             if self.cache.last_event is not None:
                 self.cache.last_event.update(record)
-                cache_stats['last_event'] = dict(self.cache.last_event)
+                if cache_stats is not None:
+                    cache_stats['last_event'] = dict(self.cache.last_event)
             if reset_segmenter and self.segmenter is not None:
                 self.segmenter.close()
-            return self.stats(cache_stats)
+            return self.stats(cache_stats) if return_stats else None
         began = time.monotonic()
         queries, error, text = None, '', ''
         first_error = self.summarizer_error

@@ -8,10 +8,11 @@ from .quantization import PackedKV
 from .rotary import mrope_section_of, rotate_at, rotate_temporal_delta, temporal_delta_cos_sin
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class HeadwiseRotaryCache:
     """Question-local caches with an independent logical length per KV head."""
     heads: tuple
+    encoding_plan: object = None
 
 
 @dataclass(frozen=True)

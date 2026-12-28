@@ -5,6 +5,7 @@ from collections import defaultdict
 import torch
 import triton
 import triton.language as tl
+from triton.language.extra.cuda import libdevice
 
 from .packed_kernels import _encode_group, _lower_codes
 from .ragged_kernels import _read
@@ -54,6 +55,68 @@ def restore_many(descriptors, device, dtype, dim):
     with torch.cuda.device(device):
         _restore_batch[(triton.cdiv(maximum, 16), len(descriptors))](desc, dim, scalar,
             maximum.bit_length(), 16, max(16, triton.next_power_of_2(dim)), enable_fp_fusion=False)
+
+
+@triton.jit
+def _restore_batch_rot(DESC, FREQ, D: tl.constexpr, HALF: tl.constexpr, DISTANCE,
+                       DTYPE: tl.constexpr, STEPS: tl.constexpr,
+                       BT: tl.constexpr, BD: tl.constexpr):
+    row = DESC + tl.program_id(1) * 25
+    kp, ks, kz = tl.load(row), tl.load(row + 1), tl.load(row + 2)
+    vp, vs, vz = tl.load(row + 3), tl.load(row + 4), tl.load(row + 5)
+    ip, other = tl.load(row + 6), tl.load(row + 7)
+    other_n, n = tl.load(row + 8), tl.load(row + 9)
+    bits, group = tl.load(row + 10), tl.load(row + 11)
+    kw, kg, vw, vg = tl.load(row + 12), tl.load(row + 13), tl.load(row + 14), tl.load(row + 15)
+    kt, kd, vt, vd = tl.load(row + 16), tl.load(row + 17), tl.load(row + 18), tl.load(row + 19)
+    kout = tl.load(row + 20).to(tl.pointer_type(DTYPE))
+    vout = tl.load(row + 21).to(tl.pointer_type(DTYPE))
+    iout = tl.load(row + 22)
+    rot_mode, rot_val = tl.load(row + 23), tl.load(row + 24)
+    t = tl.program_id(0) * BT + tl.arange(0, BT)
+    d = tl.arange(0, BD)
+    ids = tl.load(ip.to(tl.pointer_type(tl.int32)) + t, t < n, 0)
+    rank = t
+    if other_n > 0:
+        lo = tl.full((BT,), 0, tl.int32)
+        hi = lo + other_n.to(tl.int32)
+        for _ in range(STEPS):
+            mid = (lo + hi) // 2
+            other_id = tl.load(other.to(tl.pointer_type(tl.int32)) + mid, (mid < other_n) & (t < n), 0x7fffffff)
+            right = (lo < hi) & (other_id < ids)
+            hi = tl.where((lo < hi) & ~right, mid, hi)
+            lo = tl.where(right, mid + 1, lo)
+        rank += lo
+    k = _read(kp, ks, kz, t[:, None], d[None, :], n, D, bits, group, kw, kg, kt, kd, True, DTYPE)
+    if rot_mode != 0:
+        partner = tl.where(d < 2 * HALF, tl.where(d < HALF, d + HALF, d - HALF), d)
+        other_k = _read(kp, ks, kz, t[:, None], partner[None, :], n, D, bits, group, kw, kg, kt, kd, True, DTYPE)
+        freq = tl.load(FREQ + d % HALF, d < 2 * HALF, 0).to(tl.float32)
+        delta = rot_val + tl.where(rot_mode == 1, tl.zeros((BT,), tl.int64), (rank - ids).to(tl.int64))
+        angle = delta.to(tl.float32)[:, None] * DISTANCE * freq[None, :]
+        rotated = k * libdevice.cos(angle) + tl.where(d[None, :] < HALF, -other_k, other_k) * libdevice.sin(angle)
+        k = tl.where(d[None, :] < 2 * HALF, rotated, k)
+    v = _read(vp, vs, vz, t[:, None], d[None, :], n, D, bits, group, vw, vg, vt, vd, False, DTYPE)
+    mask = (t[:, None] < n) & (d[None, :] < D)
+    tl.store(kout + rank[:, None] * D + d[None, :], k, mask)
+    tl.store(vout + rank[:, None] * D + d[None, :], v, mask)
+    if iout != 0:
+        tl.store(iout.to(tl.pointer_type(tl.int32)) + rank, ids, t < n)
+
+
+def restore_many_rotated(descriptors, device, dtype, dim, rope):
+    desc = torch.tensor(descriptors, dtype=torch.int64, device=device)
+    maximum = max(max(row[8:10]) for row in descriptors)
+    scalar = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[dtype]
+    freq = rope.inv_freq
+    if freq.device != device:
+        freq = freq.to(device)
+    with torch.cuda.device(device):
+        _restore_batch_rot[(triton.cdiv(maximum, 16), len(descriptors))](
+            desc, freq, dim, freq.numel(), rope.distance_scale,
+            scalar, maximum.bit_length(), 16, max(16, triton.next_power_of_2(dim)),
+            enable_fp_fusion=False,
+        )
 
 
 @triton.jit
@@ -393,3 +456,44 @@ def compute_r8_packed_many(descriptors, out_flat, bits, default_r8):
         _r8_packed_batch[(len(descriptors),)](
             desc, out_flat, float(factor), levels, float(default_r8), 256, enable_fp_fusion=False,
         )
+
+
+@triton.jit
+def _segment_mean_kernel(X, STARTS, LENGTHS, FALLBACK, OUT, D: tl.constexpr,
+                         BT: tl.constexpr, BD: tl.constexpr):
+    slot = tl.program_id(0)
+    start = tl.load(STARTS + slot)
+    n = tl.load(LENGTHS + slot)
+    d = tl.arange(0, BD)
+    d_mask = d < D
+    if n <= 0:
+        fb = tl.load(FALLBACK + slot * D + d, d_mask, 0.0)
+        tl.store(OUT + slot * D + d, fb, d_mask)
+        return
+    acc = tl.zeros((BD,), dtype=tl.float32)
+    for base in range(0, n, BT):
+        t = base + tl.arange(0, BT)
+        m = (t[:, None] < n) & d_mask[None, :]
+        vals = tl.load(X + (start + t[:, None]) * D + d[None, :], m, 0.0).to(tl.float32)
+        acc += tl.sum(vals, axis=0)
+    mean = acc / n.to(tl.float32)
+    tl.store(OUT + slot * D + d, mean.to(OUT.dtype.element_ty), d_mask)
+
+
+def segment_mean_rows(x, starts, lengths, fallback, out_dtype):
+    """Deterministic single-launch mean over variable-length contiguous row slices of `x`."""
+    num_slots = len(starts)
+    dim = x.shape[-1]
+    device = x.device
+    out = torch.empty((num_slots, dim), dtype=out_dtype, device=device)
+    if num_slots == 0:
+        return out
+    starts_t = torch.tensor(starts, dtype=torch.int64, device=device)
+    lengths_t = torch.tensor(lengths, dtype=torch.int64, device=device)
+    bd = max(16, triton.next_power_of_2(dim))
+    with torch.cuda.device(device):
+        _segment_mean_kernel[(num_slots,)](
+            x.contiguous(), starts_t, lengths_t, fallback.contiguous(), out, dim, 32, bd,
+            enable_fp_fusion=False,
+        )
+    return out

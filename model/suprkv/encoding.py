@@ -4,7 +4,7 @@ import weakref
 
 from .attention import EncodeLayer, EncodingKV
 from .packed_attention import HeadwiseRotaryCache
-from .encoding_attention import EncodingSegments
+from .encoding_attention import EncodingSegments, CachedLayerEncodingPlan
 from .rotary import mrope_section_of, rotate_at
 
 
@@ -29,8 +29,12 @@ class EncodingPrefix:
         self._stashed_by_frame = {}
         self._sink_cache = None  # (id(sink), tuple[tuple[(sk_h, sv_h), ...], ...])
         self._cache_ref = None
-        # Incremental per-(layer, head) ordered maps: dict[fid, (k, v)] for O(1) EncodingSegments assembly.
+        # Incremental per-(layer, head) ordered maps: dict[fid, (k, v)] and cached raw copy metadata
+        # (kp, vp, n, kt, kd, vt, vd) for O(1) CachedLayerEncodingPlan assembly.
         self._lh_maps: list[list[dict]] = []
+        self._lh_meta: list[list[dict]] = []
+        self._layer_seg_dirty: list[bool] = []
+        self._layer_seg_cache: list[object] = []
         self._lh_noncompact: set[int] = set()  # frame_ids whose entries are non-compact
         self._lh_last_fid = -1
         self._lh_needs_sort = False
@@ -50,6 +54,9 @@ class EncodingPrefix:
         self._stashed.clear()
         self._stashed_by_frame.clear()
         self._lh_maps.clear()
+        self._lh_meta.clear()
+        self._layer_seg_dirty.clear()
+        self._layer_seg_cache.clear()
         self._lh_noncompact.clear()
         self._lh_last_fid = -1
         self._lh_needs_sort = False
@@ -75,43 +82,78 @@ class EncodingPrefix:
 
     def _lh_remove_frame(self, frame_id):
         self._lh_noncompact.discard(frame_id)
-        for layer_maps in self._lh_maps:
-            for hmap in layer_maps:
-                hmap.pop(frame_id, None)
+        for l_idx, layer_maps in enumerate(self._lh_maps):
+            meta_maps = self._lh_meta[l_idx]
+            changed = False
+            for h, hmap in enumerate(layer_maps):
+                if hmap.pop(frame_id, None) is not None:
+                    meta_maps[h].pop(frame_id, None)
+                    changed = True
+            if changed:
+                self._layer_seg_dirty[l_idx] = True
 
     def _lh_ensure_shape(self, layer, num_heads):
         while len(self._lh_maps) <= layer:
             self._lh_maps.append([{} for _ in range(num_heads)])
+            self._lh_meta.append([{} for _ in range(num_heads)])
+            self._layer_seg_dirty.append(True)
+            self._layer_seg_cache.append(None)
         if len(self._lh_maps[layer]) < num_heads:
-            self._lh_maps[layer].extend({} for _ in range(num_heads - len(self._lh_maps[layer])))
+            extra = num_heads - len(self._lh_maps[layer])
+            self._lh_maps[layer].extend({} for _ in range(extra))
+            self._lh_meta[layer].extend({} for _ in range(extra))
+            self._layer_seg_dirty[layer] = True
 
     def _lh_update(self, frame_id, layer, entry, parts):
         num_heads = entry.heads
         self._lh_ensure_shape(layer, num_heads)
         layer_maps = self._lh_maps[layer]
+        meta_maps = self._lh_meta[layer]
         is_new_fid = frame_id not in layer_maps[0] and all(frame_id not in m for m in layer_maps)
         if is_new_fid:
             if frame_id < self._lh_last_fid:
                 self._lh_needs_sort = True
             elif frame_id > self._lh_last_fid:
                 self._lh_last_fid = frame_id
+        changed = False
         if entry.high_offsets is None:
             self._lh_noncompact.add(frame_id)
             k, v, _ = parts[0]
-            if k.shape[1] > 0:
+            n = k.shape[1]
+            if n > 0:
                 for h in range(num_heads):
-                    layer_maps[h][frame_id] = (k[h:h+1], v[h:h+1])
+                    kh, vh = k[h:h+1], v[h:h+1]
+                    layer_maps[h][frame_id] = (kh, vh)
+                    meta_maps[h][frame_id] = (
+                        kh.data_ptr(), vh.data_ptr(), n,
+                        kh.stride(-2), kh.stride(-1), vh.stride(-2), vh.stride(-1),
+                    )
+                changed = True
             else:
                 for h in range(num_heads):
-                    layer_maps[h].pop(frame_id, None)
+                    if layer_maps[h].pop(frame_id, None) is not None:
+                        meta_maps[h].pop(frame_id, None)
+                        changed = True
         else:
             self._lh_noncompact.discard(frame_id)
             for h in range(num_heads):
                 k, v, _ = parts[h]
-                if k.shape[1] > 0:
-                    layer_maps[h][frame_id] = (k, v)
+                n = k.shape[1]
+                if n > 0:
+                    prev = layer_maps[h].get(frame_id)
+                    if prev is None or prev[0] is not k or prev[1] is not v:
+                        layer_maps[h][frame_id] = (k, v)
+                        meta_maps[h][frame_id] = (
+                            k.data_ptr(), v.data_ptr(), n,
+                            k.stride(-2), k.stride(-1), v.stride(-2), v.stride(-1),
+                        )
+                        changed = True
                 else:
-                    layer_maps[h].pop(frame_id, None)
+                    if layer_maps[h].pop(frame_id, None) is not None:
+                        meta_maps[h].pop(frame_id, None)
+                        changed = True
+        if changed:
+            self._layer_seg_dirty[layer] = True
 
     def _drop_stashed(self, key):
         st = self._stashed.pop(key, None)
@@ -299,42 +341,75 @@ class EncodingPrefix:
         num_layers = len(cache.sink)
         # Keep the newest resident frames whose surviving tokens fit within target_cap,
         # right-aligned against enc_anchor_pos so recent frames stay contiguous with the incoming frame.
+        # Scan reversed(frames) once per layer across all heads, skipping 0-bit empty layers.
         selected_by_lh: list[list[list[tuple[object, bool, int]]]] = []
         max_used = 0
+        rev_frames = list(reversed(frames))
         for layer in range(num_layers):
             num_heads = cache.sink[layer][0].shape[0]
-            layer_sel = []
-            for h in range(num_heads):
-                chosen = []
-                used = 0
-                for f in reversed(frames):
-                    entry = f.layers[layer]
-                    keep_full_slot = bool(entry.low_indices.numel()) or not f.closed
-                    if keep_full_slot:
-                        need = max(1, f.token_count)
+            chosen_per_h = [[] for _ in range(num_heads)]
+            used_per_h = [0] * num_heads
+            active_heads = list(range(num_heads))
+            for f in rev_frames:
+                if not active_heads:
+                    break
+                entry = f.layers[layer]
+                has_low = bool(entry.low_indices.numel())
+                if not has_low and f.closed and entry.bits == 0:
+                    continue
+                keep_full_slot = has_low or not f.closed
+                if keep_full_slot:
+                    need_full = max(1, f.token_count)
+                    next_active = []
+                    for h in active_heads:
+                        u = used_per_h[h]
+                        if u + need_full <= target_cap:
+                            chosen_per_h[h].append((f, True, need_full))
+                            used_per_h[h] = u + need_full
+                            next_active.append(h)
+                    active_heads = next_active
+                else:
+                    offs = entry.high_offsets
+                    if offs is not None:
+                        next_active = []
+                        for h in active_heads:
+                            need = offs[h + 1] - offs[h]
+                            if need <= 0:
+                                next_active.append(h)
+                                continue
+                            u = used_per_h[h]
+                            if u + need <= target_cap:
+                                chosen_per_h[h].append((f, False, need))
+                                used_per_h[h] = u + need
+                                next_active.append(h)
+                        active_heads = next_active
                     else:
-                        need = entry.head_token_counts()[h]
-                        if need <= 0:
-                            continue
-                    if used + need > target_cap:
-                        break
-                    chosen.append((f, keep_full_slot, need))
-                    used += need
-                layer_sel.append(chosen)
-                if used > max_used:
-                    max_used = used
-            selected_by_lh.append(layer_sel)
+                        need = entry.high_indices.numel()
+                        if need > 0:
+                            next_active = []
+                            for h in active_heads:
+                                u = used_per_h[h]
+                                if u + need <= target_cap:
+                                    chosen_per_h[h].append((f, False, need))
+                                    used_per_h[h] = u + need
+                                    next_active.append(h)
+                            active_heads = next_active
+            selected_by_lh.append(chosen_per_h)
+            layer_max = max(used_per_h, default=0)
+            if layer_max > max_used:
+                max_used = layer_max
 
         anchor_pos = sink_len + max_used
+        head_plan = self._enc_head_plan
         for layer, layer_sel in enumerate(selected_by_lh):
             for h, chosen in enumerate(layer_sel):
                 pos = anchor_pos
                 for f, has_low, need in chosen:
                     pos -= need
                     if has_low:
-                        self._enc_head_plan[(f.frame_id, layer, h)] = ('scalar', pos - f.rope_start)
+                        head_plan[(f.frame_id, layer, h)] = ('scalar', pos - f.rope_start)
                     else:
-                        self._enc_head_plan[(f.frame_id, layer, h)] = ('compact', pos)
+                        head_plan[(f.frame_id, layer, h)] = ('compact', pos)
         self._enc_plan_mode = 'head'
         self._enc_anchor_pos = anchor_pos
 
@@ -381,9 +456,24 @@ class EncodingPrefix:
         pending = []
         pending_subsets = []
         pending_reused = []
+        pending_rot_specs = []
         entries_dict = self.entries
         by_frame = self._by_frame
-        need_indices = self._enc_rebased and self._enc_plan_mode == 'head'
+        rebased = self._enc_rebased
+        can_fused_rot = (
+            rebased and position_bias is not None and mrope_section_of(position_bias) is None
+            and hasattr(position_bias, 'inv_freq') and position_bias.inv_freq.ndim == 1
+        )
+        need_indices = rebased and self._enc_plan_mode == 'head' and not can_fused_rot
+
+        def _encode_rot_spec(frame, spec):
+            if spec is None:
+                return (0, 0)
+            kind, val = spec
+            if kind == 'scalar':
+                return (0, 0) if val == 0 else (1, int(val))
+            return (2, int(val) - int(frame.rope_start))
+
         for frame in frames:
             fid = frame.frame_id
             layers = frame.layers
@@ -394,7 +484,7 @@ class EncodingPrefix:
                 key = (fid, layer)
                 if key in entries_dict:
                     continue
-                if self._enc_rebased:
+                if rebased:
                     if entry.high_offsets is None:
                         if self._enc_head_spec(frame, layer, 0, frame_tokens) is None:
                             dim = entry.representative.shape[-1]
@@ -412,8 +502,14 @@ class EncodingPrefix:
                             self._install(frame, layer, tuple((empty, empty, None) for _ in range(entry.heads)),
                                           0, gens)
                             continue
-                if (supported(entry) and not (entry.high_offsets is None and entry.bits == 16
-                                              and not entry.low_indices.numel())):
+                is_zero_copy_full = (entry.high_offsets is None and entry.bits == 16
+                                     and not entry.low_indices.numel())
+                if is_zero_copy_full and rebased and can_fused_rot:
+                    spec0 = self._enc_head_spec(frame, layer, 0, frame_tokens)
+                    needs_rot_full = spec0 is not None and not (spec0[0] == 'scalar' and spec0[1] == 0)
+                else:
+                    needs_rot_full = False
+                if supported(entry) and (not is_zero_copy_full or needs_rot_full):
                     st = self._stashed.get(key)
                     reused = None
                     subset = None
@@ -432,11 +528,20 @@ class EncodingPrefix:
                         gens = self._current_gens(cache, fid, layer, entry)
                         self._install(frame, layer, parts, size, gens)
                     else:
-                        if self._enc_rebased and entry.high_offsets is not None:
+                        if rebased and entry.high_offsets is not None:
                             active = {h for h in range(entry.heads)
                                       if (reused is None or h not in reused)
                                       and self._enc_head_spec(frame, layer, h, frame_tokens) is not None}
                             subset = active
+                        if can_fused_rot:
+                            if entry.high_offsets is None:
+                                rspec = (_encode_rot_spec(frame, self._enc_head_spec(frame, layer, 0, frame_tokens)),)
+                            else:
+                                rspec = tuple(
+                                    _encode_rot_spec(frame, self._enc_head_spec(frame, layer, h, frame_tokens))
+                                    for h in range(entry.heads)
+                                )
+                            pending_rot_specs.append(rspec)
                         pending.append((frame, layer))
                         pending_subsets.append(subset)
                         pending_reused.append(reused)
@@ -444,14 +549,40 @@ class EncodingPrefix:
                     self._materialize(frame, layer, cache, position_bias=position_bias, frame_tokens=frame_tokens)
         if pending:
             has_subsets = any(s is not None for s in pending_subsets)
-            restored = materialize_many(
-                [f.layers[l] for f, l in pending],
-                need_indices=need_indices,
-                head_subsets=pending_subsets if has_subsets else None,
-            )
+            if can_fused_rot:
+                restored = materialize_many(
+                    [f.layers[l] for f, l in pending],
+                    need_indices=False,
+                    head_subsets=pending_subsets if has_subsets else None,
+                    rot_specs=pending_rot_specs,
+                    rope=position_bias,
+                )
+            else:
+                restored = materialize_many(
+                    [f.layers[l] for f, l in pending],
+                    need_indices=need_indices,
+                    head_subsets=pending_subsets if has_subsets else None,
+                )
             for (frame, layer), parts, reused in zip(pending, restored, pending_reused):
                 entry = frame.layers[layer]
-                if self._enc_rebased and position_bias is not None:
+                if can_fused_rot:
+                    if entry.high_offsets is not None and (reused or any(p is None for p in parts)):
+                        dim = entry.representative.shape[-1]
+                        dev = entry.high_indices.device
+                        empty = None
+                        out_parts = []
+                        for h, part in enumerate(parts):
+                            if part is None:
+                                if reused is not None and h in reused:
+                                    out_parts.append(reused[h])
+                                else:
+                                    if empty is None:
+                                        empty = torch.empty((1, 0, dim), dtype=entry.dtype, device=dev)
+                                    out_parts.append((empty, empty, None))
+                            else:
+                                out_parts.append(part)
+                        parts = tuple(out_parts)
+                elif rebased and position_bias is not None:
                     if entry.high_offsets is None:
                         parts = self._apply_enc_rotation(frame, layer, entry, parts, position_bias, frame_tokens)
                     else:
@@ -478,20 +609,90 @@ class EncodingPrefix:
 
     def _sink_heads(self, sink):
         if self._sink_cache is not None and self._sink_cache[0] == id(sink):
-            return self._sink_cache[1]
+            return self._sink_cache[1], self._sink_cache[2]
         cached = tuple(
             tuple((sk[h:h+1], sv[h:h+1]) for h in range(sk.shape[0]))
             for sk, sv in sink
         )
-        self._sink_cache = (id(sink), cached)
-        return cached
+        meta = tuple(
+            tuple(
+                (sk_h.data_ptr(), sv_h.data_ptr(), sk_h.shape[-2],
+                 sk_h.stride(-2), sk_h.stride(-1), sv_h.stride(-2), sv_h.stride(-1))
+                for sk_h, sv_h in layer_heads
+            )
+            for layer_heads in cached
+        )
+        self._sink_cache = (id(sink), cached, meta)
+        return cached, meta
 
     def _resort_lh_maps(self):
-        for layer_maps in self._lh_maps:
+        for l_idx, layer_maps in enumerate(self._lh_maps):
+            meta_maps = self._lh_meta[l_idx]
+            changed = False
             for h, hmap in enumerate(layer_maps):
                 if len(hmap) > 1:
-                    layer_maps[h] = {k: hmap[k] for k in sorted(hmap)}
+                    keys = sorted(hmap)
+                    layer_maps[h] = {k: hmap[k] for k in keys}
+                    mmap = meta_maps[h]
+                    meta_maps[h] = {k: mmap[k] for k in keys}
+                    changed = True
+            if changed:
+                self._layer_seg_dirty[l_idx] = True
         self._lh_needs_sort = False
+
+    def _get_layer_segments_cache(self, layer, sink_k, sink_h, sink_meta_l, cur_frame_tokens):
+        cached = self._layer_seg_cache[layer]
+        if (not self._layer_seg_dirty[layer] and cached is not None
+                and cached[0].frame_tokens == cur_frame_tokens):
+            return cached[1]
+        num_heads = sink_k.shape[0]
+        layer_maps = self._lh_maps[layer]
+        meta_maps = self._lh_meta[layer]
+        head_descs = []
+        hist_descs = []
+        offset = 0
+        longest = 0
+        for h in range(num_heads):
+            start = offset
+            kp, vp, n, kt, kd, vt, vd = sink_meta_l[h]
+            if n:
+                hist_descs.append((kp, vp, n, offset, kt, kd, vt, vd))
+                offset += n
+                if n > longest:
+                    longest = n
+            for kp, vp, n, kt, kd, vt, vd in meta_maps[h].values():
+                if n:
+                    hist_descs.append((kp, vp, n, offset, kt, kd, vt, vd))
+                    offset += n
+                    if n > longest:
+                        longest = n
+            head_descs.append((0, 0, offset - start, start, 0, 0, 0, 0))
+            offset += cur_frame_tokens
+        device = sink_k.device
+        head_desc_t = torch.tensor(head_descs, dtype=torch.int64, device=device)
+        hist_desc_t = (
+            torch.tensor(hist_descs, dtype=torch.int64, device=device)
+            if hist_descs else torch.empty((0, 8), dtype=torch.int64, device=device)
+        )
+        plan = CachedLayerEncodingPlan(
+            head_desc=head_desc_t,
+            hist_desc=hist_desc_t,
+            num_hist=len(hist_descs),
+            num_kv_heads=num_heads,
+            total_tokens=offset,
+            longest=longest,
+            frame_tokens=cur_frame_tokens,
+            device=device,
+            dtype=sink_k.dtype,
+            dim=sink_k.shape[-1],
+        )
+        past = HeadwiseRotaryCache(
+            tuple(EncodingSegments((sink_h[h],) + tuple(layer_maps[h].values())) for h in range(num_heads)),
+            encoding_plan=plan,
+        )
+        self._layer_seg_cache[layer] = (plan, past)
+        self._layer_seg_dirty[layer] = False
+        return past
 
     def contexts(self, cache, *, capture_scores, capture_frame_query, positions=None,
                  max_position_embeddings=None, position_bias=None):
@@ -522,21 +723,26 @@ class EncodingPrefix:
         if self._lh_needs_sort:
             self._resort_lh_maps()
         entries_dict = self.entries
-        sink_heads_all = self._sink_heads(cache.sink)
+        sink_heads_all, sink_meta_all = self._sink_heads(cache.sink)
         fids = [f.frame_id for f in frames]
         contexts = []
         has_any_compact = bool(frames) and len(self._lh_noncompact) < len(frames)
+        cur_frame_tokens = (int(positions.shape[-1]) if positions is not None else frame_tokens)
         for layer, (sink_k, sink_v) in enumerate(cache.sink):
             use_segments = (has_any_compact and sink_k.is_cuda
                             and sink_k.dtype in (torch.float16, torch.bfloat16)
                             and layer < len(self._lh_maps))
             if use_segments and any(f.layers[layer].high_offsets is not None for f in frames):
-                sink_h = sink_heads_all[layer]
-                layer_maps = self._lh_maps[layer]
-                past = HeadwiseRotaryCache(tuple(
-                    EncodingSegments((sink_h[h],) + tuple(layer_maps[h].values()))
-                    for h in range(sink_k.shape[0])
-                ))
+                if cur_frame_tokens is not None and cur_frame_tokens > 0:
+                    past = self._get_layer_segments_cache(
+                        layer, sink_k, sink_heads_all[layer], sink_meta_all[layer], cur_frame_tokens)
+                else:
+                    sink_h = sink_heads_all[layer]
+                    layer_maps = self._lh_maps[layer]
+                    past = HeadwiseRotaryCache(tuple(
+                        EncodingSegments((sink_h[h],) + tuple(layer_maps[h].values()))
+                        for h in range(sink_k.shape[0])
+                    ))
             else:
                 materialized = [entries_dict[(fid, layer)][1] for fid in fids]
                 compact_flags = [f.layers[layer].high_offsets is not None for f in frames]

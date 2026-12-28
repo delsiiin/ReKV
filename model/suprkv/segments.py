@@ -6,6 +6,8 @@ import torch
 
 from observation.segments import EPSILON, vision_frame_distances
 
+_HAS_TRITON = importlib.util.find_spec('triton') is not None
+
 
 class OnlineSegmenter:
     def __init__(self, alpha=.2, min_frames=1, max_frames=32):
@@ -40,7 +42,7 @@ def _fused_frame_query_mean_supported(query):
     return (query.is_cuda and torch.version.cuda is not None
             and query.dtype in (torch.float16, torch.bfloat16, torch.float32)
             and 0 < query.shape[-1] <= 256 and 0 < query.shape[1] <= 4096
-            and importlib.util.find_spec('triton') is not None)
+            and _HAS_TRITON)
 
 
 def frame_query_mean(query):
@@ -106,7 +108,7 @@ def _fused_frame_scores_supported(query, keys):
             and all(k.dtype == key.dtype and not k.requires_grad for k in keys)
             and key.dtype in (torch.float16, torch.bfloat16, torch.float32)
             and query.dtype in (torch.float16, torch.bfloat16, torch.float32)
-            and not query.requires_grad and importlib.util.find_spec('triton') is not None)
+            and not query.requires_grad and _HAS_TRITON)
 
 
 def segment_frame_query_scores(query, keys, *, headwise=False):

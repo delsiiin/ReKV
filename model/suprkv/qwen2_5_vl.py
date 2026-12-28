@@ -275,6 +275,35 @@ class Qwen2_5_VLEngine(OneVisionEngine):
         )
         self._set_window('encode')
         self.decoder(inputs_embeds=feature, past_key_values=contexts, use_cache=True, return_dict=True)
+        if (self.compression_enabled and self.framewise_scoring
+                and self.scoring_strategy == 'frame_mean_query'
+                and self.frame_score_batch_size == 1
+                and self.cache.compression_granularity == 'head'
+                and not self.frame_info and not self.cache._open_ids):
+            kv = [context.captured for context in contexts]
+            sk = [context.score_key for context in contexts]
+            fq = [context.frame_query for context in contexts]
+            del contexts
+            self.timings['encode_seconds'] += time.monotonic() - began - closed_seconds
+            self.check_cancel()
+            commit_began = time.monotonic()
+            record = dict(segment_id=self.cache.segment_id, scoring_strategy=self.scoring_strategy,
+                          summary_enabled=False, scoring_scope='frame', scored_frames=1)
+            try:
+                self.cache.append_and_close_frame(
+                    ts_end, kv, score_keys=sk, frame_queries=fq,
+                    rope_start=t_pos, grid_hw=grid_hw,
+                    _take_ownership=True, return_stats=False,
+                )
+            finally:
+                del kv, sk, fq
+                self.encoding_prefix.prune(self.cache.frames)
+                self.clear_segment()
+            self.timings['score_compress_seconds'] += time.monotonic() - commit_began
+            self.last_summary = record
+            if self.cache.last_event is not None:
+                self.cache.last_event.update(record)
+            return
         self.cache.append_frame(
             ts_end,
             [context.captured for context in contexts],
@@ -299,14 +328,14 @@ class Qwen2_5_VLEngine(OneVisionEngine):
         if (self.cache.persistent_bytes() >= self.cache.budget or
                 (len(self.frame_info) >= self.frame_score_batch_size if self.framewise_scoring else
                  self.segmenter.count >= self.segmenter.max_frames)):
-            self.close_segment()
+            self.close_segment(return_stats=False)
 
     @torch.inference_mode()
     @stage('segment_commit')
-    def close_segment(self, reset_segmenter=True):
+    def close_segment(self, reset_segmenter=True, *, return_stats=True):
         """Flush any odd buffered tail frame before committing the open segment."""
         self.flush_pending_frames()
-        return super().close_segment(reset_segmenter=reset_segmenter)
+        return super().close_segment(reset_segmenter=reset_segmenter, return_stats=return_stats)
 
     def stats(self, cache_stats=None):
         result = super().stats(cache_stats)

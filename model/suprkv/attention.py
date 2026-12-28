@@ -14,7 +14,7 @@ from .encoding_attention import EncodingSegments
 _HAS_TRITON = importlib.util.find_spec('triton') is not None
 
 
-@dataclass
+@dataclass(slots=True)
 class RotaryCache:
     """Post-RoPE keys with their actual rotation positions; values are unrotated."""
     key: torch.Tensor
@@ -31,7 +31,7 @@ class RotaryCache:
         return (self.key, self.value)[index]
 
 
-@dataclass
+@dataclass(slots=True)
 class EncodingKV:
     """Post-RoPE prefix used only by absolute-position video encoding.
 
@@ -43,7 +43,7 @@ class EncodingKV:
     value: torch.Tensor
 
 
-@dataclass
+@dataclass(slots=True)
 class EncodeLayer:
     past: RotaryCache | EncodingKV | HeadwiseRotaryCache
     captured: object = None
@@ -62,7 +62,7 @@ class EncodeLayer:
     positions: torch.Tensor | None = None
 
 
-@dataclass
+@dataclass(slots=True)
 class RetrieveLayer:
     snapshot: object
     layer: int
@@ -94,15 +94,21 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
             # Keep original RoPE positions after pruning, even when individual
             # KV heads retain different numbers of tokens.
             context = past_key_value
+            # When batch==1 and transpose(1,2).contiguous() allocated fresh storage (num_heads_kv>1 and length>1),
+            # raw k/v own independent contiguous buffers and are never mutated in-place.
+            fresh_kv = (batch == 1 and num_heads_kv > 1 and length > 1)
             if context.capture_scores:
-                context.score_key = k[0].detach().clone()
+                context.score_key = k[0].detach() if fresh_kv else k[0].detach().clone()
             if context.capture_frame_query:
                 context.frame_query = frame_query_mean(q[0])
             if context.positions is not None:
                 q = rotate_at_3d(q, context.positions, position_bias)
                 k = rotate_at_3d(k, context.positions, position_bias)
                 context.position_start = int(context.positions[0, 0].item())
-                context.captured = (k[0].detach().clone(), v[0].detach().clone())
+                context.captured = (
+                    k[0].detach() if batch == 1 else k[0].detach().clone(),
+                    v[0].detach() if fresh_kv else v[0].detach().clone(),
+                )
             else:
                 raw_k = k
                 positions = torch.arange(context.next_position, context.next_position + length, device=q.device)
@@ -113,10 +119,16 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                     store_positions = torch.arange(store_pos, store_pos + length, device=q.device)
                     stored_k = rotate_at(raw_k, store_positions, position_bias)
                     context.position_start = store_pos
-                    context.captured = (stored_k[0].detach().clone(), v[0].detach().clone())
+                    context.captured = (
+                        stored_k[0].detach() if batch == 1 else stored_k[0].detach().clone(),
+                        v[0].detach() if fresh_kv else v[0].detach().clone(),
+                    )
                 else:
                     context.position_start = context.next_position
-                    context.captured = (k[0].detach().clone(), v[0].detach().clone())
+                    context.captured = (
+                        k[0].detach() if batch == 1 else k[0].detach().clone(),
+                        v[0].detach() if fresh_kv else v[0].detach().clone(),
+                    )
             attn_type = Attn if dim_head in (16, 32, 64, 128) else get_multi_stage_dot_production_attention(False)[0]
 
             def attend(hq, hk, hv, past):
@@ -132,7 +144,7 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                 if num_heads % num_heads_kv or len(context.past.heads) != num_heads_kv:
                     raise ValueError('Invalid headwise encoding prefix')
                 if use_fattn and encoding_attention_supported(q):
-                    result = encoding_attention(q, k, v, context.past.heads)
+                    result = encoding_attention(q, k, v, context.past.heads, plan=context.past.encoding_plan)
                 else:
                     group = num_heads // num_heads_kv
                     result = torch.cat([attend(q[:, h*group:(h+1)*group], k[:, h:h+1], v[:, h:h+1], past)
