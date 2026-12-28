@@ -90,7 +90,13 @@ class OfflineQAParityTests(unittest.TestCase):
             after = self.stream.video_open_qa('stream question')
 
         self.assertEqual(limits, [7, 16, 1024, 7])
-        self.assertEqual(windows, [[3 * 4 + limit + 1024] * 2 for limit in limits])
+        sink_length = engine.cache.sink[0][0].shape[1]
+        qa_budget = sink_length + self.config.topk * engine.frame_tokens
+        expected_windows = [
+            [qa_budget + max(len(engine.tokenizer.texts[2 * i]), len(engine.tokenizer.texts[2 * i + 1])) + limit] * 2
+            for i, limit in enumerate(limits)
+        ]
+        self.assertEqual(windows, expected_windows)
         self.assertEqual(engine.tokenizer.texts[2:6], [
             reference_mc['question'], reference_mc['prompt'],
             reference_open['question'], reference_open['prompt']])
@@ -119,6 +125,21 @@ class OfflineQAParityTests(unittest.TestCase):
         self.assertEqual(self.runtime.question_id, 0)
         self.assertFalse(self.runtime.closed)
         self.assertFalse(self.engine.cache.snapshots)
+
+    def test_retrieve_size_and_qa_budget_tokens_decoupled_from_storage_budget(self):
+        engine = self.engine
+        snap = engine.cache.acquire_snapshot(1)
+        try:
+            sink_length = engine.cache.sink[0][0].shape[1]
+            # Default QA budget tracks sink + topk * frame_tokens, NOT storage budget_tokens (10000).
+            self.assertEqual(engine._qa_budget_tokens(snap), sink_length + 3 * engine.frame_tokens)
+            engine.config['topk'] = 5
+            self.assertEqual(engine._qa_budget_tokens(snap), sink_length + 5 * engine.frame_tokens)
+            # Explicit qa_budget_tokens overrides sink + topk * frame_tokens.
+            engine.config['qa_budget_tokens'] = 42
+            self.assertEqual(engine._qa_budget_tokens(snap), 42)
+        finally:
+            engine.cache.release_snapshot(1)
 
 
 if __name__ == '__main__':

@@ -284,33 +284,31 @@ class QwenSupportTests(unittest.TestCase):
         frames = torch.randint(0, 256, (6, 16, 24, 3), dtype=torch.uint8)
         for strategy in ('summary', 'frame_mean_query'):
             for granularity in ('layer', 'head'):
-                for adaptive in (False, True):
-                    with self.subTest(strategy=strategy, granularity=granularity, adaptive=adaptive):
-                        config = StreamingConfig(model_family='qwen2_5_vl', device='cpu',
-                            budget_tokens=1200, recent_frames=1, topk=2, group_size=8,
-                            min_segment_frames=2, max_segment_frames=2,
-                            summary_max_new_tokens=2, max_new_tokens=2,
-                            scoring_strategy=strategy, compression_granularity=granularity,
-                            adaptive_retrieval=adaptive)
-                        model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
-                        proc = processor()
-                        engine = Qwen2_5_VLEngine(asdict(config), model=model, processor=proc)
-                        with StreamingRuntime(config, lambda _: engine) as runtime:
-                            for i in range(4):
-                                runtime.append_frame(frames[i].numpy(), float(i * 2))
-                            stats = runtime.close_segment()
-                            self.assertEqual(stats['summary_failures'], 0)
-                            self.assertEqual(engine.cache.next_id, 2)
-                            self.assertLessEqual(stats['persistent_bytes'], stats['budget_bytes'])
-                            self.assertEqual(runtime.ask('what happens?')['answer'], 'a person walks')
-                            self.assertIn(runtime.get_prompt('what happens?'), proc.tokenizer.texts)
-                            self.assertFalse(engine.cache.snapshots)
-                            runtime.append_frame(frames[4].numpy(), 8.)
-                            runtime.close_segment()
-                            self.assertEqual(engine.cache.next_id, 3)
-                            runtime.reset()
-                            self.assertEqual(engine.cache.next_id, 0)
-                            self.assertEqual(runtime.memory_stats()['retained_frames'], 0)
+                with self.subTest(strategy=strategy, granularity=granularity):
+                    config = StreamingConfig(model_family='qwen2_5_vl', device='cpu',
+                        budget_tokens=1200, recent_frames=1, topk=2, group_size=8,
+                        min_segment_frames=2, max_segment_frames=2,
+                        summary_max_new_tokens=2, max_new_tokens=2,
+                        scoring_strategy=strategy, compression_granularity=granularity)
+                    model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
+                    proc = processor()
+                    engine = Qwen2_5_VLEngine(asdict(config), model=model, processor=proc)
+                    with StreamingRuntime(config, lambda _: engine) as runtime:
+                        for i in range(4):
+                            runtime.append_frame(frames[i].numpy(), float(i * 2))
+                        stats = runtime.close_segment()
+                        self.assertEqual(stats['summary_failures'], 0)
+                        self.assertEqual(engine.cache.next_id, 2)
+                        self.assertLessEqual(stats['persistent_bytes'], stats['budget_bytes'])
+                        self.assertEqual(runtime.ask('what happens?')['answer'], 'a person walks')
+                        self.assertIn(runtime.get_prompt('what happens?'), proc.tokenizer.texts)
+                        self.assertFalse(engine.cache.snapshots)
+                        runtime.append_frame(frames[4].numpy(), 8.)
+                        runtime.close_segment()
+                        self.assertEqual(engine.cache.next_id, 3)
+                        runtime.reset()
+                        self.assertEqual(engine.cache.next_id, 0)
+                        self.assertEqual(runtime.memory_stats()['retained_frames'], 0)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'CUDA required for ragged/packed M-RoPE parity')
     @torch.inference_mode()
@@ -318,8 +316,8 @@ class QwenSupportTests(unittest.TestCase):
         frames = torch.randint(0, 256, (6, 16, 24, 3), dtype=torch.uint8)
         for dtype in (torch.float16, torch.bfloat16):
             for overflow in (False, True):
-                for adaptive in (False, True):
-                    with self.subTest(dtype=dtype, overflow=overflow, adaptive=adaptive):
+                for budget in (None, 1600):
+                    with self.subTest(dtype=dtype, overflow=overflow, budget=budget):
                         torch.manual_seed(11)
                         # head_dim=16 (64 // 4) matches Triton tl.dot minimum K=16 for packed_kernels.
                         cfg = Qwen2_5_VLConfig(
@@ -337,7 +335,7 @@ class QwenSupportTests(unittest.TestCase):
                             budget_tokens=1600, recent_frames=1, topk=2, group_size=8,
                             scoring_strategy='frame_mean_query', scoring_scope='frame',
                             frame_score_batch_size=1, compression_granularity='head',
-                            adaptive_retrieval=adaptive, max_new_tokens=2)
+                            max_new_tokens=2)
                         engine = Qwen2_5_VLEngine(asdict(config), model=model, processor=proc)
                         timestamps = (0.0, 2.0, 50.0, 52.0, 100.0, 102.0) if overflow else (0.0, 2.0, 4.0, 6.0, 8.0, 10.0)
                         for idx, ts in enumerate(timestamps):
@@ -360,7 +358,7 @@ class QwenSupportTests(unittest.TestCase):
                             from model.suprkv.attention import RetrieveLayer
                             hits = set()
                             contexts = [RetrieveLayer(snapshot, layer, 2, hits,
-                                                      adaptive_retrieval=adaptive,
+                                                      budget_tokens=budget,
                                                       max_position_embeddings=max_pos,
                                                       qa_reserved_tokens=reserved)
                                         for layer in range(len(engine.decoder.layers))]
@@ -498,6 +496,30 @@ class QwenSupportTests(unittest.TestCase):
             self.assertEqual(answer, 'a person walks')
         model.encode_video(self.frames[:1])
         self.assertTrue(all(cache.length == 3 + 4 * 196 for cache in model.kv_cache))
+
+    @torch.inference_mode()
+    def test_suprkv_qwen2_5_vl_high_fps_t_pos_strictly_monotonic(self):
+        frames = torch.randint(0, 256, (6, 16, 24, 3), dtype=torch.uint8)
+        config = StreamingConfig(model_family='qwen2_5_vl', device='cpu',
+            budget_tokens=4000, recent_frames=1, topk=4, group_size=8,
+            scoring_strategy='frame_mean_query', scoring_scope='frame',
+            frame_score_batch_size=1, compression_granularity='head', max_new_tokens=2)
+        model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
+        proc = processor()
+        engine = Qwen2_5_VLEngine(asdict(config), model=model, processor=proc)
+        # Timestamps spaced by 0.1s (< 1/tokens_per_second = 0.5s) would collide on int(t * 2) == 0 without guard.
+        for i in range(6):
+            engine.append_frame(frames[i].numpy(), float(i) * 0.1)
+            if i == 2:
+                # Odd-frame flush mid-stream must also preserve strict t_pos monotonicity.
+                engine.flush_pending_frames()
+        engine.flush_pending_frames()
+        t_positions = [f.rope_start for f in engine.cache.frames.values()]
+        self.assertGreaterEqual(len(t_positions), 3)
+        self.assertTrue(all(b > a for a, b in zip(t_positions, t_positions[1:])),
+                        f'Expected strictly increasing t_pos, got {t_positions}')
+        engine.reset()
+        self.assertIsNone(engine._last_t_pos)
 
 
 if __name__ == '__main__':

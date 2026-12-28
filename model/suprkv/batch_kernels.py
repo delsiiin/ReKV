@@ -57,7 +57,7 @@ def restore_many(descriptors, device, dtype, dim):
 
 
 @triton.jit
-def _quantize_batch(DESC, ERROR, DTYPE: tl.constexpr, GROUP: tl.constexpr, BLOCK: tl.constexpr):
+def _quantize_batch(DESC, ERROR, DTYPE: tl.constexpr, GROUP: tl.constexpr, BITS: tl.constexpr, BLOCK: tl.constexpr):
     job, task = tl.program_id(0), tl.program_id(1)
     desc = DESC + task*8
     xp = tl.load(desc).to(tl.pointer_type(DTYPE))
@@ -75,11 +75,12 @@ def _quantize_batch(DESC, ERROR, DTYPE: tl.constexpr, GROUP: tl.constexpr, BLOCK
         x = tl.load(xp+row*sr+col*sc, valid, 0).to(tl.float32)
         if tl.sum(((x!=x) | (tl.abs(x)==float('inf'))) & valid, 0)>0:
             tl.atomic_or(ERROR, 1)
-        word, scale, offset = _encode_group(x, valid, 8, BLOCK)
-        words = tl.cdiv(length, 8)*4
-        wi = tl.arange(0, BLOCK//2)
-        wc = g*(GROUP//2)+wi
-        tl.store(p+row*words+wc, word, (wi<GROUP//2) & (wc<words))
+        word, scale, offset = _encode_group(x, valid, BITS, BLOCK)
+        PACK: tl.constexpr = 16 // BITS
+        words = tl.cdiv(length, 8)*8 // PACK
+        wi = tl.arange(0, BLOCK // PACK)
+        wc = g*(GROUP // PACK)+wi
+        tl.store(p+row*words+wc, word, (wi < GROUP // PACK) & (wc < words))
         tl.store(s+row*groups+g, scale)
         tl.store(z+row*groups+g, offset)
 
@@ -134,7 +135,7 @@ def quantize_many(requests):
         jobs = max(row[4]*triton.cdiv(row[5], group) for row in descriptors)
         scalar = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[dtype]
         with torch.cuda.device(device):
-            _quantize_batch[(jobs, len(descriptors))](desc, errors[device], scalar, group,
+            _quantize_batch[(jobs, len(descriptors))](desc, errors[device], scalar, group, 8,
                                                       triton.next_power_of_2(group), enable_fp_fusion=False)
     # One readback per device for the entire event, instead of every K and V.
     if any(error.item() for error in errors.values()):
@@ -201,9 +202,14 @@ def _launch_bucketed_copy(device, descriptors):
 def run_compact_head_updates(q_groups, s_groups, c_groups):
     """Execute direct-write quantization, shrinking, and slice copies in minimal Triton launches."""
     errors = {}
-    for (device, dtype, group), descriptors in q_groups.items():
+    for key, descriptors in q_groups.items():
         if not descriptors:
             continue
+        if len(key) == 4:
+            device, dtype, group, to_bits = key
+        else:
+            device, dtype, group = key
+            to_bits = 8
         if device not in errors:
             errors[device] = torch.zeros((), dtype=torch.int32, device=device)
         scalar = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[dtype]
@@ -219,7 +225,7 @@ def run_compact_head_updates(q_groups, s_groups, c_groups):
                 rows = [r for r, _ in bucket]
                 jobs = max(j for _, j in bucket)
                 desc = torch.tensor(rows, dtype=torch.int64, device=device)
-                _quantize_batch[(jobs, len(rows))](desc, errors[device], scalar, group,
+                _quantize_batch[(jobs, len(rows))](desc, errors[device], scalar, group, to_bits,
                                                    triton.next_power_of_2(group), enable_fp_fusion=False)
     for key, descriptors in s_groups.items():
         if not descriptors:
@@ -240,7 +246,7 @@ def run_compact_head_updates(q_groups, s_groups, c_groups):
 
 
 @triton.jit
-def _r8_unpacked_batch(DESC, OUT, D: tl.constexpr, DTYPE: tl.constexpr,
+def _r8_unpacked_batch(DESC, OUT, D: tl.constexpr, GROUP: tl.constexpr, DTYPE: tl.constexpr,
                        DEFAULT_R8: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr):
     slot = tl.program_id(0)
     row = DESC + slot * 4
@@ -251,34 +257,51 @@ def _r8_unpacked_batch(DESC, OUT, D: tl.constexpr, DTYPE: tl.constexpr,
 
     d = tl.arange(0, BD)
     d_mask = d < D
-    k_max = tl.full((BD,), -float('inf'), tl.float32)
-    k_min = tl.full((BD,), float('inf'), tl.float32)
     hk_sq_sum = tl.zeros((BD,), dtype=tl.float32)
     hv_sq_sum = 0.0
+    ks_sq_sum = 0.0
     vs_sq_sum = 0.0
 
-    for start in range(0, n, BT):
-        t = start + tl.arange(0, BT)
-        t_mask = t < n
-        mask = t_mask[:, None] & d_mask[None, :]
-        hk = tl.load(kp + t[:, None] * D + d[None, :], mask, 0.0).to(tl.float32)
-        hv = tl.load(vp + t[:, None] * D + d[None, :], mask, 0.0).to(tl.float32)
+    n_k_groups_i = tl.maximum(tl.cdiv(n, GROUP), 1)
+    for g_idx in range(0, n_k_groups_i):
+        g_start = g_idx * GROUP
+        g_end = tl.minimum(g_start + GROUP, n)
+        g_len = tl.maximum(g_end - g_start, 0).to(tl.float32)
+        k_max = tl.full((BD,), -float('inf'), tl.float32)
+        k_min = tl.full((BD,), float('inf'), tl.float32)
+        for sub in range(0, GROUP, BT):
+            t = g_start + sub + tl.arange(0, BT)
+            t_mask = t < g_end
+            mask = t_mask[:, None] & d_mask[None, :]
+            hk = tl.load(kp + t[:, None] * D + d[None, :], mask, 0.0).to(tl.float32)
+            hv = tl.load(vp + t[:, None] * D + d[None, :], mask, 0.0).to(tl.float32)
 
-        k_max = tl.maximum(k_max, tl.max(tl.where(mask, hk, -float('inf')), axis=0))
-        k_min = tl.minimum(k_min, tl.min(tl.where(mask, hk, float('inf')), axis=0))
-        hk_sq_sum += tl.sum(hk * hk, axis=0)
+            k_max = tl.maximum(k_max, tl.max(tl.where(mask, hk, -float('inf')), axis=0))
+            k_min = tl.minimum(k_min, tl.min(tl.where(mask, hk, float('inf')), axis=0))
+            hk_sq_sum += tl.sum(hk * hk, axis=0)
+            hv_sq_sum += tl.sum(tl.sum(hv * hv, axis=1), axis=0)
 
-        hv_sq_sum += tl.sum(tl.sum(hv * hv, axis=1), axis=0)
-        v_max = tl.max(tl.where(mask, hv, -float('inf')), axis=1)
-        v_min = tl.min(tl.where(mask, hv, float('inf')), axis=1)
-        v_span = tl.minimum(tl.maximum(v_max - v_min, 1e-5) / 65535.0, 1e5)
-        vs_sq_sum += tl.sum(tl.where(t_mask, v_span * v_span, 0.0), axis=0)
+            if GROUP >= D:
+                v_max = tl.max(tl.where(mask, hv, -float('inf')), axis=1)
+                v_min = tl.min(tl.where(mask, hv, float('inf')), axis=1)
+                v_span = tl.minimum(tl.maximum(v_max - v_min, 1e-5) / 65535.0, 1e5)
+                vs_sq_sum += tl.sum(tl.where(t_mask, v_span * v_span, 0.0), axis=0)
+            else:
+                for vg_start in range(0, D, GROUP):
+                    vg_len = tl.minimum(GROUP, D - vg_start).to(tl.float32)
+                    vg_mask = mask & (d[None, :] >= vg_start) & (d[None, :] < vg_start + GROUP)
+                    v_max = tl.max(tl.where(vg_mask, hv, -float('inf')), axis=1)
+                    v_min = tl.min(tl.where(vg_mask, hv, float('inf')), axis=1)
+                    v_span = tl.minimum(tl.maximum(v_max - v_min, 1e-5) / 65535.0, 1e5)
+                    vs_sq_sum += vg_len * tl.sum(tl.where(t_mask, v_span * v_span, 0.0), axis=0)
 
-    k_span = tl.minimum(tl.maximum(k_max - k_min, 1e-5) / 65535.0, 1e5)
-    ks_sq = tl.sum(tl.where(d_mask, k_span * k_span, 0.0), axis=0) / D
+        k_span = tl.minimum(tl.maximum(k_max - k_min, 1e-5) / 65535.0, 1e5)
+        ks_sq_sum += g_len * tl.sum(tl.where(d_mask, k_span * k_span, 0.0), axis=0)
+
     nf = tl.maximum(n.to(tl.float32), 1.0)
-    vs_sq = vs_sq_sum / nf
     denom = tl.maximum(nf * D, 1.0)
+    ks_sq = ks_sq_sum / denom
+    vs_sq = vs_sq_sum / nf if GROUP >= D else vs_sq_sum / denom
     rms = tl.sqrt(0.5 * (tl.sum(hk_sq_sum, axis=0) / denom + hv_sq_sum / denom))
     d8 = 257.0 * tl.sqrt(0.5 * (ks_sq + vs_sq))
     sqrt12 = 3.4641016151377544
@@ -288,7 +311,7 @@ def _r8_unpacked_batch(DESC, OUT, D: tl.constexpr, DTYPE: tl.constexpr,
     tl.store(OUT + out_idx, r8)
 
 
-def compute_r8_unpacked_many(descriptors, out_flat, dim, dtype, default_r8):
+def compute_r8_unpacked_many(descriptors, out_flat, dim, dtype, default_r8, group_size=128):
     if not descriptors:
         return
     device = out_flat.device
@@ -297,7 +320,7 @@ def compute_r8_unpacked_many(descriptors, out_flat, dim, dtype, default_r8):
     bd = max(16, triton.next_power_of_2(dim))
     with torch.cuda.device(device):
         _r8_unpacked_batch[(len(descriptors),)](
-            desc, out_flat, dim, scalar, float(default_r8), 32, bd, enable_fp_fusion=False,
+            desc, out_flat, dim, int(group_size), scalar, float(default_r8), 32, bd, enable_fp_fusion=False,
         )
 
 
@@ -305,7 +328,7 @@ def compute_r8_unpacked_many(descriptors, out_flat, dim, dtype, default_r8):
 def _r8_packed_batch(DESC, OUT, FACTOR: tl.constexpr, LEVELS: tl.constexpr,
                      DEFAULT_R8: tl.constexpr, BLOCK: tl.constexpr):
     slot = tl.program_id(0)
-    row = DESC + slot * 7
+    row = DESC + slot * 10
     ks_p = tl.load(row).to(tl.pointer_type(tl.float32))
     ko_p = tl.load(row + 1).to(tl.pointer_type(tl.float32))
     vs_p = tl.load(row + 2).to(tl.pointer_type(tl.float32))
@@ -313,7 +336,12 @@ def _r8_packed_batch(DESC, OUT, FACTOR: tl.constexpr, LEVELS: tl.constexpr,
     nk = tl.load(row + 4)
     nv = tl.load(row + 5)
     out_idx = tl.load(row + 6)
+    n_tok = tl.load(row + 7)
+    dim = tl.load(row + 8)
+    group_size = tl.load(row + 9)
 
+    kg = tl.maximum(tl.cdiv(n_tok, group_size), 1)
+    vg = tl.maximum(tl.cdiv(dim, group_size), 1)
     ks_sum = 0.0
     km_sum = 0.0
     half_lev = 0.5 * LEVELS
@@ -323,8 +351,9 @@ def _r8_packed_batch(DESC, OUT, FACTOR: tl.constexpr, LEVELS: tl.constexpr,
         ks = tl.load(ks_p + i, m, 0.0)
         ko = tl.load(ko_p + i, m, 0.0)
         km = ks * half_lev - ko
-        ks_sum += tl.sum(tl.where(m, ks * ks, 0.0), axis=0)
-        km_sum += tl.sum(tl.where(m, km * km, 0.0), axis=0)
+        wk = tl.maximum(tl.minimum(group_size, n_tok - (i % kg) * group_size), 0).to(tl.float32)
+        ks_sum += tl.sum(tl.where(m, wk * ks * ks, 0.0), axis=0)
+        km_sum += tl.sum(tl.where(m, wk * km * km, 0.0), axis=0)
 
     vs_sum = 0.0
     vm_sum = 0.0
@@ -334,15 +363,15 @@ def _r8_packed_batch(DESC, OUT, FACTOR: tl.constexpr, LEVELS: tl.constexpr,
         vs = tl.load(vs_p + i, m, 0.0)
         vo = tl.load(vo_p + i, m, 0.0)
         vm = vs * half_lev - vo
-        vs_sum += tl.sum(tl.where(m, vs * vs, 0.0), axis=0)
-        vm_sum += tl.sum(tl.where(m, vm * vm, 0.0), axis=0)
+        wv = tl.maximum(tl.minimum(group_size, dim - (i % vg) * group_size), 0).to(tl.float32)
+        vs_sum += tl.sum(tl.where(m, wv * vs * vs, 0.0), axis=0)
+        vm_sum += tl.sum(tl.where(m, wv * vm * vm, 0.0), axis=0)
 
-    nkf = tl.maximum(nk.to(tl.float32), 1.0)
-    nvf = tl.maximum(nv.to(tl.float32), 1.0)
-    ks_sq = ks_sum / nkf
-    km_sq = km_sum / nkf
-    vs_sq = vs_sum / nvf
-    vm_sq = vm_sum / nvf
+    denom = tl.maximum((n_tok * dim).to(tl.float32), 1.0)
+    ks_sq = ks_sum / denom
+    km_sq = km_sum / denom
+    vs_sq = vs_sum / denom
+    vm_sq = vm_sum / denom
     d8 = tl.sqrt(0.5 * (ks_sq + vs_sq)) / FACTOR
     lev_sq_12 = (LEVELS * LEVELS) / 12.0
     rms = tl.sqrt(0.5 * ((km_sq + lev_sq_12 * ks_sq) + (vm_sq + lev_sq_12 * vs_sq)))

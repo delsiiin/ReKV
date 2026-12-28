@@ -1,4 +1,4 @@
-"""FP32 rotary inputs for adaptive frame retrieval."""
+"""FP32 rotary inputs for per-head frame retrieval."""
 import torch
 import triton
 import triton.language as tl
@@ -43,7 +43,15 @@ def rotate_retrieval_inputs(query, keys, offsets, rope, rotary_tables=None):
     frames, hk, _ = keys.shape
     # Frame order can differ by storage device across layers. Only reuse
     # tables for the exact positions and frequencies within this question.
-    signature = (tokens, offsets, rope.inv_freq, rope.distance_scale)
+    signature = (
+        tokens,
+        offsets,
+        id(rope.inv_freq),
+        rope.inv_freq.data_ptr(),
+        tuple(rope.inv_freq.shape),
+        rope.inv_freq.device,
+        float(rope.distance_scale),
+    )
     tables = None if rotary_tables is None else rotary_tables.get(signature)
     if tables is None:
         positions = [*range(tokens), *(-end for end in offsets)]

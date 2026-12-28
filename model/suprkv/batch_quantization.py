@@ -350,7 +350,7 @@ def update_compact_layers(layer_requests, group_size):
                         src_t = payload
                         src_start = offs[h]
                     sr, sc = (src_t.stride(-1), src_t.stride(-2)) if axis == 'channel' else src_t.stride()[-2:]
-                    q_groups[(device, dtype, group_size)].append((
+                    q_groups[(device, dtype, group_size, nb)].append((
                         src_t.data_ptr() + src_start * src_t.stride(0) * dtype.itemsize,
                         d_ptr + 2 * d0, s_ptr + 4 * p0, o_ptr + 4 * p0,
                         rows, length, sr, sc,

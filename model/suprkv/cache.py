@@ -22,6 +22,7 @@ from .rotary import mrope_section_of, rotate_at, rotate_temporal_delta
 _SINK_OWNERS: dict[int, weakref.ReferenceType] = {}
 _DEFAULT_R8 = 6.0 * 257.0 / (65535.0 * math.sqrt(12.0))
 _DISTORTION_EXPONENT = 1.25
+_QA_DECAY = 0.9
 _HAS_TRITON = importlib.util.find_spec('triton') is not None
 
 
@@ -31,12 +32,72 @@ class _FrameRateStats:
     rel_novelty: float = 1.0
     r8_ready: bool = False
     r8_exact: bool = False
+    r8_group_size: int = 0
     r8: float = _DEFAULT_R8
     qa_prob: float = 0.0
+    hit_score: float = 0.0
     max_bits: int = -1
     lower_summary: tuple | None = None
     head_evict_summary: tuple | None = None
     frame_evict_summary: tuple | None = None
+
+
+def _unpacked_grouped_spans(hk, hv, group_size, *, is_compact=True, sqrt_weight=False):
+    """Compute exact per-group 16-bit scale spans for K (along tokens) and V (along channels).
+
+    When `sqrt_weight=True`, each group's span is multiplied by `sqrt(valid_group_len)` so
+    `k_span.square().sum() / hk.numel()` and `v_span.square().sum() / hv.numel()` give the
+    exact element-weighted mean squared 16-bit step without tail-group bias.
+    """
+    tok_dim = 0 if is_compact else 1
+    ch_dim = -1
+    n = hk.shape[tok_dim]
+    d = hv.shape[ch_dim]
+    if n <= group_size:
+        k_span = ((hk.amax(dim=tok_dim).float() - hk.amin(dim=tok_dim).float()).clamp(min=1e-5) / 65535.0).clamp(max=1e5)
+        if sqrt_weight:
+            k_span = k_span * math.sqrt(n)
+    else:
+        k_parts = []
+        for start in range(0, n, group_size):
+            seg = hk[start:start + group_size] if is_compact else hk[:, start:start + group_size]
+            span = ((seg.amax(dim=tok_dim).float() - seg.amin(dim=tok_dim).float()).clamp(min=1e-5) / 65535.0).clamp(max=1e5)
+            if sqrt_weight:
+                span = span * math.sqrt(seg.shape[tok_dim])
+            k_parts.append(span)
+        k_span = torch.cat(k_parts, dim=-1)
+    if d <= group_size:
+        v_span = ((hv.amax(dim=ch_dim).float() - hv.amin(dim=ch_dim).float()).clamp(min=1e-5) / 65535.0).clamp(max=1e5)
+        if sqrt_weight:
+            v_span = v_span * math.sqrt(d)
+    else:
+        v_parts = []
+        for start in range(0, d, group_size):
+            seg = hv[..., start:start + group_size]
+            span = ((seg.amax(dim=ch_dim).float() - seg.amin(dim=ch_dim).float()).clamp(min=1e-5) / 65535.0).clamp(max=1e5)
+            if sqrt_weight:
+                span = span * math.sqrt(seg.shape[ch_dim])
+            v_parts.append(span)
+        v_span = torch.cat(v_parts, dim=-1)
+    return k_span, v_span
+
+
+def _weight_packed_params(scale, offset, length, group_size):
+    """Weight packed per-group (scale, offset) by sqrt(valid_group_len) when a short tail group exists."""
+    num_groups = (length + group_size - 1) // group_size
+    if num_groups <= 1 or length % group_size == 0 or scale.numel() == 0:
+        return scale, offset, max(scale.numel(), 1)
+    rem = length - (num_groups - 1) * group_size
+    rows = scale.numel() // num_groups
+    w = torch.full((num_groups,), math.sqrt(group_size), dtype=torch.float32, device=scale.device)
+    w[-1] = math.sqrt(rem)
+    if scale.ndim == 1:
+        s_w = (scale.view(rows, num_groups) * w).reshape(-1)
+        o_w = (offset.view(rows, num_groups) * w).reshape(-1)
+    else:
+        s_w = scale * w
+        o_w = offset * w
+    return s_w, o_w, max(rows * length, 1)
 
 
 def _head_kv_bytes_for_bits(n, dim, bits, itemsize, group_size):
@@ -76,6 +137,7 @@ class _HeadRateTable:
     """
     __slots__ = (
         'num_layers', 'kv_heads', 'max_heads', 'device', 'group_size',
+        'ema_alpha', '_uniform_heads', 'last_rep_fid', 'last_full_rep',
         'cap', 'fid_to_row', 'row_to_fid', 'free_rows',
         'novelty_ema', 'novelty_pending', 'r8_pending', 'meta_dirty',
         'bits', 'frame_ids', 'rel_nov', 'r8', 'qa_prob', 'hits',
@@ -83,12 +145,16 @@ class _HeadRateTable:
         '_curr_mult', '_next_mult', '_bits_to_lvl', '_next_bits_tbl',
     )
 
-    def __init__(self, num_layers, kv_heads, device, group_size):
+    def __init__(self, num_layers, kv_heads, device, group_size, ema_alpha=0.2):
         self.num_layers = num_layers
         self.kv_heads = tuple(kv_heads)
         self.max_heads = max(self.kv_heads, default=1)
+        self._uniform_heads = len(set(self.kv_heads)) == 1
         self.device = torch.device(device)
         self.group_size = group_size
+        self.ema_alpha = float(ema_alpha)
+        self.last_rep_fid: int | None = None
+        self.last_full_rep: torch.Tensor | None = None
         self.cap = 0
         self.fid_to_row: dict[int, int] = {}
         self.row_to_fid: list[int] = []
@@ -190,6 +256,9 @@ class _HeadRateTable:
         self.novelty_pending.discard(fid)
         self.r8_pending.discard(fid)
         self.meta_dirty.discard(fid)
+        if self.last_rep_fid == fid:
+            self.last_rep_fid = None
+            self.last_full_rep = None
         row = self.fid_to_row.pop(fid, None)
         if row is not None:
             self.row_to_fid[row] = -1
@@ -197,7 +266,54 @@ class _HeadRateTable:
                 self.bits[row].zero_()
                 self.frame_ids[row] = -1
                 self.qa_prob[row].zero_()
+                self.hits[row].zero_()
             self.free_rows.append(row)
+
+    def _stack_frame_reps(self, frame):
+        if self._uniform_heads:
+            return torch.stack([e.representative for e in frame.layers]).float()
+        out = torch.zeros(
+            (self.num_layers, self.max_heads, frame.layers[0].representative.shape[-1]),
+            dtype=torch.float32, device=self.device,
+        )
+        for l_idx, e in enumerate(frame.layers):
+            out[l_idx, :e.heads] = e.representative.float()
+        return out
+
+    def _update_novelty_pair(self, row, curr_rep, prev_rep):
+        cn = curr_rep.norm(dim=-1)
+        pn = prev_rep.norm(dim=-1)
+        both_zero = (cn < 1e-6) & (pn < 1e-6)
+        valid = (cn >= 1e-6) & (pn >= 1e-6)
+        raw_cos = (curr_rep * prev_rep).sum(dim=-1) / (cn * pn).clamp(min=1e-12)
+        cos = torch.where(
+            both_zero, torch.ones_like(raw_cos),
+            torch.where(valid, raw_cos.clamp(-1.0, 1.0), torch.zeros_like(raw_cos)),
+        )
+        nu = (1.0 - cos).clamp(min=0.0)
+        nu = torch.where(torch.isfinite(nu), nu, torch.zeros_like(nu))
+        if self.novelty_ema is None:
+            self.novelty_ema = nu.clone()
+            self.rel_nov[row].fill_(1.0)
+        else:
+            rel = (nu + 1e-4) / (self.novelty_ema + 1e-4)
+            rel = torch.where((rel >= 0.85) & (rel <= 1.15), torch.ones_like(rel), rel)
+            self.rel_nov[row].copy_(rel.clamp(0.25, 4.0))
+            alpha = self.ema_alpha
+            self.novelty_ema.mul_(1.0 - alpha).add_(nu, alpha=alpha)
+
+    def record_novelty(self, frame):
+        """Incrementally update rel_nov and novelty_ema from unpruned full-frame representatives."""
+        fid = frame.frame_id
+        self.novelty_pending.discard(fid)
+        row = self.ensure_row(fid)
+        curr_rep = self._stack_frame_reps(frame)
+        if self.last_full_rep is None or self.last_full_rep.shape != curr_rep.shape:
+            self.rel_nov[row].fill_(1.0)
+        else:
+            self._update_novelty_pair(row, curr_rep, self.last_full_rep)
+        self.last_full_rep = curr_rep
+        self.last_rep_fid = fid
 
     def sync_novelty(self, frames):
         if not self.novelty_pending:
@@ -207,53 +323,37 @@ class _HeadRateTable:
         if not pending:
             return
         sorted_fids = sorted(frames)
-        uniform_heads = len(set(self.kv_heads)) == 1
-
         rep_cache: dict[int, torch.Tensor] = {}
 
         def stack_reps(fid_key):
             cached = rep_cache.get(fid_key)
             if cached is not None:
                 return cached
-            frame = frames[fid_key]
-            if uniform_heads:
-                out = torch.stack([e.representative for e in frame.layers]).float()
-            else:
-                out = torch.zeros((self.num_layers, self.max_heads, frame.layers[0].representative.shape[-1]),
-                                  dtype=torch.float32, device=self.device)
-                for l_idx, e in enumerate(frame.layers):
-                    out[l_idx, :e.heads] = e.representative.float()
+            out = self._stack_frame_reps(frames[fid_key])
             rep_cache[fid_key] = out
             return out
 
         for fid in pending:
             row = self.ensure_row(fid)
             pos = bisect_left(sorted_fids, fid)
+            curr_rep = stack_reps(fid)
             if pos == 0:
                 self.rel_nov[row].fill_(1.0)
-                continue
-            curr_rep = stack_reps(fid)
-            prev_rep = stack_reps(sorted_fids[pos - 1])
-            cn = curr_rep.norm(dim=-1)
-            pn = prev_rep.norm(dim=-1)
-            both_zero = (cn < 1e-6) & (pn < 1e-6)
-            valid = (cn >= 1e-6) & (pn >= 1e-6)
-            raw_cos = (curr_rep * prev_rep).sum(dim=-1) / (cn * pn).clamp(min=1e-12)
-            cos = torch.where(both_zero, torch.ones_like(raw_cos),
-                              torch.where(valid, raw_cos.clamp(-1.0, 1.0), torch.zeros_like(raw_cos)))
-            nu = (1.0 - cos).clamp(min=0.0)
-            nu = torch.where(torch.isfinite(nu), nu, torch.zeros_like(nu))
-            if self.novelty_ema is None:
-                self.novelty_ema = nu.clone()
-                self.rel_nov[row].fill_(1.0)
             else:
-                rel = (nu + 1e-4) / (self.novelty_ema + 1e-4)
-                rel = torch.where((rel >= 0.85) & (rel <= 1.15), torch.ones_like(rel), rel)
-                self.rel_nov[row].copy_(rel.clamp(0.25, 4.0))
-                self.novelty_ema.mul_(0.8).add_(nu, alpha=0.2)
+                prev_fid = sorted_fids[pos - 1]
+                prev_rep = (
+                    self.last_full_rep
+                    if (self.last_rep_fid == prev_fid and self.last_full_rep is not None
+                        and self.last_full_rep.shape == curr_rep.shape)
+                    else stack_reps(prev_fid)
+                )
+                self._update_novelty_pair(row, curr_rep, prev_rep)
+            if self.last_rep_fid is None or fid >= self.last_rep_fid:
+                self.last_full_rep = curr_rep
+                self.last_rep_fid = fid
 
     def update_r8_from_packed_raw(self, raw_by_bits):
-        """Fast Triton update of exact r8 from raw (ks_ptr, ko_ptr, vs_ptr, vo_ptr, nk, nv, out_idx) descriptors."""
+        """Fast Triton update of element-weighted r8 from raw packed descriptors."""
         from .batch_kernels import compute_r8_packed_many
         r8_flat = self.r8.view(-1)
         for bits, descs in raw_by_bits.items():
@@ -261,7 +361,7 @@ class _HeadRateTable:
                 compute_r8_packed_many(descs, r8_flat, bits, _DEFAULT_R8)
 
     def update_r8_from_packed(self, packed_slots):
-        """Update exact r8 on device for a list of (row, layer, head, k_packed, v_packed)."""
+        """Update element-weighted r8 on device for a list of (row, layer, head, k_packed, v_packed)."""
         if not packed_slots:
             return
         dev = self.device
@@ -274,10 +374,12 @@ class _HeadRateTable:
             raw_by_bits: dict[int, list] = {}
             for row, l_idx, h, kp, vp in packed_slots:
                 out_idx = (row * L + l_idx) * H + h
+                n_tok, dim = kp.shape[1], kp.shape[2]
                 raw_by_bits.setdefault(kp.bits, []).append((
                     kp.scale.data_ptr(), kp.offset.data_ptr(),
                     vp.scale.data_ptr(), vp.offset.data_ptr(),
                     kp.scale.numel(), vp.scale.numel(), out_idx,
+                    n_tok, dim, kp.group_size,
                 ))
             self.update_r8_from_packed_raw(raw_by_bits)
             return
@@ -295,12 +397,14 @@ class _HeadRateTable:
                 ko = kp.offset if kp.offset.dtype == torch.float32 else kp.offset.float()
                 vs = vp.scale if vp.scale.dtype == torch.float32 else vp.scale.float()
                 vo = vp.offset if vp.offset.dtype == torch.float32 else vp.offset.float()
+                ks, ko, nk_denom = _weight_packed_params(ks, ko, kp.shape[1], kp.group_size)
+                vs, vo, nv_denom = _weight_packed_params(vs, vo, vp.shape[2], vp.group_size)
                 ks_list.append(ks)
                 ko_list.append(ko)
                 vs_list.append(vs)
                 vo_list.append(vo)
-                nk_list.append(max(ks.numel(), 1))
-                nv_list.append(max(vs.numel(), 1))
+                nk_list.append(nk_denom)
+                nv_list.append(nv_denom)
                 rows.append(row)
                 ls.append(l_idx)
                 hs.append(h)
@@ -329,12 +433,17 @@ class _HeadRateTable:
             idx_h = torch.tensor(hs, dtype=torch.long, device=dev)
             self.r8[idx_r, idx_l, idx_h] = r8_vec
 
-    def sync_r8(self, frames, candidate_fids):
+    def sync_r8(self, frames, candidate_fids, group_size=None):
+        if group_size is not None and group_size != self.group_size:
+            self.group_size = group_size
+            self.r8_pending.update(self.fid_to_row.keys())
+            self.meta_dirty.update(self.fid_to_row.keys())
         pending = [fid for fid in candidate_fids if fid in self.r8_pending and fid in frames]
         if not pending:
             return
         dev = self.device
         L, H = self.num_layers, self.max_heads
+        grp_size = self.group_size
         use_triton_cuda = (dev.type == 'cuda' and torch.version.cuda is not None and _HAS_TRITON)
         packed_slots = []
         raw_packed_by_bits: dict[int, list] = {}
@@ -382,6 +491,7 @@ class _HeadRateTable:
                                     hk.scale.data_ptr() + 4 * kp0, hk.offset.data_ptr() + 4 * kp0,
                                     hv.scale.data_ptr() + 4 * vp0, hv.offset.data_ptr() + 4 * vp0,
                                     kp1 - kp0, vp1 - vp0, out_idx,
+                                    offs[h + 1] - offs[h], hk.dim, hk.group_size,
                                 ))
                             else:
                                 packed_slots.append((row, l_idx, h, hk.head(h), hv.head(h)))
@@ -413,7 +523,7 @@ class _HeadRateTable:
             from .batch_kernels import compute_r8_unpacked_many
             r8_flat = self.r8.view(-1)
             for (dim, dt), descs in unpacked_triton_groups.items():
-                compute_r8_unpacked_many(descs, r8_flat, dim, dt, _DEFAULT_R8)
+                compute_r8_unpacked_many(descs, r8_flat, dim, dt, _DEFAULT_R8, grp_size)
         if unpacked_slots:
             dev = self.device
             sqrt12 = math.sqrt(12.0)
@@ -425,7 +535,8 @@ class _HeadRateTable:
                 u = len(row_slots)
                 dim = row_slots[0][3].shape[-1]
                 same_dim = all(hk.shape[-1] == dim for _, _, _, hk, _ in row_slots)
-                if same_dim and u > 1:
+                single_group = (dim <= grp_size and all(hk.shape[0] <= grp_size for _, _, _, hk, _ in row_slots))
+                if same_dim and single_group and u > 1:
                     counts = [hk.shape[0] for _, _, _, hk, _ in row_slots]
                     hk_all = torch.cat([hk for _, _, _, hk, _ in row_slots], dim=0)
                     hv_all = torch.cat([hv for _, _, _, _, hv in row_slots], dim=0)
@@ -463,19 +574,16 @@ class _HeadRateTable:
                     self.r8[idx_r, idx_l, idx_h] = r8_vec
                 else:
                     hk_norms, hv_norms, k_spans, v_spans = [], [], [], []
-                    nk_list, nv_list, nks_list, nvs_list = [], [], [], []
+                    nk_list, nv_list = [], []
                     rows, ls, hs = [], [], []
                     for row, l_idx, h, hk, hv in row_slots:
                         hk_norms.append(hk.norm(dtype=torch.float32))
                         hv_norms.append(hv.norm(dtype=torch.float32))
-                        ks = ((hk.amax(dim=0).float() - hk.amin(dim=0).float()).clamp(min=1e-5) / 65535.0).clamp(max=1e5)
-                        vs = ((hv.amax(dim=-1).float() - hv.amin(dim=-1).float()).clamp(min=1e-5) / 65535.0).clamp(max=1e5)
+                        ks, vs = _unpacked_grouped_spans(hk, hv, grp_size, is_compact=True, sqrt_weight=True)
                         k_spans.append(ks)
                         v_spans.append(vs)
                         nk_list.append(max(hk.numel(), 1))
                         nv_list.append(max(hv.numel(), 1))
-                        nks_list.append(max(ks.numel(), 1))
-                        nvs_list.append(max(vs.numel(), 1))
                         rows.append(row)
                         ls.append(l_idx)
                         hs.append(h)
@@ -486,10 +594,8 @@ class _HeadRateTable:
                     vs_n = span_norms[u:]
                     nk_t = torch.tensor(nk_list, dtype=torch.float32, device=dev)
                     nv_t = torch.tensor(nv_list, dtype=torch.float32, device=dev)
-                    nks_t = torch.tensor(nks_list, dtype=torch.float32, device=dev)
-                    nvs_t = torch.tensor(nvs_list, dtype=torch.float32, device=dev)
                     rms = torch.sqrt(0.5 * (hk_n.square() / nk_t + hv_n.square() / nv_t))
-                    d8 = 257.0 * torch.sqrt(0.5 * (ks_n.square() / nks_t + vs_n.square() / nvs_t))
+                    d8 = 257.0 * torch.sqrt(0.5 * (ks_n.square() / nk_t + vs_n.square() / nv_t))
                     r8_vec = torch.where(
                         (rms < 1e-6) & (d8 <= 1e-7),
                         torch.full_like(d8, _DEFAULT_R8),
@@ -505,6 +611,7 @@ class _HeadRateTable:
     def sync_meta(self, frames, candidate_fids, group_size):
         if group_size != self.group_size:
             self.group_size = group_size
+            self.r8_pending.update(self.fid_to_row.keys())
             self.meta_dirty.update(self.fid_to_row.keys())
         dirty = [fid for fid in candidate_fids if (fid in self.meta_dirty or fid not in self.fid_to_row) and fid in frames]
         if not dirty:
@@ -512,7 +619,6 @@ class _HeadRateTable:
         L, H, dev = self.num_layers, self.max_heads, self.device
         rows = []
         bits_batch = []
-        hits_batch = []
         saved_batch = []
         eoe_batch = []
         step_saved_batch = []
@@ -523,7 +629,6 @@ class _HeadRateTable:
             rows.append(row)
             frame = frames[fid]
             b_grid = [[0] * H for _ in range(L)]
-            h_grid = [[0.0] * H for _ in range(L)]
             s_grid = [[0] * H for _ in range(L)]
             e_grid = [[0.0] * H for _ in range(L)]
             ss_grid = [[[0, 0, 0, 0] for _ in range(H)] for _ in range(L)]
@@ -536,13 +641,11 @@ class _HeadRateTable:
                 dim = entry.representative.shape[-1]
                 itemsize = entry.dtype.itemsize
                 idx_size = entry.high_indices.element_size()
-                layer_hits = frame.head_hits[l_idx] if frame.head_hits is not None else None
                 for h in range(entry.heads):
                     n = offs[h + 1] - offs[h]
                     b = hb[h]
                     if n > 0 and b > 0:
                         b_grid[l_idx][h] = b
-                        h_grid[l_idx][h] = float(layer_hits[h] if layer_hits is not None else frame.hits)
                         sv16, eoe16 = _head_step_metrics(n, dim, 16, itemsize, idx_size, group_size, entry.heads)
                         sv8, eoe8 = _head_step_metrics(n, dim, 8, itemsize, idx_size, group_size, entry.heads)
                         sv4, eoe4 = _head_step_metrics(n, dim, 4, itemsize, idx_size, group_size, entry.heads)
@@ -553,14 +656,12 @@ class _HeadRateTable:
                         s_grid[l_idx][h] = ss_grid[l_idx][h][lvl]
                         e_grid[l_idx][h] = se_grid[l_idx][h][lvl]
             bits_batch.append(b_grid)
-            hits_batch.append(h_grid)
             saved_batch.append(s_grid)
             eoe_batch.append(e_grid)
             step_saved_batch.append(ss_grid)
             step_eoe_batch.append(se_grid)
         idx_r = torch.tensor(rows, dtype=torch.long, device=dev)
         self.bits[idx_r] = torch.tensor(bits_batch, dtype=torch.int8, device=dev)
-        self.hits[idx_r] = torch.tensor(hits_batch, dtype=torch.float32, device=dev)
         self.actual_saved[idx_r] = torch.tensor(saved_batch, dtype=torch.int32, device=dev)
         self.elem_over_eff[idx_r] = torch.tensor(eoe_batch, dtype=torch.float32, device=dev)
         self.step_saved[idx_r] = torch.tensor(step_saved_batch, dtype=torch.int32, device=dev)
@@ -708,13 +809,13 @@ class _HeadRateTable:
                 break
             evict_mask = bits == 2
             lower_pool = bits > 2
-            min_evict_hits = hits.masked_fill(~evict_mask, inf).min()
-            min_hit_evict_mask = evict_mask & (hits == min_evict_hits)
-            victim_cost = cost.masked_fill(~min_hit_evict_mask, inf).min()
+            # Soft LFU: decayed hit_score and qa_prob already weight importance/cost directly,
+            # so all 2-bit slots compete smoothly by marginal distortion-per-byte cost.
+            victim_cost = cost.masked_fill(~evict_mask, inf).min()
             lower_mask = lower_pool & (cost <= victim_cost)
 
             min_lower_cost = cost.masked_fill(~lower_pool, inf).min()
-            evict_eligible = min_hit_evict_mask & ((cost <= min_lower_cost) | (cost <= victim_cost))
+            evict_eligible = evict_mask & (cost <= min_lower_cost)
 
             lower_flat = cost_flat.masked_fill(~lower_mask.reshape(-1), inf)
             evict_flat = cost_flat.masked_fill(~evict_eligible.reshape(-1), inf)
@@ -746,7 +847,6 @@ class _HeadRateTable:
 
             top_idx = order[:k_int]
             old_b = bits_flat.index_select(0, top_idx)
-            touched_16 = bool((old_b == 16).any().item()) if is_lower else False
             nb = self._next_bits_tbl[old_b.long()]
             lvl = self._bits_to_lvl[nb.long()]
             alive = nb > 0
@@ -760,8 +860,8 @@ class _HeadRateTable:
             cost_flat[top_idx] = new_cost
 
             rem_deficit -= sv_int
-            # Stop after any 16->8 step (needs real quantization to refine exact r8) or degenerate 0-savings step.
-            if touched_16 or sv_int <= 0:
+            # Stop only on a degenerate 0-savings step; exact 16-bit r8 is preserved across 16->8->4->2.
+            if sv_int <= 0:
                 break
 
         orig_flat = orig_bits.reshape(-1)
@@ -1000,6 +1100,26 @@ class LayerFrame:
             return [replace(entry, **parts) for entry, parts in zip(entries, partition_frames(entries, scores))]
         return [entry.classify_scores(row) for entry, row in zip(entries, scores)]
 
+    def to_compact_full(self):
+        """Convert an unpartitioned rectangular LayerFrame into equal-length compact layout."""
+        if self.high_offsets is not None:
+            return self
+        heads, tokens = self.high_k.shape[:2]
+        high_offsets = tuple(h * tokens for h in range(heads + 1))
+        low_offsets = (0,) * (heads + 1)
+        indices = self.high_indices.expand(heads, -1).reshape(-1).contiguous()
+        return replace(
+            self,
+            high_indices=indices,
+            high_k=self.high_k.flatten(0, 1).contiguous(),
+            high_v=self.high_v.flatten(0, 1).contiguous(),
+            low_indices=torch.empty(0, dtype=self.high_indices.dtype, device=self.high_indices.device),
+            low_k=None,
+            low_v=None,
+            high_offsets=high_offsets,
+            low_offsets=low_offsets,
+        )
+
     def shrink(self, group_size):
         """Lower the retained high region by one precision level."""
         if not self.high_indices.numel() or self.bits == 2:
@@ -1187,6 +1307,8 @@ class LayerFrame:
         else:
             new_high_k, new_high_v, new_high_indices, new_high_offsets = slice_dense(
                 self.high_k, self.high_v, self.high_indices, self.high_offsets)
+            if new_high_offsets[-1] == 0:
+                new_bits = 0
 
         if self.low_offsets is not None and self.low_indices.numel():
             new_low_k, new_low_v, new_low_indices, new_low_offsets = slice_dense(
@@ -1426,15 +1548,16 @@ class CacheSnapshot:
         ranking = products.sum((1, 2)).argsort(descending=True, stable=True).tolist()
         return available, ranking, products.sum(-1).T if per_head else None
 
-    def history_probabilities(self, layer, query, position_bias, *, question_key=None, rotary_tables=None,
-                              max_position_embeddings=None, topk=None, qa_reserved_tokens=0):
-        """Full-prompt softmax over [history, recent, sink, causal question], sliced to history.
+    def _history_scores_and_probabilities(self, layer, query, position_bias, *, question_key=None,
+                                          rotary_tables=None, max_position_embeddings=None,
+                                          topk=None, qa_reserved_tokens=0):
+        """Compute per-head historical dot-product scores and full-prompt competitive probabilities.
 
         Frame representatives stand for their surviving tokens per KV head
         (`+log(retained_tokens)`) so historical/recent frames compete with individual
-        sink and question tokens on the same token-level scale. Sink keys use the
-        effective QA prefix distance per KV head rather than unbounded total video
-        length. Returns `(available, probabilities[Hkv, F_hist], hist_logits[Hq, F_hist])`.
+        sink and causal question tokens on the same token-level scale. Evicted (0-token)
+        head-frames receive `-inf` score and `0.0` probability.
+        Returns `(available, head_scores[Hkv, F_hist], probabilities[Hkv, F_hist], hist_logits[Hq, F_hist])`.
         """
         heads = self.sink[layer][0].shape[0]
         is_mrope = position_bias is not None and mrope_section_of(position_bias) is not None
@@ -1444,15 +1567,15 @@ class CacheSnapshot:
             max_position_embeddings=max_position_embeddings,
             topk=topk, qa_reserved_tokens=qa_reserved_tokens)
         if not available:
-            return (available,
-                    query.new_empty((heads, 0), dtype=torch.float32),
+            empty_kv = query.new_empty((heads, 0), dtype=torch.float32)
+            return (available, empty_kv, empty_kv.clone(),
                     query.new_empty((query.shape[1], 0), dtype=torch.float32))
         if is_mrope:
             frames, qa_pos = extra
         else:
             frames, qa_pos = extra, None
         if query.shape[0] != 1:
-            raise ValueError('Adaptive retrieval requires batch size 1')
+            raise ValueError('Per-head history probabilities require batch size 1')
         hist_count = len(available)
         frame_count, _, dim = frame_keys.shape
         nq = q.shape[-2]
@@ -1518,6 +1641,7 @@ class CacheSnapshot:
             raw = torch.bmm(q[0].reshape(heads, group * nq, dim), all_keys).view(heads, group, nq, -1)
             hist_logits = raw[..., :hist_count].mean(2).flatten(0, 1)
             scores = raw / math.sqrt(dim)
+            head_scores = scores[..., :hist_count].mean((1, 2))
             has_empty = any(c == 0 for row in counts_by_frame for c in row)
             first_count = counts_by_frame[0][0]
             if not has_empty and all(c == first_count for row in counts_by_frame for c in row):
@@ -1535,13 +1659,13 @@ class CacheSnapshot:
                 future = torch.triu(torch.ones((nq, nq), dtype=torch.bool, device=device), diagonal=1)
                 scores[..., -nq:].masked_fill_(future, float('-inf'))
             probs = scores.softmax(-1)[..., :hist_count]
-            hist_valid = None
             if has_empty:
                 hist_valid = torch.tensor(
                     [[counts_by_frame[f_idx][h] > 0 for f_idx in range(hist_count)]
                      for h in range(heads)],
                     dtype=torch.bool, device=device,
                 )
+                head_scores = head_scores.masked_fill(~hist_valid, float('-inf'))
                 probs = torch.where(hist_valid.view(heads, 1, 1, hist_count), probs, torch.zeros_like(probs))
             probabilities = probs.mean((1, 2))
         owner_ref = _SINK_OWNERS.get(id(self.sink))
@@ -1553,72 +1677,97 @@ class CacheSnapshot:
                 tuple(f.frame_id for f in available),
                 probabilities.detach(),
             )
+        return available, head_scores, probabilities, hist_logits
+
+    def history_probabilities(self, layer, query, position_bias, *, question_key=None, rotary_tables=None,
+                              max_position_embeddings=None, topk=None, qa_reserved_tokens=0):
+        """Full-prompt softmax over [history, recent, sink, causal question], sliced to history."""
+        available, _, probabilities, hist_logits = self._history_scores_and_probabilities(
+            layer, query, position_bias, question_key=question_key, rotary_tables=rotary_tables,
+            max_position_embeddings=max_position_embeddings, topk=topk,
+            qa_reserved_tokens=qa_reserved_tokens)
         return available, probabilities, hist_logits
 
-    def _adaptive_history(self, layer, query, position_bias, slots, rotary_tables, question_key=None,
-                          max_position_embeddings=None, max_per_head=None, topk=None, qa_reserved_tokens=0):
-        """Select from the flattened KV-head × history probability matrix on device.
+    def head_history_scores(self, layer, query, position_bias, *, question_key=None, rotary_tables=None,
+                            max_position_embeddings=None, topk=None, qa_reserved_tokens=0):
+        """Per-KV-head historical dot-product scores and competitive full-prompt softmax probabilities.
 
-        Excludes evicted (0-token) head-frames and caps each KV head at
-        `max_per_head` to prevent single-head explosion (especially on MHA).
+        Each KV head independently aggregates its GQA query heads over query tokens at
+        equal candidate distance (1D `-ceil(N/2)` or 3D `t = qa_pos - 1`), masks evicted
+        (0-token) head-frames, and records competitive probabilities (against recent, sink,
+        and causal question tokens with `+log(retained_tokens)`) for QA importance in
+        `_HeadRateTable` once compression has begun.
+        Returns `(available, head_scores[Hkv, F_hist], probabilities[Hkv, F_hist], hist_logits[Hq, F_hist])`.
         """
-        available, prob_matrix, head_scores = self.history_probabilities(
+        return self._history_scores_and_probabilities(
             layer, query, position_bias, question_key=question_key, rotary_tables=rotary_tables,
-            max_position_embeddings=max_position_embeddings, topk=topk, qa_reserved_tokens=qa_reserved_tokens)
-        heads, frames = prob_matrix.shape
-        counts_f = [available[f].layers[layer].head_token_counts() for f in range(frames)]
-        valid_rows = [[counts_f[f][h] > 0 for f in range(frames)] for h in range(heads)]
-        has_evicted = any(not ok for row in valid_rows for ok in row)
-        cap = frames if max_per_head is None else min(frames, max_per_head)
-        # Nonnegative FP32 bit patterns preserve order. Use the flat index as a
-        # secondary key so ties match a stable head-major sort with one topk.
-        indices = torch.arange(heads * frames, device=query.device)
-        priority = ((prob_matrix.contiguous().flatten().view(torch.int32).long() << 32) - indices).view(heads, frames)
-        if has_evicted:
-            valid = torch.tensor(valid_rows, dtype=torch.bool, device=query.device)
-            priority = priority.masked_fill(~valid, torch.iinfo(torch.int64).min)
-            pool_valid = sum(min(cap, sum(row)) for row in valid_rows)
-        else:
-            pool_valid = heads * cap
-        take = min(slots, pool_valid)
-        rows = [[] for _ in range(heads)]
-        if take <= 0:
-            return rows, available, head_scores
-        if cap < frames:
-            # Restricting each head to its own top-`cap` entries before global topk is
-            # mathematically identical to capped descending-priority greedy selection.
-            top_vals, top_cols = priority.topk(cap, dim=-1, sorted=False)
-            winners = top_vals.flatten().topk(take, sorted=False).indices
-            head_ids = (winners // cap).tolist()
-            frame_ids = top_cols.flatten().index_select(0, winners).tolist()
-            for head, frame in zip(head_ids, frame_ids):
-                rows[head].append(available[frame])
-        else:
-            winners = priority.flatten().topk(take, sorted=False).indices.tolist()
-            for index in winners:
-                head, frame = divmod(index, frames)
-                rows[head].append(available[frame])
-        return rows, available, head_scores
+            max_position_embeddings=max_position_embeddings, topk=topk,
+            qa_reserved_tokens=qa_reserved_tokens)
 
-    def _select_frames(self, layer, query, topk, position_bias, adaptive, rotary_tables=None, question_key=None,
-                       max_position_embeddings=None, qa_reserved_tokens=0):
+    def _select_head_history_by_budget(self, layer, query, position_bias, budget_tokens, *,
+                                       question_key=None, rotary_tables=None,
+                                       max_position_embeddings=None, topk=None,
+                                       qa_reserved_tokens=0):
+        """Independently select historical frames per KV head up to `budget_tokens` surviving tokens.
+
+        Accounts for mandatory `sink` and `recent` tokens on each `(layer, head)` and
+        greedily takes the highest-scoring surviving historical frames that fit within
+        `sink_tokens + recent_tokens + selected_hist_tokens <= budget_tokens`, skipping
+        oversized candidates so remaining budget can still be used by subsequent frames.
+        """
+        if budget_tokens < 1:
+            raise ValueError('budget_tokens must be positive')
         protected = set(self.recent_ids)
         recent = [f for f in self.frames if f.frame_id in protected]
-        k = topk - len(protected)
-        if k < 0:
-            raise ValueError('topk must accommodate the recent frames')
+        available, head_scores, _, hist_logits = self.head_history_scores(
+            layer, query, position_bias, question_key=question_key, rotary_tables=rotary_tables,
+            max_position_embeddings=max_position_embeddings, topk=topk,
+            qa_reserved_tokens=qa_reserved_tokens)
+        heads = self.sink[layer][0].shape[0]
+        rows = [[] for _ in range(heads)]
+        if not available:
+            return rows, available, hist_logits
+        sink_tokens = self.sink[layer][0].shape[1]
+        orders = head_scores.argsort(dim=-1, descending=True, stable=True).tolist()
+        avail_counts = [f.layers[layer].head_token_counts() for f in available]
+        recent_counts = [f.layers[layer].head_token_counts() for f in recent]
+        selective_heads = []
+        for h in range(heads):
+            recent_tok = sum(row[h] for row in recent_counts)
+            hist_budget = max(0, int(budget_tokens) - sink_tokens - recent_tok)
+            alive_cnt = sum(1 for row in avail_counts if row[h] > 0)
+            used = 0
+            if hist_budget > 0:
+                for idx in orders[h]:
+                    c = avail_counts[idx][h]
+                    if c <= 0 or used + c > hist_budget:
+                        continue
+                    rows[h].append(available[idx])
+                    used += c
+                    if used >= hist_budget:
+                        break
+            selective_heads.append(0 < len(rows[h]) < alive_cnt)
+        owner_ref = _SINK_OWNERS.get(id(self.sink))
+        owner = None if owner_ref is None else owner_ref()
+        if owner is not None:
+            owner._record_snapshot_selective(self.question_id, layer, tuple(selective_heads))
+        return rows, available, hist_logits
+
+    def _select_frames(self, layer, query, topk, position_bias, rotary_tables=None,
+                       max_position_embeddings=None, qa_reserved_tokens=0, budget_tokens=None,
+                       question_key=None):
+        protected = set(self.recent_ids)
+        recent = [f for f in self.frames if f.frame_id in protected]
         chronological = attrgetter('timestamp', 'frame_id')
-        history_count = len(self.frames) - len(recent)
-        if adaptive and self.on_retrieval is None and (k == 0 or k >= history_count):
-            # All heads receive the same sequence at either budget extreme.
-            return sorted(self.frames if k else recent, key=chronological), None
         ids_by_head = None
-        if adaptive and 0 < k < history_count:
-            heads = self.sink[layer][0].shape[0]
-            rows, available, head_scores = self._adaptive_history(
-                layer, query, position_bias, heads * k, rotary_tables, question_key=question_key,
-                max_position_embeddings=max_position_embeddings, max_per_head=2 * k,
-                topk=topk, qa_reserved_tokens=qa_reserved_tokens)
+        if budget_tokens is not None:
+            rows, available, head_scores = self._select_head_history_by_budget(
+                layer, query, position_bias, budget_tokens,
+                question_key=question_key,
+                rotary_tables=rotary_tables,
+                max_position_embeddings=max_position_embeddings,
+                topk=topk,
+                qa_reserved_tokens=qa_reserved_tokens)
             unique = {f.frame_id: f for f in recent}
             ids_by_head = []
             for row in rows:
@@ -1626,11 +1775,21 @@ class CacheSnapshot:
                 ids_by_head.append([f.frame_id for f in sorted(row + recent, key=chronological)])
             selected = list(unique.values())
         else:
+            k = topk - len(protected)
+            if k < 0:
+                raise ValueError('topk must accommodate the recent frames')
             available, ranking, head_scores = self.rank_history(
                 layer, query, position_bias, per_head=self.on_retrieval is not None,
                 max_position_embeddings=max_position_embeddings,
                 topk=topk, qa_reserved_tokens=qa_reserved_tokens)
             selected = recent + [available[i] for i in ranking[:k]]
+            hist_sel = len(selected) - len(recent)
+            is_selective = 0 < hist_sel < len(available)
+            owner_ref = _SINK_OWNERS.get(id(self.sink))
+            owner = None if owner_ref is None else owner_ref()
+            if owner is not None:
+                num_heads = self.sink[layer][0].shape[0]
+                owner._record_snapshot_selective(self.question_id, layer, (is_selective,) * num_heads)
         selected.sort(key=chronological)
         if self.on_retrieval is not None:
             self.on_retrieval(layer, [f.frame_id for f in available], head_scores, [f.frame_id for f in selected])
@@ -1638,22 +1797,26 @@ class CacheSnapshot:
 
     def retrieve_layer(self, layer, query, topk=64, profiler=None, *,
                        position_bias=None, with_rope_positions=False, packed=False, headwise=False,
-                       batched=False, adaptive_retrieval=False, rotary_tables=None, question_key=None,
-                       max_position_embeddings=None, qa_reserved_tokens=0, head_activations=None):
-        """Select frames, optionally pooling the historical budget across heads.
+                       batched=False, rotary_tables=None, max_position_embeddings=None,
+                       qa_reserved_tokens=0, head_activations=None, budget_tokens=None,
+                       question_key=None):
+        """Select frames independently per KV head up to `budget_tokens`, or fallback to shared `topk`.
 
-        Headwise and adaptive retrieval return the per-head KV cache and the
-        chronological union of frame IDs. Batched retrieval uses RaggedKVCache.
-        The rectangular compatibility result requires equal total head lengths.
-        Its source positions may be [heads, tokens] when indices differ.
+        Per-head token-budget retrieval (`budget_tokens is not None`) and headwise
+        retrieval return the per-head KV cache and the chronological union of frame IDs.
+        Batched retrieval uses RaggedKVCache. The rectangular compatibility result
+        requires equal total head lengths. Its source positions may be [heads, tokens]
+        when indices differ.
         """
         device = query.device
         if device != self.sink[layer][0].device:
             raise ValueError('Query and resident cache must be on the same device')
         is_mrope = position_bias is not None and mrope_section_of(position_bias) is not None
         selected, ids_by_head = self._select_frames(
-            layer, query, topk, position_bias, adaptive_retrieval, rotary_tables, question_key=question_key,
-            max_position_embeddings=max_position_embeddings, qa_reserved_tokens=qa_reserved_tokens)
+            layer, query, topk, position_bias, rotary_tables=rotary_tables,
+            max_position_embeddings=max_position_embeddings,
+            qa_reserved_tokens=qa_reserved_tokens, budget_tokens=budget_tokens,
+            question_key=question_key)
         if head_activations is not None:
             protected = set(self.recent_ids)
             num_heads = self.sink[layer][0].shape[0]
@@ -1668,7 +1831,7 @@ class CacheSnapshot:
                     tuple(f.frame_id for f in hist_frames if f.layers[layer].head_token_counts()[h] > 0)
                     for h in range(num_heads)
                 )
-        headwise = headwise or adaptive_retrieval
+        headwise = headwise or budget_tokens is not None
         with measure(profiler, 'cache_materialization'):
             # Only selected frames and this decoder layer are loaded. The CPU
             # archive remains authoritative; retrieval does not grow residency.
@@ -1709,10 +1872,10 @@ class CacheSnapshot:
                 # 1D RoPE:
                 # - In-window: preserve exact encoding-time absolute positions (`delta=0`,
                 #   cross-head shared `qa_start = max(sink_length, max_end)`).
-                # - Overflow (non-adaptive): compact `selected` into non-overlapping frame slots.
-                # - Overflow (adaptive): compact each head's own `sequences[head]` into
+                # - Overflow (shared): compact `selected` into non-overlapping frame slots.
+                # - Overflow (per-head): compact each head's own `sequences[head]` into
                 #   non-overlapping frame slots so cross-head union never causes false overflow
-                #   and each head's `qa_start` stays on the same `topk`-frame scale as retrieval.
+                #   and each head's `qa_start` stays on its own retrieved-frame scale.
                 # - Extreme short window (full frame slots do not fit): leave `rope_deltas=None`
                 #   so all backends use strictly-monotone surviving-token compaction (`REBASE_MODE=0`)
                 #   with zero frame-interval overlap or time inversion.
@@ -1745,7 +1908,10 @@ class CacheSnapshot:
                 if position_bias is None or packed:
                     raise ValueError('Batched dense retrieval requires RoPE and packed=False')
                 from .ragged_cache import from_frames
+                reserve = (max(query.shape[-2], qa_reserved_tokens)
+                           if qa_reserved_tokens > 0 else max(1024, query.shape[-2]))
                 return (from_frames(self.sink[layer], selected, layer, position_bias, query.dtype,
+                                    reserve=reserve,
                                     frames_by_head=sequences,
                                     mrope_deltas=mrope_deltas_by_head,
                                     rope_deltas=rope_deltas_by_head,
@@ -1857,8 +2023,14 @@ class CacheSnapshot:
 class StreamingKVCache:
     def __init__(self, sink, budget_tokens, frame_tokens, recent_frames=2, group_size=128, profiler=None,
                  dtype=torch.float16, compression_granularity='layer', scoring_scope='segment',
-                 offload_enabled=False, position_bias=None):
+                 offload_enabled=False, position_bias=None, ema_alpha=0.2, qa_decay=_QA_DECAY):
         self.profiler = profiler
+        if isinstance(ema_alpha, bool) or not isinstance(ema_alpha, (int, float)) or not (0 < ema_alpha <= 1):
+            raise ValueError('Invalid ema_alpha')
+        self.ema_alpha = float(ema_alpha)
+        if isinstance(qa_decay, bool) or not isinstance(qa_decay, (int, float)) or not (0 < qa_decay <= 1):
+            raise ValueError('Invalid qa_decay')
+        self.qa_decay = float(qa_decay)
         # For 1D RoPE models, average pre-RoPE keys for frame representatives so
         # intra-frame high-frequency phase cancellation and post-pruning spatial
         # RoPE skew are eliminated. 3D M-RoPE shares constant t within a frame and
@@ -1993,13 +2165,23 @@ class StreamingKVCache:
         self._managed = dict(self.frames)
         self._open_ids = dict.fromkeys(i for i, f in self.frames.items() if not f.closed)
         self._bits = {str(b): 0 for b in (16, 8, 4, 2, 0)}
+        self._head_bits = {str(b): 0 for b in (16, 8, 4, 2, 0)}
         self._frame_counts = {}
         self._working_defer = False
         self._working_dirty_frames = set()
         self._working_pinned = []
         self._head_gen = {}
         self._next_head_gen = 1
+        old_rate_stats = getattr(self, '_rate_stats', None) or {}
+        old_head_table = getattr(self, '_head_table', None)
         self._rate_stats: dict[int, _FrameRateStats] = {}
+        for fid in self.frames:
+            prev_st = old_rate_stats.get(fid)
+            if prev_st is not None and (prev_st.qa_prob > 0.0 or prev_st.hit_score > 0.0):
+                self._rate_stats[fid] = _FrameRateStats(
+                    qa_prob=prev_st.qa_prob,
+                    hit_score=prev_st.hit_score,
+                )
         self._novelty_ema: float | None = None
         self._novelty_pending: set[int] = set(self.frames)
         self._frames_with_low: set[int] = {
@@ -2012,6 +2194,7 @@ class StreamingKVCache:
                 tuple(k.shape[0] for k, _ in self.sink),
                 self.device,
                 self.group_size,
+                ema_alpha=self.ema_alpha,
             )
             if self.compression_granularity == 'head' and not self.offload_enabled
             else None
@@ -2019,10 +2202,19 @@ class StreamingKVCache:
         if self._head_table is not None:
             for fid in self.frames:
                 self._head_table.mark_new(fid)
+                if old_head_table is not None and old_head_table.cap > 0:
+                    old_row = old_head_table.fid_to_row.get(fid)
+                    if old_row is not None:
+                        new_row = self._head_table.ensure_row(fid)
+                        self._head_table.qa_prob[new_row].copy_(old_head_table.qa_prob[old_row])
+                        self._head_table.hits[new_row].copy_(old_head_table.hits[old_row])
         self._pending_qa_probs: dict[int, dict[int, tuple[tuple[int, ...], torch.Tensor]]] = {}
+        self._pending_selective: dict[int, dict[int, tuple[bool, ...]]] = {}
         for frame in self.frames.values():
             for layer in frame.layers:
                 self._bits[str(layer.bits)] += 1
+                for hb in layer.head_bit_widths():
+                    self._head_bits[str(hb)] += 1
         self._persistent_ledger = MemoryLedger()
         self._persistent_root = self._persistent_value()
         self._offload_ledger = MemoryLedger()
@@ -2062,6 +2254,13 @@ class StreamingKVCache:
                         if old_l.bits != new_l.bits:
                             self._bits[str(old_l.bits)] -= 1
                             self._bits[str(new_l.bits)] += 1
+                        old_hb = old_l.head_bit_widths()
+                        new_hb = new_l.head_bit_widths()
+                        if old_hb != new_hb:
+                            for b in old_hb:
+                                self._head_bits[str(b)] -= 1
+                            for b in new_hb:
+                                self._head_bits[str(b)] += 1
                         if new_l.low_indices.numel():
                             has_low = True
                         elif old_l.low_indices.numel():
@@ -2078,11 +2277,15 @@ class StreamingKVCache:
                 if previous is not None:
                     for l_idx, layer in enumerate(previous.layers):
                         self._bits[str(layer.bits)] -= 1
+                        for b in layer.head_bit_widths():
+                            self._head_bits[str(b)] -= 1
                         self._head_gen.pop((key, l_idx), None)
                 if value is not None:
                     has_low = False
                     for layer in value.layers:
                         self._bits[str(layer.bits)] += 1
+                        for b in layer.head_bit_widths():
+                            self._head_bits[str(b)] += 1
                         if not has_low and layer.low_indices.numel():
                             has_low = True
                     if has_low:
@@ -2121,8 +2324,6 @@ class StreamingKVCache:
             if st is not None:
                 st.head_evict_summary = None
                 st.frame_evict_summary = None
-            if self._head_table is not None and not self._internal_budget_update:
-                self._head_table.meta_dirty.add(key)
         if value is None or value.closed:
             self._open_ids.pop(key, None)
         else:
@@ -2318,6 +2519,8 @@ class StreamingKVCache:
         frame = Frame(self.next_id, float(timestamp), self.segment_id, records,
                       rope_start=rope_start, token_count=token_count, grid_hw=grid_hw)
         self.frames[frame.frame_id] = frame
+        if self._head_table is not None:
+            self._head_table.record_novelty(frame)
         if score_keys is not None:
             self._score_keys[frame.frame_id] = score_keys
         if frame_queries is not None:
@@ -2403,7 +2606,13 @@ class StreamingKVCache:
                 if isinstance(exc, torch.cuda.OutOfMemoryError):
                     raise
                 error = (error or str(exc))[:256]
-                classified = {f.frame_id: f.layers for f in pending}
+                if self.compression_granularity == 'head':
+                    classified = {
+                        f.frame_id: tuple(entry.to_compact_full() for entry in f.layers)
+                        for f in pending
+                    }
+                else:
+                    classified = {f.frame_id: f.layers for f in pending}
                 self.counts['scoring_failures'] += 1
             for frame in pending:
                 self.frames[frame.frame_id] = replace(frame, layers=classified[frame.frame_id],
@@ -2601,7 +2810,7 @@ class StreamingKVCache:
     def _enforce_budget_headwise(self, candidate_ids):
         table = self._head_table
         table.sync_novelty(self.frames)
-        table.sync_r8(self.frames, candidate_ids)
+        table.sync_r8(self.frames, candidate_ids, self.group_size)
         table.sync_meta(self.frames, candidate_ids, self.group_size)
         event_state = table.begin_event(candidate_ids, self.next_id, self.recent_frames)
         if event_state is None:
@@ -2693,15 +2902,10 @@ class StreamingKVCache:
         ]
         updated_entries = update_compact_layers(layer_requests, self.group_size)
         table = self._head_table
-        L, H = table.num_layers, table.max_heads
-        use_triton_r8 = (table.device.type == 'cuda' and torch.version.cuda is not None and _HAS_TRITON)
         per_frame: dict[int, list] = {}
         per_frame_quant_layers: dict[int, int] = {}
         per_frame_evicted_heads: dict[int, int] = {}
         meta_updates = []
-        refined_slots = []
-        packed_for_r8 = []
-        raw_r8_by_bits: dict[int, list] = {}
 
         for (fid, l_idx), (_, lmap, eset), new_entry in zip(touched_keys, layer_requests, updated_entries):
             frame = self.frames[fid]
@@ -2731,27 +2935,10 @@ class StreamingKVCache:
                 dim = old_entry.representative.shape[-1]
                 itemsize = old_entry.dtype.itemsize
                 idx_size = old_entry.high_indices.element_size()
-                for h_idx, (from_bits, nb) in lmap.items():
+                for h_idx, (_, nb) in lmap.items():
                     n = offs[h_idx + 1] - offs[h_idx]
                     sv, eoe = _head_step_metrics(n, dim, nb, itemsize, idx_size, self.group_size, old_entry.heads)
                     meta_updates.append((row, l_idx, h_idx, nb, sv, eoe))
-                    if from_bits == 16 and isinstance(new_entry.high_k, CompactPackedKV):
-                        refined_slots.append((fid, row, l_idx, h_idx))
-                        hk, hv = new_entry.high_k, new_entry.high_v
-                        if (use_triton_r8 and hk.scale.is_cuda and hk.scale.dtype == torch.float32
-                                and hk.scale.is_contiguous() and hk.offset.is_contiguous()
-                                and hv.scale.dtype == torch.float32 and hv.scale.is_contiguous()
-                                and hv.offset.is_contiguous()):
-                            kp0, kp1 = hk.parameter_offsets[h_idx], hk.parameter_offsets[h_idx + 1]
-                            vp0, vp1 = hv.parameter_offsets[h_idx], hv.parameter_offsets[h_idx + 1]
-                            out_idx = (row * L + l_idx) * H + h_idx
-                            raw_r8_by_bits.setdefault(nb, []).append((
-                                hk.scale.data_ptr() + 4 * kp0, hk.offset.data_ptr() + 4 * kp0,
-                                hv.scale.data_ptr() + 4 * vp0, hv.offset.data_ptr() + 4 * vp0,
-                                kp1 - kp0, vp1 - vp0, out_idx,
-                            ))
-                        else:
-                            packed_for_r8.append((row, l_idx, h_idx, hk.head(h_idx), hv.head(h_idx)))
                 for h_idx in eset:
                     meta_updates.append((row, l_idx, h_idx, 0, 0, 0.0))
 
@@ -2761,7 +2948,7 @@ class StreamingKVCache:
                 frame = self.frames[fid]
                 q_cnt = per_frame_quant_layers.get(fid, 0)
                 if q_cnt:
-                    self.last_event['quantized'] += q_cnt
+                    self.last_event['quantized'] = self.last_event.get('quantized', 0) + q_cnt
                 ev_cnt = per_frame_evicted_heads.get(fid, 0)
                 if ev_cnt:
                     self.counts['evicted_head_frames'] = self.counts.get('evicted_head_frames', 0) + ev_cnt
@@ -2778,11 +2965,7 @@ class StreamingKVCache:
 
         if meta_updates:
             table.update_slots_meta(meta_updates)
-        if raw_r8_by_bits:
-            table.update_r8_from_packed_raw(raw_r8_by_bits)
-        if packed_for_r8:
-            table.update_r8_from_packed(packed_for_r8)
-        return deleted_fids, refined_slots
+        return deleted_fids, []
 
     def _apply_head_lowering_batch(self, selected):
         return self._apply_head_updates_batch(selected)
@@ -2881,46 +3064,56 @@ class StreamingKVCache:
 
     @staticmethod
     def _layer_kv_bytes(entry, bits, group_size):
-        if bits == 0 or not entry.high_indices.numel():
+        if not entry.high_indices.numel():
             return 0
         dim = entry.representative.shape[-1]
+        itemsize = entry.dtype.itemsize
         if entry.high_offsets is not None:
-            lengths = [b - a for a, b in zip(entry.high_offsets, entry.high_offsets[1:]) if b > a]
+            lengths = [b - a for a, b in zip(entry.high_offsets, entry.high_offsets[1:])]
         else:
-            n = entry.high_indices.numel()
-            lengths = [n] * entry.heads if n else []
-        if not lengths:
-            return 0
-        if bits == 16:
-            return 2 * sum(lengths) * dim * entry.dtype.itemsize
-        total = 0
-        v_words_bytes = ((dim + 7) // 8) * bits
-        v_param_bytes = ((dim + group_size - 1) // group_size) * 8
-        for n in lengths:
-            k_words_bytes = ((n + 7) // 8) * bits
-            k_param_bytes = ((n + group_size - 1) // group_size) * 8
-            total += dim * (k_words_bytes + k_param_bytes) + n * (v_words_bytes + v_param_bytes)
-        return total
+            lengths = [entry.high_indices.numel()] * entry.heads
+        if bits is None:
+            head_bits = entry.head_bit_widths()
+        elif isinstance(bits, int):
+            if bits == 0:
+                return 0
+            head_bits = (bits,) * len(lengths)
+        else:
+            head_bits = bits
+        return sum(
+            _head_kv_bytes_for_bits(n, dim, b, itemsize, group_size)
+            for n, b in zip(lengths, head_bits)
+            if n > 0 and b > 0
+        )
 
     def _frame_lowering_bytes(self, frame, from_bits):
         st = self._rate_stats.setdefault(frame.frame_id, _FrameRateStats())
         cached = st.lower_summary
         if cached is not None and cached[0] == from_bits and cached[1] == self.group_size:
             return cached[2], cached[3], cached[4]
-        to_bits = from_bits // 2
         actual_saved = 0
         logical_saved = 0
         elements = 0
         for entry in frame.layers:
             if entry.bits != from_bits or not entry.high_indices.numel():
                 continue
-            actual_saved += (self._layer_kv_bytes(entry, from_bits, self.group_size)
-                             - self._layer_kv_bytes(entry, to_bits, self.group_size))
             dim = entry.representative.shape[-1]
-            tokens = (entry.high_indices.numel() if entry.high_offsets is not None
-                      else entry.high_indices.numel() * entry.heads)
-            elements += 2 * tokens * dim
-            logical_saved += tokens * dim * (from_bits - to_bits) // 4
+            itemsize = entry.dtype.itemsize
+            hb = entry.head_bit_widths()
+            if entry.high_offsets is not None:
+                lengths = [b - a for a, b in zip(entry.high_offsets, entry.high_offsets[1:])]
+            else:
+                lengths = [entry.high_indices.numel()] * entry.heads
+            for n, b in zip(lengths, hb):
+                if n <= 0 or b <= 2:
+                    continue
+                nb = b // 2
+                actual_saved += (
+                    _head_kv_bytes_for_bits(n, dim, b, itemsize, self.group_size)
+                    - _head_kv_bytes_for_bits(n, dim, nb, itemsize, self.group_size)
+                )
+                elements += 2 * n * dim
+                logical_saved += n * dim * (b - nb) // 4
         eff_bytes = max(actual_saved, logical_saved, 1)
         eff_elements = max(elements, 1)
         st.lower_summary = (from_bits, self.group_size, actual_saved, eff_bytes, eff_elements)
@@ -2932,13 +3125,18 @@ class StreamingKVCache:
         elements = 0
         for entry in frame.layers:
             dim = entry.representative.shape[-1]
-            actual += self._layer_kv_bytes(entry, entry.bits, self.group_size)
+            hb = entry.head_bit_widths()
+            actual += self._layer_kv_bytes(entry, hb, self.group_size)
             actual += entry.high_indices.numel() * entry.high_indices.element_size()
             actual += entry.heads * dim * entry.dtype.itemsize + 1024
-            tokens = (entry.high_indices.numel() if entry.high_offsets is not None
-                      else entry.high_indices.numel() * entry.heads)
-            elements += 2 * tokens * dim
-            logical += tokens * dim * max(entry.bits, 2) // 4
+            if entry.high_offsets is not None:
+                lengths = [b - a for a, b in zip(entry.high_offsets, entry.high_offsets[1:])]
+            else:
+                lengths = [entry.high_indices.numel()] * entry.heads
+            for n, b in zip(lengths, hb):
+                if n > 0:
+                    elements += 2 * n * dim
+                    logical += n * dim * max(b, 2) // 4
         return actual, max(actual, logical, 1), max(elements, 1)
 
     @staticmethod
@@ -2958,6 +3156,8 @@ class StreamingKVCache:
         qa_prob = 0.0 if st is None else st.qa_prob
         if hits_override is not None:
             evict_hits = float(hits_override)
+        elif not self.offload_enabled:
+            evict_hits = 0.0 if st is None else st.hit_score
         elif st is not None and st.frame_evict_summary is not None:
             evict_hits = st.frame_evict_summary[1]
         else:
@@ -3045,16 +3245,20 @@ class StreamingKVCache:
                 self._head_evict_summary(frame, st)
             )
             if min_hits is not None:
-                imp = self._frame_importance(frame, hits_override=min_hits)
+                imp = self._frame_importance(frame)
                 rank_cost = (rank_elements * imp * delta_err) / rank_bytes
                 evict_cost = (full_elements * imp * delta_err) / full_bytes if is_full_frame else rank_cost
-                return (0, (min_hits, rank_cost, frame.frame_id), gen, evict_cost,
+                return (0, (rank_cost, frame.frame_id), gen, evict_cost,
                         ('head', frame.frame_id, min_hits))
         _, evict_score, eff_bytes, elements = self._frame_evict_summary(frame, st)
-        imp = self._frame_importance(frame, hits_override=evict_score)
+        if self.offload_enabled:
+            imp = self._frame_importance(frame, hits_override=evict_score)
+            cost = (elements * imp * delta_err) / eff_bytes
+            return (1, (evict_score, frame.frame_id), gen, cost, ('frame', frame.frame_id, None))
+        # Soft LFU: decayed selective hit_score and qa_prob weight importance/cost directly.
+        imp = self._frame_importance(frame)
         cost = (elements * imp * delta_err) / eff_bytes
-        rank = (evict_score, frame.frame_id) if self.offload_enabled else (evict_score, cost, frame.frame_id)
-        return (1, rank, gen, cost, ('frame', frame.frame_id, None))
+        return (1, (cost, frame.frame_id), gen, cost, ('frame', frame.frame_id, None))
 
     def _apply_lowering_batch(self, batch_actions):
         from .batch_quantization import supported, lower
@@ -3207,35 +3411,100 @@ class StreamingKVCache:
             if frame is None:
                 continue
             st = self._rate_stats.setdefault(fid, _FrameRateStats())
-            if st.r8_ready and st.r8_exact:
+            if st.r8_ready and st.r8_group_size == self.group_size and st.r8_exact:
                 continue
-            has_packed = False
-            if st.r8_ready:
-                has_packed = any(
-                    isinstance(e.high_k, (PackedKV, CompactPackedKV)) and e.high_indices.numel()
+            if st.r8_ready and st.r8_group_size == self.group_size:
+                has_unpacked = any(
+                    e.high_indices.numel() and (
+                        not isinstance(e.high_k, (PackedKV, CompactPackedKV))
+                        or (isinstance(e.high_k, CompactPackedKV) and e.high_k.unpacked is not None)
+                    )
                     for e in frame.layers
                 )
-                if not has_packed:
+                if not has_unpacked:
                     continue
             exact = True
             layer_count = 0
             for e in frame.layers:
                 if not e.high_indices.numel():
                     continue
-                layer_count += 1
-                if isinstance(e.high_k, (PackedKV, CompactPackedKV)):
+                if isinstance(e.high_k, CompactPackedKV):
+                    hk, hv = e.high_k, e.high_v
+                    offs = e.high_offsets
+                    needs_tail_weight = (
+                        (hk.dim > hk.group_size and hk.dim % hk.group_size != 0)
+                        or (offs is not None and any(
+                            (offs[h + 1] - offs[h]) > hk.group_size and (offs[h + 1] - offs[h]) % hk.group_size != 0
+                            for h in range(e.heads)
+                        ))
+                    )
+                    if hk.unpacked is None and not hk.head_bits and not needs_tail_weight:
+                        if hk.scale.numel() > 0 and hv.scale.numel() > 0:
+                            exact = False
+                            ks = hk.scale if hk.scale.dtype == torch.float32 else hk.scale.float()
+                            ko = hk.offset if hk.offset.dtype == torch.float32 else hk.offset.float()
+                            vs = hv.scale if hv.scale.dtype == torch.float32 else hv.scale.float()
+                            vo = hv.offset if hv.offset.dtype == torch.float32 else hv.offset.float()
+                            packed_groups.setdefault(e.bits, []).append((fid, ks, ko, vs, vo, ks.numel(), vs.numel()))
+                            layer_count += 1
+                    else:
+                        hb = hk.effective_head_bits()
+                        for h, b in enumerate(hb):
+                            if b <= 0 or (offs is not None and offs[h + 1] <= offs[h]):
+                                continue
+                            if b == 16 and hk.unpacked is not None:
+                                u0, u1 = hk.unpacked_offsets[h], hk.unpacked_offsets[h + 1]
+                                if u1 > u0:
+                                    unpacked_entries.append((fid, hk.unpacked[u0:u1], hv.unpacked[u0:u1], True))
+                                    layer_count += 1
+                            else:
+                                kp0, kp1 = hk.parameter_offsets[h], hk.parameter_offsets[h + 1]
+                                vp0, vp1 = hv.parameter_offsets[h], hv.parameter_offsets[h + 1]
+                                if kp1 > kp0 and vp1 > vp0:
+                                    exact = False
+                                    ks = hk.scale[kp0:kp1]
+                                    ko = hk.offset[kp0:kp1]
+                                    vs = hv.scale[vp0:vp1]
+                                    vo = hv.offset[vp0:vp1]
+                                    if ks.dtype != torch.float32:
+                                        ks = ks.float()
+                                    if ko.dtype != torch.float32:
+                                        ko = ko.float()
+                                    if vs.dtype != torch.float32:
+                                        vs = vs.float()
+                                    if vo.dtype != torch.float32:
+                                        vo = vo.float()
+                                    n_tok = offs[h + 1] - offs[h]
+                                    ks, ko, nk_denom = _weight_packed_params(ks, ko, n_tok, hk.group_size)
+                                    vs, vo, nv_denom = _weight_packed_params(vs, vo, hk.dim, hv.group_size)
+                                    packed_groups.setdefault(b, []).append((fid, ks, ko, vs, vo, nk_denom, nv_denom))
+                                    layer_count += 1
+                elif isinstance(e.high_k, PackedKV):
+                    exact = False
                     ks = e.high_k.scale if e.high_k.scale.dtype == torch.float32 else e.high_k.scale.float()
                     ko = e.high_k.offset if e.high_k.offset.dtype == torch.float32 else e.high_k.offset.float()
                     vs = e.high_v.scale if e.high_v.scale.dtype == torch.float32 else e.high_v.scale.float()
                     vo = e.high_v.offset if e.high_v.offset.dtype == torch.float32 else e.high_v.offset.float()
-                    packed_groups.setdefault(e.bits, []).append((fid, ks, ko, vs, vo, ks.numel(), vs.numel()))
+                    ks, ko, nk_denom = _weight_packed_params(ks, ko, e.high_k.shape[1], e.high_k.group_size)
+                    vs, vo, nv_denom = _weight_packed_params(vs, vo, e.high_v.shape[2], e.high_v.group_size)
+                    packed_groups.setdefault(e.bits, []).append((fid, ks, ko, vs, vo, nk_denom, nv_denom))
+                    layer_count += 1
                 else:
-                    exact = False
-                    unpacked_entries.append((fid, e.high_k, e.high_v, e.high_offsets is not None))
+                    if e.high_offsets is not None:
+                        offs = e.high_offsets
+                        for h in range(e.heads):
+                            a, b = offs[h], offs[h + 1]
+                            if b > a:
+                                unpacked_entries.append((fid, e.high_k[a:b], e.high_v[a:b], True))
+                                layer_count += 1
+                    else:
+                        unpacked_entries.append((fid, e.high_k, e.high_v, False))
+                        layer_count += 1
             if layer_count == 0:
                 st.r8 = _DEFAULT_R8
                 st.r8_ready = True
                 st.r8_exact = True
+                st.r8_group_size = self.group_size
             else:
                 r8_exact_flags[fid] = exact
 
@@ -3260,7 +3529,7 @@ class StreamingKVCache:
             packed_groups[bits] = m
 
         # Unpacked 16-bit layers: avoid full-tensor FP32 copies; batch span norms via _foreach_norm.
-        unpacked_meta: list[tuple[int, int, int, int, int, int]] = []
+        unpacked_meta: list[tuple[int, int, int, int]] = []
         if unpacked_entries:
             k_spans = []
             v_spans = []
@@ -3269,14 +3538,9 @@ class StreamingKVCache:
             for fid, hk, hv, is_compact in unpacked_entries:
                 hk_norms.append(hk.norm(dtype=torch.float32))
                 hv_norms.append(hv.norm(dtype=torch.float32))
-                if is_compact:
-                    k_span = (hk.amax(dim=0).float() - hk.amin(dim=0).float()).clamp(min=1e-5)
-                    v_span = (hv.amax(dim=-1).float() - hv.amin(dim=-1).float()).clamp(min=1e-5)
-                else:
-                    k_span = (hk.amax(dim=1).float() - hk.amin(dim=1).float()).clamp(min=1e-5)
-                    v_span = (hv.amax(dim=2).float() - hv.amin(dim=2).float()).clamp(min=1e-5)
-                k_spans.append((k_span / 65535.0).clamp(max=1e5))
-                v_spans.append((v_span / 65535.0).clamp(max=1e5))
+                ks, vs = _unpacked_grouped_spans(hk, hv, self.group_size, is_compact=is_compact, sqrt_weight=True)
+                k_spans.append(ks)
+                v_spans.append(vs)
             span_norms = torch._foreach_norm(k_spans + v_spans)
             u = len(unpacked_entries)
             base_u = len(scalars)
@@ -3288,8 +3552,6 @@ class StreamingKVCache:
                     fid,
                     hk.numel(),
                     hv.numel(),
-                    k_spans[idx].numel(),
-                    v_spans[idx].numel(),
                     base_u + idx,
                 ))
 
@@ -3312,7 +3574,7 @@ class StreamingKVCache:
                 if 0.85 <= rel <= 1.15:
                     rel = 1.0
                 st.rel_novelty = min(4.0, max(0.25, rel))
-                self._novelty_ema = 0.8 * self._novelty_ema + 0.2 * val
+                self._novelty_ema = (1.0 - self.ema_alpha) * self._novelty_ema + self.ema_alpha * val
             st.novelty_ready = True
 
         sqrt12 = math.sqrt(12.0)
@@ -3337,13 +3599,13 @@ class StreamingKVCache:
                 r8_accum.setdefault(fid, []).append(r8_l)
 
         u = len(unpacked_meta)
-        for fid, nk, nv, nks, nvs, idx in unpacked_meta:
+        for fid, nk, nv, idx in unpacked_meta:
             hk_n = float(values[idx])
             hv_n = float(values[idx + u])
             ks_n = float(values[idx + 2 * u])
             vs_n = float(values[idx + 3 * u])
             rms = math.sqrt(0.5 * ((hk_n * hk_n) / max(nk, 1) + (hv_n * hv_n) / max(nv, 1)))
-            d8 = 257.0 * math.sqrt(0.5 * ((ks_n * ks_n) / max(nks, 1) + (vs_n * vs_n) / max(nvs, 1)))
+            d8 = 257.0 * math.sqrt(0.5 * ((ks_n * ks_n) / max(nk, 1) + (vs_n * vs_n) / max(nv, 1)))
             r8_l = _DEFAULT_R8 if (rms < 1e-6 and d8 <= 1e-7) else d8 / (sqrt12 * max(rms, 1e-12))
             r8_accum.setdefault(fid, []).append(r8_l)
 
@@ -3355,10 +3617,15 @@ class StreamingKVCache:
             st.r8 = min(10.0, max(1e-6, mean_val)) if math.isfinite(mean_val) else _DEFAULT_R8
             st.r8_ready = True
             st.r8_exact = r8_exact_flags.get(fid, False)
+            st.r8_group_size = self.group_size
 
     def _record_snapshot_probabilities(self, question_id, layer, frame_ids, mean_probs):
         if question_id in self.snapshots:
             self._pending_qa_probs.setdefault(question_id, {})[layer] = (frame_ids, mean_probs)
+
+    def _record_snapshot_selective(self, question_id, layer, selective_heads):
+        if question_id in self.snapshots:
+            self._pending_selective.setdefault(question_id, {})[layer] = selective_heads
 
     def _commit_qa_probabilities(self, pending_probs):
         grouped: dict[tuple[int, ...], list[torch.Tensor]] = {}
@@ -3414,6 +3681,8 @@ class StreamingKVCache:
 
     def release_snapshot(self, question_id):
         self.snapshots.pop(question_id, None)
+        self._pending_qa_probs.pop(question_id, None)
+        self._pending_selective.pop(question_id, None)
 
     @staticmethod
     def _mutable_head_hits(frame):
@@ -3424,15 +3693,35 @@ class StreamingKVCache:
     def record_activation(self, question_id, frame_ids, *, head_activations=None):
         if question_id <= self.last_activation_id:
             self._pending_qa_probs.pop(question_id, None)
+            self._pending_selective.pop(question_id, None)
             return
         if question_id > self.last_snapshot_id:
             raise ValueError('Activation for an unknown question')
         pending_probs = self._pending_qa_probs.pop(question_id, None)
+        pending_selective = self._pending_selective.pop(question_id, None)
+        table = self._head_table
+        # Exponentially decay prior QA signals (qa_prob & selective hit_score) per question
+        # so stale early local-QA hits fade smoothly instead of pinning memory indefinitely.
+        decay = self.qa_decay
+        if decay < 1.0:
+            if table is not None and table.cap > 0:
+                table.qa_prob.mul_(decay)
+                table.hits.mul_(decay)
+            for st in self._rate_stats.values():
+                if st.qa_prob > 0.0:
+                    st.qa_prob *= decay
+                if st.hit_score > 0.0:
+                    st.hit_score *= decay
+                st.head_evict_summary = None
+                st.frame_evict_summary = None
         if pending_probs:
             self._commit_qa_probabilities(pending_probs)
-        table = self._head_table
         if head_activations is None:
-            hit_rows = []
+            is_selective = (
+                pending_selective is None
+                or any(any(row) for row in pending_selective.values())
+            )
+            hit_r, hit_l, hit_h = [], [], []
             self._internal_budget_update = True
             try:
                 for frame_id in set(frame_ids):
@@ -3444,15 +3733,27 @@ class StreamingKVCache:
                             if frame.head_hits is not None else None
                         )
                         mapping[frame_id] = replace(frame, hits=frame.hits + 1, head_hits=updated_heads)
-                        if table is not None and mapping is self.frames:
-                            r = table.fid_to_row.get(frame_id)
-                            if r is not None and frame_id not in table.meta_dirty:
-                                hit_rows.append(r)
+                        if is_selective and mapping is self.frames:
+                            st = self._rate_stats.setdefault(frame_id, _FrameRateStats())
+                            st.hit_score += 1.0
+                            st.head_evict_summary = None
+                            st.frame_evict_summary = None
+                            if table is not None:
+                                r = table.ensure_row(frame_id)
+                                for l_idx, entry in enumerate(frame.layers):
+                                    counts = entry.head_token_counts()
+                                    for h_idx, n in enumerate(counts):
+                                        if n > 0:
+                                            hit_r.append(r)
+                                            hit_l.append(l_idx)
+                                            hit_h.append(h_idx)
             finally:
                 self._internal_budget_update = False
-            if table is not None and hit_rows:
-                rows_t = torch.tensor(hit_rows, dtype=torch.long, device=table.device)
-                table.hits[rows_t] += (table.bits[rows_t] > 0).float()
+            if table is not None and hit_r:
+                idx_r = torch.tensor(hit_r, dtype=torch.long, device=table.device)
+                idx_l = torch.tensor(hit_l, dtype=torch.long, device=table.device)
+                idx_h = torch.tensor(hit_h, dtype=torch.long, device=table.device)
+                table.hits[idx_r, idx_l, idx_h] += 1.0
         else:
             # Record only genuine historical (layer, head) retrievals; exclude protected recent frames.
             per_frame = {}
@@ -3476,20 +3777,50 @@ class StreamingKVCache:
                         hits=frame.hits + 1,
                         head_hits=tuple(tuple(row) for row in counts),
                     )
-                    if table is not None and mapping is self.frames:
-                        r = table.fid_to_row.get(frame_id)
-                        if r is not None and frame_id not in table.meta_dirty:
-                            for layer, head in pairs:
-                                hit_r.append(r)
-                                hit_l.append(layer)
-                                hit_h.append(head)
+                    if mapping is self.frames:
+                        sel_pairs = [
+                            (layer, head) for layer, head in pairs
+                            if (pending_selective is None or layer not in pending_selective
+                                or pending_selective[layer][head])
+                            and frame.layers[layer].head_token_counts()[head] > 0
+                        ]
+                        if sel_pairs:
+                            st = self._rate_stats.setdefault(frame_id, _FrameRateStats())
+                            st.hit_score += 1.0
+                            st.head_evict_summary = None
+                            st.frame_evict_summary = None
+                            if table is not None:
+                                r = table.ensure_row(frame_id)
+                                for layer, head in sel_pairs:
+                                    hit_r.append(r)
+                                    hit_l.append(layer)
+                                    hit_h.append(head)
+                # Also count non-historical retrieved frames (e.g. protected recent frames) in
+                # Frame.hits while keeping their per-head counters untouched.
+                for frame_id in set(frame_ids):
+                    if frame_id in per_frame:
+                        continue
+                    mapping = self.frames if frame_id in self.frames else self.offloaded_frames
+                    if frame_id not in mapping:
+                        continue
+                    frame = mapping[frame_id]
+                    head_hits = (
+                        frame.head_hits
+                        if frame.head_hits is not None
+                        else tuple((frame.hits,) * layer.heads for layer in frame.layers)
+                    )
+                    mapping[frame_id] = replace(
+                        frame,
+                        hits=frame.hits + 1,
+                        head_hits=head_hits,
+                    )
             finally:
                 self._internal_budget_update = False
             if table is not None and hit_r:
                 idx_r = torch.tensor(hit_r, dtype=torch.long, device=table.device)
                 idx_l = torch.tensor(hit_l, dtype=torch.long, device=table.device)
                 idx_h = torch.tensor(hit_h, dtype=torch.long, device=table.device)
-                table.hits[idx_r, idx_l, idx_h] += (table.bits[idx_r, idx_l, idx_h] > 0).float()
+                table.hits[idx_r, idx_l, idx_h] += 1.0
         self.last_activation_id = question_id
 
     def frame_states(self, segment_ids=None):
@@ -3554,7 +3885,8 @@ class StreamingKVCache:
                     offloaded_bytes=self._offload_ledger.total if self.offload_enabled else 0,
                     offloaded_tensor_bytes=self._offload_ledger.tensor_bytes,
                     open_frames=len(self._open_ids),
-                    bits=dict(self._bits), counts=dict(self.counts), last_event=dict(self.last_event))
+                    bits=dict(self._bits), head_bits=dict(self._head_bits),
+                    counts=dict(self.counts), last_event=dict(self.last_event))
 
     def audit_accounting(self):
         """Slow independent verification for tests/debugging, never budget checks."""

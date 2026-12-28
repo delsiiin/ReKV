@@ -55,6 +55,9 @@ class EncodeLayer:
     # Absolute position for full-prefix video encoding. None retains the
     # sliding-window path used by compatibility callers.
     next_position: int | None = None
+    # Canonical storage position when the encoding view has rolled over inside
+    # max_position_embeddings while persistent cache keeps monotonic rope_start.
+    store_position: int | None = None
     # Explicit [3, length] 3D M-RoPE positions for Qwen2.5-VL video encoding.
     positions: torch.Tensor | None = None
 
@@ -67,11 +70,11 @@ class RetrieveLayer:
     hits: set
     profiler: object = None
     observe_headwise: bool = False
-    adaptive_retrieval: bool = False
     rotary_tables: dict | None = None
     max_position_embeddings: int | None = None
     qa_reserved_tokens: int = 0
     head_activations: dict | None = None
+    budget_tokens: int | None = None
 
 
 def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=False, **kwargs):
@@ -99,12 +102,21 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                 q = rotate_at_3d(q, context.positions, position_bias)
                 k = rotate_at_3d(k, context.positions, position_bias)
                 context.position_start = int(context.positions[0, 0].item())
+                context.captured = (k[0].detach().clone(), v[0].detach().clone())
             else:
+                raw_k = k
                 positions = torch.arange(context.next_position, context.next_position + length, device=q.device)
                 q = rotate_at(q, positions, position_bias)
-                k = rotate_at(k, positions, position_bias)
-                context.position_start = context.next_position
-            context.captured = (k[0].detach().clone(), v[0].detach().clone())
+                k = rotate_at(raw_k, positions, position_bias)
+                store_pos = context.store_position
+                if store_pos is not None and store_pos != context.next_position:
+                    store_positions = torch.arange(store_pos, store_pos + length, device=q.device)
+                    stored_k = rotate_at(raw_k, store_positions, position_bias)
+                    context.position_start = store_pos
+                    context.captured = (stored_k[0].detach().clone(), v[0].detach().clone())
+                else:
+                    context.position_start = context.next_position
+                    context.captured = (k[0].detach().clone(), v[0].detach().clone())
             attn_type = Attn if dim_head in (16, 32, 64, 128) else get_multi_stage_dot_production_attention(False)[0]
 
             def attend(hq, hk, hv, past):
@@ -136,7 +148,7 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
         # CUDA inference; retain the dense/packed/sliding compatibility paths.
         is_mrope = mrope_section_of(position_bias) is not None
         headwise_past = past_key_value if isinstance(past_key_value, (HeadwiseRotaryCache, RaggedKVCache)) else None
-        if retrieving and (is_mrope or past_key_value.adaptive_retrieval or past_key_value.observe_headwise or any(
+        if retrieving and (is_mrope or past_key_value.budget_tokens is not None or past_key_value.observe_headwise or any(
                 f.layers[past_key_value.layer].high_offsets is not None for f in past_key_value.snapshot.frames)):
             use_packed = (packed_attention and q.is_cuda and batch == 1
                           and q.dtype in (torch.float16, torch.bfloat16, torch.float32)
@@ -149,12 +161,12 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                 position_bias=position_bias, packed=use_packed, headwise=True,
                 batched=not use_packed and ragged_supported(q)
                         and 0 < position_bias.inv_freq.numel()*2 <= dim_head,
-                adaptive_retrieval=past_key_value.adaptive_retrieval,
                 max_position_embeddings=past_key_value.max_position_embeddings,
                 qa_reserved_tokens=past_key_value.qa_reserved_tokens,
                 head_activations=past_key_value.head_activations,
+                **({'budget_tokens': past_key_value.budget_tokens} if past_key_value.budget_tokens is not None else {}),
                 **({'rotary_tables': past_key_value.rotary_tables} if past_key_value.rotary_tables is not None else {}),
-                **({'question_key': k} if past_key_value.adaptive_retrieval or past_key_value.observe_headwise else {}))
+                **({'question_key': k} if past_key_value.budget_tokens is not None or past_key_value.observe_headwise else {}))
             past_key_value.hits.update(ids)
         if isinstance(headwise_past, RaggedKVCache):
             if ragged_supported(q) and headwise_past.max_length + length <= window:
@@ -206,8 +218,8 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                 result = result.transpose(1, 2).reshape(batch, length, num_heads*dim_head)
                 return attention_out(result), packed_past if retrieving else current
             pk, pv, positions = packed_past.materialize()
-            if not retrieving:
-                next_base = None if packed_past.rope_base is None else packed_past.rope_base + packed_past.generated
+            next_base = None if packed_past.rope_base is None else packed_past.rope_base + packed_past.generated
+            if not retrieving or (is_mrope and next_base is not None):
                 past_key_value = RotaryCache(pk, pv, positions, qa_rope_base=next_base)
         retrieved_dense = False
         if retrieving and packed_past is None and position_bias is not None and not is_mrope:
@@ -229,7 +241,8 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
             )
             if qa_base is not None:
                 past_key_value = RotaryCache(pk, pv, positions, qa_rope_base=qa_base)
-        if isinstance(past_key_value, RotaryCache) and past_key_value.qa_rope_base is not None:
+        if (isinstance(past_key_value, RotaryCache) and past_key_value.qa_rope_base is not None
+                and (is_mrope or past_key_value.key.shape[-2] + length <= window)):
             # Preserved/frame-aligned RoPE QA path (3D M-RoPE or 1D RoPE): cached keys
             # already carry their target rotations; QA text tokens rotate at qa_rope_base + arange(length).
             pk, pv = past_key_value

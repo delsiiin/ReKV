@@ -142,6 +142,41 @@ class RaggedTests(unittest.TestCase):
                     expected.append(torch.nn.functional.scaled_dot_product_attention(qr, kr, values[h][None, None], attn_mask=mask))
                 torch.testing.assert_close(result, torch.cat(expected, 1), rtol=.006, atol=.006)
 
+    @torch.inference_mode()
+    def test_retrieve_layer_sizes_ragged_reserve_from_qa_reserved_tokens(self):
+        helper = previous.HeadwiseTests()
+        cache, rope = helper.make_cache(8, 'cuda', torch.float16)
+        snapshot = cache.acquire_snapshot(1)
+        q = torch.randn(1, 4, 3, 16, dtype=torch.float16, device='cuda')
+
+        # Default qa_reserved_tokens=0 keeps the legacy 1024-token tail reserve.
+        default_past, _ = snapshot.retrieve_layer(0, q, 3, position_bias=rope, batched=True)
+        for start, end, length in zip(default_past.host_offsets, default_past.host_offsets[1:], default_past.host_lengths):
+            self.assertEqual(end - start - length, 1024)
+
+        # Small explicit reservation (e.g., MCQA) avoids 1024-token over-allocation.
+        small_past, _ = snapshot.retrieve_layer(0, q, 3, position_bias=rope, batched=True, qa_reserved_tokens=96)
+        for start, end, length in zip(small_past.host_offsets, small_past.host_offsets[1:], small_past.host_lengths):
+            self.assertEqual(end - start - length, 96)
+
+        # Reservation smaller than the probe query still accommodates the probe query.
+        tiny_past, _ = snapshot.retrieve_layer(0, q, 3, position_bias=rope, batched=True, qa_reserved_tokens=1)
+        for start, end, length in zip(tiny_past.host_offsets, tiny_past.host_offsets[1:], tiny_past.host_lengths):
+            self.assertEqual(end - start - length, q.shape[-2])
+
+        # Large explicit reservation (e.g., offline open-ended QA with max_new_tokens=1024)
+        # avoids mid-generation buffer growth when committing > 1024 tokens.
+        large_past, _ = snapshot.retrieve_layer(0, q, 3, position_bias=rope, batched=True, qa_reserved_tokens=1100)
+        for start, end, length in zip(large_past.host_offsets, large_past.host_offsets[1:], large_past.host_lengths):
+            self.assertEqual(end - start - length, 1100)
+        before_ptr = large_past.key.data_ptr()
+        q_prefill = torch.randn(1, 4, 1050, 16, dtype=torch.float16, device='cuda')
+        k_prefill, v_prefill = torch.randn_like(q_prefill[:, :2]), torch.randn_like(q_prefill[:, :2])
+        large_past.attend(q_prefill, k_prefill, v_prefill, rope, commit=True)
+        self.assertEqual(large_past.key.data_ptr(), before_ptr)
+        self.assertEqual(large_past.generated, 1050)
+        cache.release_snapshot(1)
+
 
 if __name__ == '__main__':
     unittest.main()

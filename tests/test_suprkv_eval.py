@@ -111,15 +111,23 @@ class SuPrKVEvalTests(unittest.TestCase):
         self.assertEqual(FakeRuntime.instances[0].events.count(('reset',)), 5)
         self.assertEqual(len((self.directory / '1_0.stats.jsonl').read_text().splitlines()), 5)
 
-    def test_adaptive_retrieval_reaches_worker_and_has_separate_results(self):
+    def test_adaptive_retrieval_removed_and_budget_tokens_reaches_worker(self):
         from video_qa.methods.suprkv import SuPrKVMethod
         method = SuPrKVMethod()
         default = self.launcher_args()
-        adaptive = self.launcher_args('--adaptive-retrieval')
-        self.assertFalse(make_config(self.worker_args(*method.worker_arguments(default))).adaptive_retrieval)
-        self.assertTrue(make_config(self.worker_args(*method.worker_arguments(adaptive))).adaptive_retrieval)
-        self.assertEqual(method.result_dir(adaptive, 'rvs_ego'),
-                         method.result_dir(default, 'rvs_ego') + '/adaptive_retrieval')
+        custom = self.launcher_args('--budget-tokens', '4096', '--retrieve_size', '16', '--qa-budget-tokens', '1024')
+        cfg_default = make_config(self.worker_args(*method.worker_arguments(default)))
+        cfg_custom = make_config(self.worker_args(*method.worker_arguments(custom)))
+        self.assertFalse(hasattr(cfg_default, 'adaptive_retrieval'))
+        self.assertIsNone(cfg_default.qa_budget_tokens)
+        self.assertEqual(cfg_custom.budget_tokens, 4096)
+        self.assertEqual(cfg_custom.topk, 16)
+        self.assertEqual(cfg_custom.qa_budget_tokens, 1024)
+        dataset = run_eval.DATASETS['rvs_ego']
+        self.assertNotIn('qa_budget_', str(method.result_dir(default, dataset)))
+        self.assertIn('qa_budget_1024', str(method.result_dir(custom, dataset)))
+        with self.assertRaises(SystemExit):
+            self.launcher_args('--adaptive-retrieval')
 
     def test_global_limit_before_partition_no_duplicates(self):
         for index in range(2):
@@ -291,7 +299,7 @@ class SuPrKVEvalTests(unittest.TestCase):
         args = self.launcher_args('--max_samples', '2', '--num_chunks', '8',
                                   '--budget-tokens', '8192', '--packed-attention', '--sample_fps', '0.5',
                                   '--model-path', '/custom/model', '--recent-frames', '3',
-                                  '--group-size', '64', '--ema-alpha', '0.3',
+                                  '--group-size', '64', '--ema-alpha', '0.3', '--qa-decay', '0.75',
                                   '--min-segment-frames', '2', '--max-segment-frames', '16',
                                   '--scoring-strategy', 'frame_mean_query',
                                   '--compression-granularity', 'head',
@@ -455,6 +463,43 @@ class SuPrKVEvalTests(unittest.TestCase):
                                              '--max_new_tokens', '128'))
         self.assertEqual(config.model_path, '/custom/model')
         self.assertEqual(config.max_new_tokens, 128)
+
+    def test_ablation_hyperparameters_isolate_result_dir_while_preserving_defaults(self):
+        from video_qa.methods.suprkv import SuPrKVMethod
+        method = SuPrKVMethod()
+        default_dir = method.result_dir(self.launcher_args(), 'rvs_ego')
+        explicit_defaults = self.launcher_args(
+            '--recent-frames', '2', '--group-size', '128', '--ema-alpha', '0.2', '--qa-decay', '0.9',
+        )
+        self.assertEqual(method.result_dir(explicit_defaults, 'rvs_ego'), default_dir)
+        ablation_cases = [
+            (('--recent-frames', '4'), '/recent_4'),
+            (('--group-size', '64'), '/group_64'),
+            (('--ema-alpha', '0.5'), '/ema_0.5'),
+            (('--qa-decay', '0.75'), '/qa_decay_0.75'),
+            (('--packed-attention',), '/packed_attention'),
+        ]
+        seen = {default_dir}
+        for flags, suffix in ablation_cases:
+            path = method.result_dir(self.launcher_args(*flags), 'rvs_ego')
+            self.assertEqual(path, default_dir + suffix)
+            self.assertNotIn(path, seen)
+            seen.add(path)
+        self.assertEqual(make_config(self.worker_args('--qa-decay', '0.75')).qa_decay, 0.75)
+        self.assertEqual(make_config(self.worker_args('--qa_decay', '0.75')).qa_decay, 0.75)
+        for bad in ('0', '-0.1', '1.1'):
+            with self.assertRaisesRegex(ValueError, 'qa_decay'):
+                method.validate(self.launcher_args('--qa-decay', bad))
+        combined = method.result_dir(
+            self.launcher_args('--compression-granularity', 'head', '--recent-frames', '4',
+                               '--group-size', '64', '--ema-alpha', '0.3', '--qa-decay', '0.5',
+                               '--packed-attention',
+                               '--scoring-strategy', 'frame_mean_query', '--scoring-scope', 'frame'),
+            'rvs_ego',
+        )
+        self.assertTrue(combined.endswith(
+            '/compression_head/recent_4/group_64/ema_0.3/qa_decay_0.5/packed_attention/scoring_frame_mean_query/per_frame/batch_1'
+        ))
 
 
 if __name__ == '__main__':

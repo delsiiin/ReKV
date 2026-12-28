@@ -175,13 +175,20 @@ class PostRoPETests(unittest.TestCase):
                 cache.close_segment(None if mode == 'missing_summary' else [torch.ones(1, 3, 8)])
             self.assertIsNone(transient())
             self.assertFalse(cache._score_keys)
-            torch.testing.assert_close(cache.frames[0].layers[0].high_k, post)
+            entry = cache.frames[0].layers[0]
+            if mode == 'uncompressed':
+                torch.testing.assert_close(entry.high_k, post)
+            else:
+                self.assertEqual(entry.high_offsets, (0, 4, 8))
+                self.assertEqual(entry.low_offsets, (0, 0, 0))
+                torch.testing.assert_close(entry.materialize()[0], post)
             cache.audit_accounting()
         cache, _, _, _ = self.make_partitioned()
         cache._score_keys.clear()
         cache.close_segment([torch.ones(2, 4, 8)])
         self.assertIn('Missing pre-RoPE', cache.frames[0].score_error)
-        self.assertEqual(cache.frames[0].layers[0].high_indices.numel(), 4)
+        self.assertEqual(cache.frames[0].layers[0].high_offsets, (0, 4, 8))
+        self.assertEqual(cache.frames[0].layers[0].head_token_counts(), (4, 4))
 
     def test_partial_rope_and_negative_position_deltas(self):
         rope = RotaryEmbeddingESM(4, distance_scale=2)
@@ -298,6 +305,212 @@ class PostRoPETests(unittest.TestCase):
                 self.assertFalse(engine.cache._score_keys)
             finally:
                 hook.remove()
+
+    @torch.inference_mode()
+    def test_encoding_1d_rope_rollover_keeps_encoding_in_window_and_storage_monotonic(self):
+        from model.suprkv.encoding import EncodingPrefix
+
+        def exact_causal_attention(q, k, v):
+            nq, nk = q.shape[-2], k.shape[-2]
+            past = nk - nq
+            k_rep = k.repeat_interleave(q.shape[1] // k.shape[1], 1)
+            v_rep = v.repeat_interleave(q.shape[1] // v.shape[1], 1)
+            scores = (q.float() @ k_rep.float().transpose(-1, -2)) / (q.shape[-1] ** 0.5)
+            mask = torch.arange(nk, device=q.device)[None, :] <= (past + torch.arange(nq, device=q.device))[:, None]
+            scores = scores.masked_fill(~mask[None, None], float('-inf'))
+            return (scores.softmax(-1) @ v_rep.float()).to(q.dtype)
+
+        for device in (('cpu', 'cuda') if torch.cuda.is_available() else ('cpu',)):
+            dtype = torch.float32 if device == 'cpu' else torch.float16
+            rope = RotaryEmbeddingESM(16, base=10000, distance_scale=.7).to(device)
+            sink_raw = torch.randn(2, 2, 16, device=device, dtype=dtype)
+            sink_k = reference_rotate(sink_raw, torch.arange(2, device=device), rope)
+            sink_v = torch.randn_like(sink_k)
+            # Small max_position_embeddings=32 with frame_tokens=4:
+            # frames 0..6 fit naturally (2 + 7*4 = 30 <= 32); frame 7 (2 + 8*4 = 34 > 32) triggers rollover.
+            max_pos = 32
+            frame_tokens = 4
+            cache = StreamingKVCache(
+                [(sink_k, sink_v)], budget_tokens=100000, frame_tokens=frame_tokens,
+                recent_frames=2, group_size=8, dtype=dtype,
+                compression_granularity='head', scoring_scope='frame', position_bias=rope,
+            )
+            prefix = EncodingPrefix()
+            raw_frames = {}
+            tol = 1e-4 if dtype == torch.float32 else 5e-3
+
+            # Append 12 frames (frames 0..11): crosses rollover (Tier 2 surviving-token compaction & cap)
+            # while evicting frame 0 early and compressing older frames mid-epoch.
+            for fid in range(12):
+                contexts = prefix.contexts(
+                    cache, capture_scores=True, capture_frame_query=True,
+                    max_position_embeddings=max_pos, position_bias=rope,
+                )
+                ctx = contexts[0]
+                expected_natural = 2 + fid * frame_tokens
+                self.assertLessEqual(ctx.next_position + frame_tokens, max_pos)
+                if fid <= 6:
+                    self.assertEqual(ctx.next_position, expected_natural)
+                    self.assertIsNone(ctx.store_position)
+                else:
+                    self.assertEqual(ctx.store_position, expected_natural)
+
+                q = torch.randn(1, 4, frame_tokens, 16, device=device, dtype=dtype)
+                k = torch.randn(1, 2, frame_tokens, 16, device=device, dtype=dtype)
+                v = torch.randn(1, 2, frame_tokens, 16, device=device, dtype=dtype)
+                flatten = lambda x: x.transpose(1, 2).flatten(-2)
+                fn = streaming_attention_forward(100, 2, fattn=device == 'cuda' and dtype != torch.float32)
+                actual, _ = fn(
+                    SimpleNamespace(), flatten(q), flatten(k), rope, True, ctx,
+                    lambda _: flatten(q), lambda _: flatten(k), lambda _: flatten(v), lambda x: x,
+                    16, 4, 2,
+                )
+                actual = actual.view(1, frame_tokens, 4, 16).transpose(1, 2)
+
+                # Verify stored captured K/V keeps canonical monotonic natural_pos (zero conflict with QA / drop_low).
+                self.assertEqual(ctx.position_start, expected_natural)
+                expected_stored_k = reference_rotate(
+                    k, torch.arange(expected_natural, expected_natural + frame_tokens, device=device), rope)[0]
+                torch.testing.assert_close(ctx.captured[0], expected_stored_k, rtol=tol, atol=tol)
+                torch.testing.assert_close(ctx.captured[1], v[0], rtol=0, atol=0)
+                torch.testing.assert_close(ctx.score_key, k[0], rtol=0, atol=0)
+
+                # Verify encoding attention output matches independent pre-RoPE oracle using epoch positions.
+                if fid >= 7:
+                    enc_pos = torch.arange(ctx.next_position, ctx.next_position + frame_tokens, device=device)
+                    q_rot = reference_rotate(q, enc_pos, rope)
+                    k_cur_rot = reference_rotate(k, enc_pos, rope)
+                    expected_heads = []
+                    for h in range(2):
+                        k_parts = [sink_k[h:h+1]]
+                        v_parts = [sink_v[h:h+1]]
+                        for prev_fid in sorted(cache.frames):
+                            pf = cache.frames[prev_fid]
+                            spec = prefix._enc_head_spec(pf, 0, h, frame_tokens)
+                            if spec is None:
+                                continue
+                            pk_raw, pv_raw = raw_frames[prev_fid]
+                            _, _, pids = pf.layers[0].materialize_head(h)
+                            if not pids.numel():
+                                continue
+                            kind, val = spec
+                            if kind == 'scalar':
+                                pos_h = pids.long() + pf.rope_start + val
+                            else:
+                                pos_h = torch.arange(val, val + pids.numel(), device=device, dtype=torch.long)
+                            # Every token in the encoding view must sit strictly inside [0, max_pos).
+                            self.assertTrue(bool((pos_h >= 0).all() and (pos_h < ctx.next_position).all()))
+                            k_parts.append(reference_rotate(pk_raw[h:h+1, pids.long()], pos_h, rope))
+                            v_parts.append(pv_raw[h:h+1, pids.long()])
+                        k_all = torch.cat(k_parts + [k_cur_rot[0, h:h+1]], dim=1)[None]
+                        v_all = torch.cat(v_parts + [v[0, h:h+1]], dim=1)[None]
+                        expected_heads.append(exact_causal_attention(q_rot[:, h*2:(h+1)*2], k_all, v_all))
+                    expected_out = torch.cat(expected_heads, dim=1)
+                    torch.testing.assert_close(actual, expected_out, rtol=tol, atol=tol)
+
+                raw_frames[fid] = (k[0].clone(), v[0].clone())
+                cache.append_frame(
+                    float(fid), [ctx.captured], score_keys=[ctx.score_key],
+                    frame_queries=[ctx.frame_query], rope_start=ctx.position_start,
+                )
+                cache.close_segment(None, scoring_strategy='frame_mean_query')
+                # Drop low on non-recent frames to exercise pruned headwise compaction & pre-RoPE un-rotation.
+                if fid >= 2:
+                    old_f = cache.frames[fid - 2]
+                    dropped = old_f.layers[0].drop_low(position_bias=rope, rope_start=old_f.rope_start)
+                    cache.frames[fid - 2] = replace(old_f, layers=(dropped,))
+                    # Verify drop_low un-rotation recovers exact pre-RoPE mean of surviving high keys.
+                    pk_raw, _ = raw_frames[fid - 2]
+                    for h in range(2):
+                        a, b = dropped.high_offsets[h], dropped.high_offsets[h + 1]
+                        if b > a:
+                            hi = dropped.high_indices[a:b].long()
+                            torch.testing.assert_close(
+                                dropped.representative[h], pk_raw[h, hi].float().mean(0).to(dtype),
+                                rtol=tol, atol=tol,
+                            )
+                # Exercise mid-epoch quantization invalidation & re-materialization on an earlier frame.
+                if fid == 8 and 3 in cache.frames:
+                    f3 = cache.frames[3]
+                    cache.frames[3] = replace(f3, layers=(f3.layers[0].shrink(8),))
+                    # Re-check raw_frames[3] against dequantized K on subsequent frames by replacing with dequantized raw.
+                    dk_parts, dv_parts = [], []
+                    for h in range(2):
+                        dk, dv, dids = cache.frames[3].layers[0].materialize_head(h)
+                        unrot = reference_rotate(dk, -(f3.rope_start + dids.long()), rope)
+                        full_k = raw_frames[3][0][h:h+1].clone()
+                        full_v = raw_frames[3][1][h:h+1].clone()
+                        full_k[:, dids.long()] = unrot
+                        full_v[:, dids.long()] = dv
+                        dk_parts.append(full_k)
+                        dv_parts.append(full_v)
+                    raw_frames[3] = (torch.cat(dk_parts, 0), torch.cat(dv_parts, 0))
+                prefix.prune(cache.frames)
+
+            # Verify persistent rope_start remains strictly monotonic across all frames and QA retrieval works cleanly.
+            fids = sorted(cache.frames)
+            rope_starts = [cache.frames[i].rope_start for i in fids]
+            self.assertEqual(rope_starts, [2 + i * frame_tokens for i in fids])
+            snapshot = cache.acquire_snapshot(1)
+            qa_q = torch.randn(1, 4, 2, 16, device=device, dtype=dtype)
+            retrieved, selected_ids = snapshot.retrieve_layer(
+                0, qa_q, topk=4, position_bias=rope, headwise=True,
+                batched=device == 'cuda', max_position_embeddings=max_pos, qa_reserved_tokens=6,
+            )
+            self.assertTrue(selected_ids)
+            if hasattr(retrieved, 'heads'):
+                for head in retrieved.heads:
+                    diffs = head.positions[1:] - head.positions[:-1]
+                    self.assertTrue(bool((diffs > 0).all()))
+            cache.release_snapshot(1)
+            cache.audit_accounting()
+
+            # Also verify Tier-1 frame-slot rollover when resident frames fit with headroom
+            # (e.g., early frames were evicted before natural_pos crosses max_pos).
+            cache_t1 = StreamingKVCache(
+                [(sink_k, sink_v)], budget_tokens=100000, frame_tokens=frame_tokens,
+                recent_frames=2, group_size=8, dtype=dtype,
+                compression_granularity='head', scoring_scope='frame', position_bias=rope,
+            )
+            prefix_t1 = EncodingPrefix()
+            for fid in range(9):
+                if fid == 7:
+                    # Evict oldest frames so only 3 resident frames remain (3*4=12 <= tier1_cap=20).
+                    for evict_fid in range(4):
+                        del cache_t1.frames[evict_fid]
+                    prefix_t1.prune(cache_t1.frames)
+                ctxs = prefix_t1.contexts(
+                    cache_t1, capture_scores=True, capture_frame_query=True,
+                    max_position_embeddings=max_pos, position_bias=rope,
+                )
+                ctx = ctxs[0]
+                self.assertLessEqual(ctx.next_position + frame_tokens, max_pos)
+                if fid == 7:
+                    self.assertEqual(prefix_t1._enc_plan_mode, 'frame')
+                    self.assertEqual(ctx.next_position, 2 + 3 * frame_tokens)
+                    self.assertEqual(ctx.store_position, 2 + 7 * frame_tokens)
+                elif fid == 8:
+                    self.assertEqual(prefix_t1._enc_plan_mode, 'frame')
+                    self.assertEqual(ctx.next_position, 2 + 4 * frame_tokens)
+                    self.assertEqual(ctx.store_position, 2 + 8 * frame_tokens)
+                q = torch.randn(1, 4, frame_tokens, 16, device=device, dtype=dtype)
+                k = torch.randn(1, 2, frame_tokens, 16, device=device, dtype=dtype)
+                v = torch.randn(1, 2, frame_tokens, 16, device=device, dtype=dtype)
+                flatten = lambda x: x.transpose(1, 2).flatten(-2)
+                fn = streaming_attention_forward(100, 2, fattn=device == 'cuda' and dtype != torch.float32)
+                fn(
+                    SimpleNamespace(), flatten(q), flatten(k), rope, True, ctx,
+                    lambda _: flatten(q), lambda _: flatten(k), lambda _: flatten(v), lambda x: x,
+                    16, 4, 2,
+                )
+                self.assertEqual(ctx.position_start, 2 + fid * frame_tokens)
+                cache_t1.append_frame(
+                    float(fid), [ctx.captured], score_keys=[ctx.score_key],
+                    frame_queries=[ctx.frame_query], rope_start=ctx.position_start,
+                )
+                cache_t1.close_segment(None, scoring_strategy='frame_mean_query')
+                prefix_t1.prune(cache_t1.frames)
+            cache_t1.audit_accounting()
 
 
 if __name__ == '__main__':

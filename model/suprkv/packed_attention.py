@@ -21,6 +21,7 @@ class AttentionChunk:
     ranks: torch.Tensor
     cos: torch.Tensor
     sin: torch.Tensor
+    positions: torch.Tensor | None = None
 
     @classmethod
     def create(cls, key, value, ranks, stored_positions, rope):
@@ -29,27 +30,30 @@ class AttentionChunk:
         if not isinstance(key, PackedKV):
             key = rotate_at(key, delta, rope)
             value = value.contiguous()
-        return cls(key, value, ranks.contiguous(), angles.cos().contiguous(), angles.sin().contiguous())
+        ranks_c = ranks.contiguous()
+        return cls(key, value, ranks_c, angles.cos().contiguous(), angles.sin().contiguous(), ranks_c)
 
     @classmethod
-    def create_delta(cls, key, value, ranks, delta, rope):
+    def create_delta(cls, key, value, ranks, delta, rope, *, positions=None):
         half = rope.inv_freq.numel()
+        ranks_c = ranks.contiguous()
+        pos_c = ranks_c if positions is None else positions.contiguous()
         if delta == 0:
             cos = torch.ones((ranks.numel(), half), dtype=torch.float32, device=ranks.device)
             sin = torch.zeros((ranks.numel(), half), dtype=torch.float32, device=ranks.device)
             if not isinstance(key, PackedKV):
                 key = key.contiguous()
                 value = value.contiguous()
-            return cls(key, value, ranks.contiguous(), cos, sin)
+            return cls(key, value, ranks_c, cos, sin, pos_c)
         angles = torch.full((ranks.numel(), 1), float(delta), dtype=torch.float32, device=ranks.device)
         angles = angles * rope.distance_scale * rope.inv_freq.to(ranks.device)
         if not isinstance(key, PackedKV):
             key = rotate_at(key, torch.tensor(delta, dtype=torch.long, device=key.device), rope)
             value = value.contiguous()
-        return cls(key, value, ranks.contiguous(), angles.cos().contiguous(), angles.sin().contiguous())
+        return cls(key, value, ranks_c, angles.cos().contiguous(), angles.sin().contiguous(), pos_c)
 
     @classmethod
-    def create_mrope(cls, key, value, ranks, delta_t, rope):
+    def create_mrope(cls, key, value, ranks, delta_t, rope, *, positions=None):
         cos, sin = temporal_delta_cos_sin(delta_t, ranks.numel(), rope, ranks.device)
         if not isinstance(key, PackedKV):
             if delta_t != 0:
@@ -57,7 +61,9 @@ class AttentionChunk:
             else:
                 key = key.contiguous()
             value = value.contiguous()
-        return cls(key, value, ranks.contiguous(), cos, sin)
+        ranks_c = ranks.contiguous()
+        pos_c = ranks_c if positions is None else positions.contiguous()
+        return cls(key, value, ranks_c, cos, sin, pos_c)
 
 
 @dataclass(frozen=True)
@@ -73,24 +79,28 @@ class PackedRotaryCache:
     def append(self, key, value, rope):
         count = key.shape[-2]
         ranks = torch.arange(self.length, self.length + count, device=key.device)
+        pos_start = self.length if self.rope_base is None else self.rope_base + self.generated
+        positions = torch.arange(pos_start, pos_start + count, device=key.device)
         # New keys already use their logical positions. Dense chunks do not
         # read rotation tables; reuse a buffer instead of launching trig ops.
         dummy = key.new_empty((0, rope.inv_freq.numel()))
-        chunk = AttentionChunk(key[0].contiguous(), value[0].contiguous(), ranks, dummy, dummy)
+        chunk = AttentionChunk(key[0].contiguous(), value[0].contiguous(), ranks, dummy, dummy, positions)
         chunks = self.chunks
         if self.generated:
             tail = chunks[-1]
+            tail_pos = tail.ranks if tail.positions is None else tail.positions
             chunk = AttentionChunk(torch.cat((tail.key, chunk.key), 1),
                                    torch.cat((tail.value, chunk.value), 1),
                                    torch.cat((tail.ranks, ranks)),
-                                   dummy, dummy)
+                                   dummy, dummy,
+                                   torch.cat((tail_pos, positions)))
             chunks = chunks[:-1]
         return PackedRotaryCache((*chunks, chunk), self.length + count, self.dtype,
                                  self.generated + count, self.rope_base)
 
     def materialize(self):
-        """Fallback for window rollover; all returned keys are rotated at ranks."""
-        keys, values, ranks = [], [], []
+        """Fallback for window rollover; returns keys with their actual post-rotation RoPE positions."""
+        keys, values, ranks, positions = [], [], [], []
         for chunk in self.chunks:
             k, v = chunk.key, chunk.value
             if isinstance(k, PackedKV):
@@ -106,11 +116,13 @@ class PackedRotaryCache:
             keys.append(k)
             values.append(v)
             ranks.append(chunk.ranks)
+            positions.append(chunk.ranks if chunk.positions is None else chunk.positions)
         ranks = torch.cat(ranks)
+        positions = torch.cat(positions)
         # Coalesced K groups have masked padding between original frames.
         order = ranks.argsort()[:self.length]
         return (torch.cat(keys, 1)[:, order][None].contiguous(),
-                torch.cat(values, 1)[:, order][None].contiguous(), ranks[order])
+                torch.cat(values, 1)[:, order][None].contiguous(), positions[order])
 
     def attend(self, query, rope):
         from .packed_kernels import attention_chunks
@@ -137,7 +149,7 @@ def coalesce(chunks):
         if len(parts) == 1:
             merged.append(parts[0])
             continue
-        keys, values, ranks, cos, sin = [], [], [], [], []
+        keys, values, ranks, cos, sin, positions = [], [], [], [], [], []
         for part in parts:
             k, v = part.key, part.value
             padding = (-k.shape[1]) % group if bits else 0
@@ -154,6 +166,8 @@ def coalesce(chunks):
             # F.pad's constant is converted through a float; INT64_MAX rounds
             # out of range and can become negative, accidentally unmasking it.
             ranks.append(F.pad(part.ranks, (0, padding), value=torch.iinfo(torch.int32).max) if padding else part.ranks)
+            part_pos = part.ranks if part.positions is None else part.positions
+            positions.append(F.pad(part_pos, (0, padding)) if padding else part_pos)
             cos.append(F.pad(part.cos, (0, 0, 0, padding)) if padding else part.cos)
             sin.append(F.pad(part.sin, (0, 0, 0, padding)) if padding else part.sin)
         if bits:
@@ -167,7 +181,8 @@ def coalesce(chunks):
             key, value = combine(keys, 'channel'), combine(values, 'token')
         else:
             key, value = torch.cat(keys, 1), torch.cat(values, 1)
-        merged.append(AttentionChunk(key, value, torch.cat(ranks), torch.cat(cos), torch.cat(sin)))
+        merged.append(AttentionChunk(key, value, torch.cat(ranks), torch.cat(cos), torch.cat(sin),
+                                     torch.cat(positions)))
     return tuple(merged)
 
 
@@ -206,9 +221,11 @@ def from_frames(sink, frames, layer, rope, dtype, *, head=None, mrope_deltas=Non
             offset += ids.numel()
             if ids.numel():
                 if is_mrope:
-                    chunks.append(AttentionChunk.create_mrope(k, v, rank, delta_t, rope))
+                    pos = torch.full((ids.numel(),), frame.rope_start + delta_t, dtype=torch.long, device=ids.device)
+                    chunks.append(AttentionChunk.create_mrope(k, v, rank, delta_t, rope, positions=pos))
                 elif rope_deltas is not None:
-                    chunks.append(AttentionChunk.create_delta(k, v, rank, delta_1d, rope))
+                    pos = ids.long() + frame.rope_start + delta_1d
+                    chunks.append(AttentionChunk.create_delta(k, v, rank, delta_1d, rope, positions=pos))
                 else:
                     chunks.append(AttentionChunk.create(k, v, rank, ids.long()+frame.rope_start, rope))
         length += indices.numel()

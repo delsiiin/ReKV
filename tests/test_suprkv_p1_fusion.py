@@ -208,7 +208,14 @@ class P1FusionTests(unittest.TestCase):
             cache.close_segment(None, scoring_strategy='frame_mean_query')
             self.assertEqual(cache.counts['scoring_failures'], 1)
             for frame, layers in zip(cache.frames.values(), originals):
-                self.assertIs(frame.layers, layers)
+                for actual, orig in zip(frame.layers, layers):
+                    self.assertEqual(actual.high_offsets, (0, 7, 14))
+                    self.assertEqual(actual.low_offsets, (0, 0, 0))
+                    self.assertEqual(actual.low_indices.numel(), 0)
+                    ak, av, ai = actual.materialize()
+                    torch.testing.assert_close(ak, orig.high_k, rtol=0, atol=0)
+                    torch.testing.assert_close(av, orig.high_v, rtol=0, atol=0)
+                    self.assertEqual(ai.tolist(), list(range(7)))
             self.assertFalse(cache._score_keys)
             self.assertFalse(cache._score_queries)
             cache.audit_accounting()

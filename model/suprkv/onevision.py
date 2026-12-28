@@ -165,7 +165,9 @@ class OneVisionEngine:
                                       dtype=self.dtype, compression_granularity=self.config.get('compression_granularity', 'layer'),
                                       scoring_scope=self.config.get('scoring_scope', 'segment'),
                                       offload_enabled=self.config.get('offload_enabled', False),
-                                      position_bias=getattr(self.decoder, 'position_bias', None))
+                                      position_bias=getattr(self.decoder, 'position_bias', None),
+                                      ema_alpha=self.config.get('ema_alpha', 0.2),
+                                      qa_decay=self.config.get('qa_decay', 0.9))
         self.segmenter = (None if self.framewise_scoring else
                           OnlineSegmenter(self.config['ema_alpha'], self.config['min_segment_frames'],
                                           self.config['max_segment_frames']))
@@ -262,7 +264,9 @@ class OneVisionEngine:
                     summary_feature = None
         contexts = self.encoding_prefix.contexts(self.cache,
             capture_scores=self.compression_enabled,
-            capture_frame_query=self.compression_enabled and self.scoring_strategy == 'frame_mean_query')
+            capture_frame_query=self.compression_enabled and self.scoring_strategy == 'frame_mean_query',
+            max_position_embeddings=getattr(self.decoder.config, 'max_position_embeddings', None),
+            position_bias=getattr(self.decoder, 'position_bias', None))
         self._set_window('encode')
         self.decoder(inputs_embeds=feature, past_key_values=contexts, use_cache=True, return_dict=True)
         self.cache.append_frame(timestamp, [context.captured for context in contexts],
@@ -379,14 +383,31 @@ class OneVisionEngine:
         stats.update(record)
         return stats
 
+    def _qa_budget_tokens(self, snapshot):
+        """Per-KV-head surviving-token budget for QA retrieval, decoupled from storage budget_tokens."""
+        explicit = self.config.get('qa_budget_tokens')
+        if explicit is not None:
+            return int(explicit)
+        topk = self.config.get('topk')
+        if topk is None:
+            return self.config.get('budget_tokens')
+        sink_length = snapshot.sink[0][0].shape[1]
+        if self.frame_tokens is not None:
+            unit_tokens = self.frame_tokens
+        elif snapshot.frames:
+            unit_tokens = max(f.token_count for f in snapshot.frames)
+        else:
+            unit_tokens = 196
+        return sink_length + int(topk) * unit_tokens
+
     @torch.inference_mode()
     @stage('answer_generation')
     def answer(self, snapshot, question, on_retrieved, *, prompt=None, max_new_tokens=None):
         """Complete retrieval and generation before allowing further video encoding."""
         began = time.monotonic()
         limit = self.config['max_new_tokens'] if max_new_tokens is None else max_new_tokens
-        adaptive = self.config.get('adaptive_retrieval', False)
-        rotary_tables = {} if adaptive else None
+        qa_budget = self._qa_budget_tokens(snapshot)
+        rotary_tables = {}
         hits = set()
         head_activations = {}
         ids = self._question_ids(question).to(self.device)
@@ -394,21 +415,17 @@ class OneVisionEngine:
         max_pos = getattr(self.decoder.config, 'max_position_embeddings', None)
         qa_reserved = max(ids.shape[-1], prompt_ids.shape[-1]) + limit
         contexts = [RetrieveLayer(snapshot, layer, self.config['topk'], hits, getattr(self, 'profiler', None),
-                                  adaptive_retrieval=adaptive, rotary_tables=rotary_tables,
+                                  rotary_tables=rotary_tables,
                                   max_position_embeddings=max_pos, qa_reserved_tokens=qa_reserved,
-                                  head_activations=head_activations)
+                                  head_activations=head_activations,
+                                  budget_tokens=qa_budget)
                     for layer in range(len(self.decoder.layers))]
         qa_prefix_tokens = None
-        heads, sink_length, _ = snapshot.sink[0][0].shape
-        if adaptive:
-            recent = len(snapshot.recent_ids)
-            max_frames = min(len(snapshot.frames), recent + heads * (self.config['topk'] - recent))
-            largest = sorted((f.token_count for f in snapshot.frames), reverse=True)[:max_frames]
-            qa_prefix_tokens = sink_length + sum(largest) + max(ids.shape[-1], prompt_ids.shape[-1])
-        elif self.frame_tokens is None:
-            max_frames = min(len(snapshot.frames), self.config['topk'])
-            largest = sorted((f.token_count for f in snapshot.frames), reverse=True)[:max_frames]
-            qa_prefix_tokens = sink_length + sum(largest) + max(ids.shape[-1], prompt_ids.shape[-1]) + 1024
+        if qa_budget is not None:
+            sink_length = snapshot.sink[0][0].shape[1]
+            protected = set(snapshot.recent_ids)
+            recent_tokens = sum(f.token_count for f in snapshot.frames if f.frame_id in protected)
+            qa_prefix_tokens = max(qa_budget, sink_length + recent_tokens) + max(ids.shape[-1], prompt_ids.shape[-1])
         self._set_window('qa', max_new_tokens=limit, qa_prefix_tokens=qa_prefix_tokens)
         with measure(getattr(self, 'profiler', None), 'retrieval'):
             result = self.decoder(input_ids=ids, past_key_values=contexts, use_cache=True, return_dict=True)

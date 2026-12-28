@@ -237,7 +237,15 @@ class ScoringFusionTests(unittest.TestCase):
         cache.close_segment(None, scoring_strategy='frame_mean_query')
         self.assertEqual(cache.counts['scoring_failures'], 1)
         for i, frame in cache.frames.items():
-            self.assertIs(frame.layers, originals[i])
+            for actual, orig in zip(frame.layers, originals[i]):
+                heads, tokens = orig.high_k.shape[:2]
+                self.assertEqual(actual.high_offsets, tuple(h * tokens for h in range(heads + 1)))
+                self.assertEqual(actual.low_offsets, (0,) * (heads + 1))
+                self.assertEqual(actual.low_indices.numel(), 0)
+                ak, av, ai = actual.materialize()
+                torch.testing.assert_close(ak, orig.high_k, rtol=0, atol=0)
+                torch.testing.assert_close(av, orig.high_v, rtol=0, atol=0)
+                self.assertEqual(ai.tolist(), list(range(tokens)))
             self.assertTrue(frame.closed)
             self.assertIn('Nonfinite', frame.score_error)
         self.assertFalse(cache._score_keys)

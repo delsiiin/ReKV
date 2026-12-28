@@ -24,7 +24,7 @@ def _read(P, S, Z, token, channel, N, D: tl.constexpr, BITS, GROUP, WORDS, GROUP
 
 
 @triton.jit
-def _restore(DESC, KOUT, VOUT, FREQ, D: tl.constexpr, HALF: tl.constexpr,
+def _restore(DESC, KOUT, VOUT, POUT, FREQ, D: tl.constexpr, HALF: tl.constexpr,
              DISTANCE, DTYPE: tl.constexpr, RANK_STEPS: tl.constexpr,
              MROPE_T_END: tl.constexpr, REBASE_MODE: tl.constexpr,
              BT: tl.constexpr, BD: tl.constexpr):
@@ -85,10 +85,17 @@ def _restore(DESC, KOUT, VOUT, FREQ, D: tl.constexpr, HALF: tl.constexpr,
     mask = (t[:, None]<n) & (d[None, :]<D)
     tl.store(KOUT+out, kval, mask)
     tl.store(VOUT+out, vval, mask)
+    if REBASE_MODE == 0:
+        pos_out = (logical + rank).to(tl.int32)
+    elif REBASE_MODE == 1:
+        pos_out = (logical + ids + source).to(tl.int32)
+    else:
+        pos_out = tl.where(ip == 0, ids, logical + source).to(tl.int32)
+    tl.store(POUT + destination + rank, pos_out, t < n)
 
 
 @triton.jit(do_not_specialize=['M', 'GENERATED'])
-def _append(Q, K, V, QOUT, KOUT, VOUT, OFFSETS, LENGTHS, ROPE_BASES, FREQ,
+def _append(Q, K, V, QOUT, KOUT, VOUT, POUT, OFFSETS, LENGTHS, ROPE_BASES, FREQ,
             M, GENERATED, D: tl.constexpr, G: tl.constexpr, HALF: tl.constexpr,
             DISTANCE, BT: tl.constexpr, BD: tl.constexpr):
     h = tl.program_id(1)
@@ -111,9 +118,11 @@ def _append(Q, K, V, QOUT, KOUT, VOUT, OFFSETS, LENGTHS, ROPE_BASES, FREQ,
         kp = tl.load(K+(hk*M+t[:, None])*D+partner[None, :], mask, 0).to(tl.float32)
         kr = k*cos + tl.where(d[None, :]<HALF, -kp, kp)*sin
         v = tl.load(V+(hk*M+t[:, None])*D+d[None, :], mask, 0)
-        out = (tl.load(OFFSETS+hk)+seq_base+t[:, None])*D+d[None, :]
+        head_pos = tl.load(OFFSETS+hk)+seq_base
+        out = (head_pos+t[:, None])*D+d[None, :]
         tl.store(KOUT+out, tl.where(d[None, :]<2*HALF, kr, k), mask)
         tl.store(VOUT+out, v, mask)
+        tl.store(POUT+head_pos+t, (rope_base+t).to(tl.int32), t<M)
 
 
 @triton.jit(do_not_specialize=['M', 'GENERATED'])
@@ -170,7 +179,7 @@ def materialize(cache, descriptors, max_tokens, rope, source_dtype, *, mrope_t_e
     mode = (2 if mrope_t_end > 0 else 0) if rebase_mode is None else int(rebase_mode)
     with torch.cuda.device(cache.key.device):
         _restore[(triton.cdiv(max_tokens, 16), len(descriptors))](
-            desc, cache.key, cache.value, rope.inv_freq, dim, rope.inv_freq.numel(), rope.distance_scale,
+            desc, cache.key, cache.value, cache.positions, rope.inv_freq, dim, rope.inv_freq.numel(), rope.distance_scale,
             dtype, max_tokens.bit_length(), int(mrope_t_end), mode, 16, triton.next_power_of_2(dim),
             enable_fp_fusion=False)
 
@@ -192,7 +201,7 @@ def append_and_attend(cache, query, key, value, rope):
     rotated, out = torch.empty_like(query), torch.empty_like(query)
     rope_bases = cache.base_lengths if cache.rope_bases is None else cache.rope_bases
     with torch.cuda.device(query.device):
-        _append[(triton.cdiv(m, 16), h)](query, key, value, rotated, cache.key, cache.value,
+        _append[(triton.cdiv(m, 16), h)](query, key, value, rotated, cache.key, cache.value, cache.positions,
             cache.offsets, cache.base_lengths, rope_bases, rope.inv_freq, m, cache.generated, d, group,
             rope.inv_freq.numel(), rope.distance_scale, 16, max(16, triton.next_power_of_2(d)), enable_fp_fusion=False)
         _attend[(triton.cdiv(m, 16), h, splits)](rotated, cache.key, cache.value,

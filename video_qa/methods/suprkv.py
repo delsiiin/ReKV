@@ -1,4 +1,5 @@
 import hashlib
+import math
 import re
 
 from video_qa.model_paths import MODEL_PATHS
@@ -7,8 +8,6 @@ from .common import Method, add_option, add_retrieval_arguments, retrieval_size
 
 
 def add_suprkv_arguments(parser):
-    parser.add_argument('--adaptive-retrieval', '--adaptive_retrieval', action='store_true', default=None,
-                        help='Pool historical frame slots across KV heads using a layer-wide top-k over probabilities.')
     parser.add_argument('--offload', '--offload-enabled', '--offload_enabled', dest='offload_enabled',
                         action='store_true', default=None,
                         help='Keep evicted SuPrKV frames on CPU and reload selected KV for retrieval (default: disabled).')
@@ -28,12 +27,16 @@ def add_suprkv_arguments(parser):
                         help='Independent OneVision summary model ID or directory; default: use the main model.')
     parser.add_argument('--budget_tokens', '--budget-tokens', type=int, default=None,
                         help='SuPrKV: persistent KV budget in FP16-equivalent tokens (default: 8192).')
+    parser.add_argument('--qa_budget_tokens', '--qa-budget-tokens', type=int, default=None,
+                        help='SuPrKV: explicit per-KV-head surviving-token budget for QA retrieval (default: sink + retrieve_size * frame_tokens).')
     parser.add_argument('--recent_frames', '--recent-frames', type=int, default=None,
                         help='Number of recent sampled frames kept at original precision, also counted toward the retrieval quota (default: 2).')
     parser.add_argument('--group_size', '--group-size', type=int, default=None,
                         help='Quantization group size: K grouped along tokens and V along channels (default: 128; must be a multiple of 8).')
     parser.add_argument('--ema_alpha', '--ema-alpha', type=float, default=None,
                         help='EMA update coefficient for inter-frame distance; larger values respond faster to recent changes (default: 0.2).')
+    parser.add_argument('--qa_decay', '--qa-decay', type=float, default=None,
+                        help='Exponential decay factor in (0, 1] applied per question to prior QA probability and selective hit signals (default: 0.9).')
     parser.add_argument('--min_segment_frames', '--min-segment-frames', type=int, default=None,
                         help='Minimum number of sampled frames before visual changes can trigger a segment boundary (default: 4).')
     parser.add_argument('--max_segment_frames', '--max-segment-frames', type=int, default=None,
@@ -48,15 +51,16 @@ def add_suprkv_arguments(parser):
 
 def config_overrides(args):
     values = dict(model_path=args.model_path, budget_tokens=args.budget_tokens,
+                  qa_budget_tokens=getattr(args, 'qa_budget_tokens', None),
                   scoring_strategy=getattr(args, 'scoring_strategy', None),
                   compression_granularity=getattr(args, 'compression_granularity', None),
                   frame_score_batch_size=getattr(args, 'frame_score_batch_size', None),
                   scoring_scope=getattr(args, 'scoring_scope', None),
                   offload_enabled=getattr(args, 'offload_enabled', None),
-                  adaptive_retrieval=getattr(args, 'adaptive_retrieval', None),
                   summarizer_model_path=getattr(args, 'summarizer_model_path', None),
                   recent_frames=args.recent_frames, group_size=args.group_size,
-                  ema_alpha=args.ema_alpha, min_segment_frames=args.min_segment_frames,
+                  ema_alpha=args.ema_alpha, qa_decay=getattr(args, 'qa_decay', None),
+                  min_segment_frames=args.min_segment_frames,
                   max_segment_frames=args.max_segment_frames,
                   summary_max_new_tokens=args.summary_max_new_tokens,
                   max_new_tokens=args.max_new_tokens)
@@ -76,9 +80,9 @@ def make_config(args):
 class SuPrKVMethod(Method):
     name = 'suprkv'
     defaults = dict(retrieve_size=64)
-    options = ('retrieve_size', 'model_path', 'summarizer_model_path', 'scoring_strategy', 'compression_granularity', 'device', 'budget_tokens', 'recent_frames',
-               'group_size', 'ema_alpha', 'min_segment_frames', 'max_segment_frames', 'frame_score_batch_size', 'scoring_scope',
-               'summary_max_new_tokens', 'max_new_tokens', 'packed_attention', 'offload_enabled', 'adaptive_retrieval')
+    options = ('retrieve_size', 'model_path', 'summarizer_model_path', 'scoring_strategy', 'compression_granularity', 'device', 'budget_tokens', 'qa_budget_tokens', 'recent_frames',
+               'group_size', 'ema_alpha', 'qa_decay', 'min_segment_frames', 'max_segment_frames', 'frame_score_batch_size', 'scoring_scope',
+               'summary_max_new_tokens', 'max_new_tokens', 'packed_attention', 'offload_enabled')
 
     def add_arguments(self, parser):
         add_retrieval_arguments(parser)
@@ -88,6 +92,9 @@ class SuPrKVMethod(Method):
     def validate(self, args):
         if retrieval_size(args) < 1:
             raise ValueError('retrieve_size must be positive')
+        qa_decay = getattr(args, 'qa_decay', None)
+        if qa_decay is not None and (not math.isfinite(qa_decay) or not (0 < qa_decay <= 1)):
+            raise ValueError('qa_decay must be in (0, 1]')
 
     def result_dir(self, args, dataset):
         budget = getattr(args, 'budget_tokens', None)
@@ -96,10 +103,25 @@ class SuPrKVMethod(Method):
                      f'{retrieval_size(args)}-{args.sample_fps}/budget_{budget}')
         if getattr(args, 'offload_enabled', False):
             directory += '/offload_cpu'
-        if getattr(args, 'adaptive_retrieval', False):
-            directory += '/adaptive_retrieval'
+        qa_budget = getattr(args, 'qa_budget_tokens', None)
+        if qa_budget is not None:
+            directory += f'/qa_budget_{qa_budget}'
         if getattr(args, 'compression_granularity', None) == 'head':
             directory += '/compression_head'
+        recent_frames = getattr(args, 'recent_frames', None)
+        if recent_frames is not None and recent_frames != 2:
+            directory += f'/recent_{recent_frames}'
+        group_size = getattr(args, 'group_size', None)
+        if group_size is not None and group_size != 128:
+            directory += f'/group_{group_size}'
+        ema_alpha = getattr(args, 'ema_alpha', None)
+        if ema_alpha is not None and not math.isclose(ema_alpha, 0.2, rel_tol=0.0, abs_tol=1e-9):
+            directory += f'/ema_{ema_alpha:g}'
+        qa_decay = getattr(args, 'qa_decay', None)
+        if qa_decay is not None and not math.isclose(qa_decay, 0.9, rel_tol=0.0, abs_tol=1e-9):
+            directory += f'/qa_decay_{qa_decay:g}'
+        if getattr(args, 'packed_attention', False):
+            directory += '/packed_attention'
         if getattr(args, 'scoring_strategy', None) == 'frame_mean_query':
             directory += '/scoring_frame_mean_query'
             if getattr(args, 'scoring_scope', None) == 'frame':

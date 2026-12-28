@@ -237,10 +237,10 @@ class OffloadCudaTests(unittest.TestCase):
             with patch.object(LayerFrame, 'to', record):
                 snapshot.retrieve_layer(0, q, topk=1, headwise=True)
                 self.assertFalse(loaded)
-            # Tied scores allocate 4 historical frames to head 0 and 2 to
-            # head 1. Both select archived frame 0; load its layer only once.
-            for query, k, adaptive in ((q, 5, False), (torch.zeros_like(q), 4, True)):
-                options = dict(topk=k, headwise=True, adaptive_retrieval=adaptive)
+            # Both shared topk and per-head budget_tokens select archived frame 0
+            # across heads; load its layer only once.
+            for query, options in ((q, dict(topk=5, headwise=True)),
+                                   (torch.zeros_like(q), dict(topk=4, headwise=True, budget_tokens=1000))):
                 loaded.clear()
                 with patch.object(LayerFrame, 'to', record):
                     actual, ids = snapshot.retrieve_layer(1, query, **options)

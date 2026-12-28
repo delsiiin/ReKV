@@ -154,6 +154,7 @@ class Qwen2_5_VLEngine(OneVisionEngine):
     def reset(self):
         self._pending_frames = []
         self._first_timestamp = None
+        self._last_t_pos = None
         self._expected_frame_shape = None
         super().reset()
 
@@ -213,6 +214,9 @@ class Qwen2_5_VLEngine(OneVisionEngine):
             self._first_timestamp = ts_start
         t_offset = int(math.floor(max(0.0, ts_start - self._first_timestamp) * self.tokens_per_second + 1e-6))
         t_pos = self.sink_tokens + t_offset
+        if self._last_t_pos is not None and t_pos <= self._last_t_pos:
+            t_pos = self._last_t_pos + 1
+        self._last_t_pos = t_pos
         self._encode_temporal_patch(frames, ts_start=ts_start, ts_end=ts_end, t_pos=t_pos)
 
     @torch.inference_mode()

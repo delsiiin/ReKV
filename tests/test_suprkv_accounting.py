@@ -29,10 +29,14 @@ class AccountingTests(unittest.TestCase):
     def check(self, cache):
         stats = cache.audit_accounting()
         expected = {str(b): 0 for b in (16, 8, 4, 2, 0)}
+        expected_head = {str(b): 0 for b in (16, 8, 4, 2, 0)}
         for frame in cache.frames.values():
             for layer in frame.layers:
                 expected[str(layer.bits)] += 1
+                for hb in layer.head_bit_widths():
+                    expected_head[str(hb)] += 1
         self.assertEqual(stats['bits'], expected)
+        self.assertEqual(stats['head_bits'], expected_head)
         # Cross-check cached token diagnostics against the actual high-region payload.
         rows = {row['frame_id']: row for row in cache.frame_states()['frames']}
         for frame in cache.frames.values():
@@ -228,6 +232,29 @@ class AccountingTests(unittest.TestCase):
         stats = self.check(cache)
         self.assertEqual(stats['persistent_cuda_bytes'], stats['persistent_tensor_bytes'])
         cache.release_snapshot(1)
+
+    def test_head_bits_tracks_mixed_and_empty_layers_across_dense_and_packed(self):
+        cache = make_cache(frames=3, layers=2)
+        cache.close_segment([torch.ones(2, 4, 16)] * 2)
+        f0 = cache.frames[0]
+        # Drop all heads in layer 0 of frame 0 (dense 16-bit -> bits=0) while layer 1 stays 16-bit,
+        # and quantize only head 0 of layer 1 in frame 1 to 8-bit.
+        l0_empty = f0.layers[0].drop_low().drop_heads({0, 1})
+        self.assertEqual(l0_empty.bits, 0)
+        self.assertEqual(l0_empty.head_bit_widths(), (0, 0))
+        cache.frames[0] = replace(f0, layers=(l0_empty, f0.layers[1]))
+        f1 = cache.frames[1]
+        p_k = PackedKV.quantize(f1.layers[1].high_k[:f1.layers[1].high_offsets[1]][None], 8, axis='channel', bits=8)
+        p_v = PackedKV.quantize(f1.layers[1].high_v[:f1.layers[1].high_offsets[1]][None], 8, axis='token', bits=8)
+        mixed_k = CompactPackedKV.from_head_updates(
+            f1.layers[1].high_k, f1.layers[1].high_offsets, 16, 16, 8, 'channel', {0: p_k})
+        mixed_v = CompactPackedKV.from_head_updates(
+            f1.layers[1].high_v, f1.layers[1].high_offsets, 16, 16, 8, 'token', {0: p_v})
+        cache.frames[1] = replace(
+            f1, layers=(f1.layers[0], replace(f1.layers[1], high_k=mixed_k, high_v=mixed_v, bits=mixed_k.bits)))
+        stats = self.check(cache)
+        self.assertEqual(stats['bits'], {'16': 5, '8': 0, '4': 0, '2': 0, '0': 1})
+        self.assertEqual(stats['head_bits'], {'16': 9, '8': 1, '4': 0, '2': 0, '0': 2})
         self.check(cache)
 
 

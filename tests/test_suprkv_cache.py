@@ -1,3 +1,4 @@
+import math
 import unittest
 from dataclasses import replace
 import numpy as np
@@ -434,21 +435,24 @@ class CacheTests(unittest.TestCase):
             cache.frames[i] = replace(cache.frames[i], layers=tuple(x.shrink(128) for x in cache.frames[i].layers))
         all_8bit_budget = cache.persistent_bytes() + 1
         cache.frames = dict(original)
-        # A 1 KB deficit lowers only 1 fallback frame (2 layers); full 8-bit budget lowers remaining 3 (6 layers, 8 total).
+        # A 1 KB deficit lowers only the single head needed (1 layer); full 8-bit budget lowers all 4 non-recent frames to 8-bit.
         cache.budget = cache.persistent_bytes() - 1000
         cache._enforce_budget()
         self.assertEqual(cache.counts['dropped_low_frames'], 0)
-        self.assertEqual(cache.last_event['quantized'], 2)
+        self.assertEqual(cache.last_event['quantized'], 1)
         self.assertLess(cache.persistent_bytes(), cache.budget)
         cache.budget = all_8bit_budget
         cache._enforce_budget()
-        self.assertEqual(cache.last_event['quantized'], 8)
         self.assertEqual(len(cache.frames), 6)
         for i, frame in cache.frames.items():
             self.assertEqual(frame.score_error, 'summary_empty')
             for layer in frame.layers:
-                self.assertEqual(layer.high_indices.numel(), 16)
-                self.assertEqual(layer.bits, 16 if i in cache.recent_ids else 8)
+                self.assertEqual(layer.high_offsets, (0, 16, 32))
+                self.assertEqual(layer.head_token_counts(), (16, 16))
+                if i in cache.recent_ids:
+                    self.assertEqual(layer.head_bit_widths(), (16, 16))
+                else:
+                    self.assertTrue(all(0 < b < 16 for b in layer.head_bit_widths()))
             if i in cache.recent_ids:
                 self.assertIs(frame, original[i])
         self.assertLessEqual(cache.persistent_bytes(), cache.budget)
@@ -603,7 +607,8 @@ class CacheTests(unittest.TestCase):
         cache.append_frame(0., [(torch.ones(2, 16, 128), torch.zeros(2, 16, 128)) for _ in range(2)])
         cache.close_segment(None)
         self.assertEqual(cache.frames[0].score_error, 'summary_empty')
-        self.assertEqual(cache.frames[0].layers[0].high_indices.numel(), 16)
+        self.assertEqual(cache.frames[0].layers[0].high_offsets, (0, 16, 32))
+        self.assertEqual(cache.frames[0].layers[0].head_token_counts(), (16, 16))
         with self.assertRaises(ValueError):
             StreamingKVCache(cache.sink, 1, 16)
 
@@ -761,18 +766,36 @@ class DynamicPyramidTests(unittest.TestCase):
                     cache.frames[f] = replace(cache.frames[f], layers=(cache.frames[f].layers[0].drop_low().shrink(32),))
                 prefix = EncodingPrefix()
                 prefix.contexts(cache, capture_scores=False, capture_frame_query=False)
-                # Ask a question strongly attending to Frame 1 -> records both continuous qa_prob and head_hits.
-                snap = cache.acquire_snapshot(1)
+                # Non-selective retrieval (budget fits all 4 historical frames) must NOT inflate
+                # scheduling hit_score/table.hits, while competitive qa_prob and integer Frame.hits record.
+                snap0 = cache.acquire_snapshot(0)
                 q = torch.zeros(1, 4, 2, 32, device=device)
                 q[:, :, :, 16:] = 1.0
-                qk = torch.zeros(1, 2, 2, 32, device=device)
+                head_acts0 = {}
+                _, ids0 = snap0.retrieve_layer(0, q, topk=5, position_bias=rope, budget_tokens=1000,
+                                               head_activations=head_acts0)
+                self.assertEqual(set(ids0), {0, 1, 2, 3, 4})
+                cache.record_activation(0, ids0, head_activations=head_acts0)
+                cache.release_snapshot(0)
+                self.assertEqual(cache.frames[1].hits, 1)
+                self.assertEqual(cache._rate_stats[1].hit_score, 0.0)
+                row1 = cache._head_table.fid_to_row[1]
+                self.assertEqual(float(cache._head_table.hits[row1, 0].sum()), 0.0)
+                qa_prob_after_q0 = cache._rate_stats[1].qa_prob
+                self.assertGreater(qa_prob_after_q0, 0.5)
+                # Selective retrieval (budget_tokens=56 selects 1 of 4 historical frames) decays prior
+                # qa_prob by qa_decay and increments scheduling hit_score/table.hits on the selected frame.
+                snap = cache.acquire_snapshot(1)
                 head_acts = {}
-                _, ids = snap.retrieve_layer(0, q, topk=2, position_bias=rope, adaptive_retrieval=True,
-                                             question_key=qk, head_activations=head_acts)
+                _, ids = snap.retrieve_layer(0, q, topk=2, position_bias=rope, budget_tokens=56,
+                                             head_activations=head_acts)
                 self.assertIn(1, ids)
                 cache.record_activation(1, ids, head_activations=head_acts)
                 cache.release_snapshot(1)
-                self.assertGreater(cache._rate_stats[1].qa_prob, 0.5)
+                self.assertAlmostEqual(cache._rate_stats[1].hit_score, 1.0, places=5)
+                self.assertAlmostEqual(float(cache._head_table.hits[row1, 0, 0]), 1.0, places=5)
+                self.assertAlmostEqual(float(cache._head_table.hits[row1, 0, 1]), 1.0, places=5)
+                self.assertAlmostEqual(cache._rate_stats[1].qa_prob, qa_prob_after_q0 * (1.0 + cache.qa_decay), places=4)
                 # Squeeze budget by 2.2 cold-frame steps -> QA-hot Frame 1 keeps all heads at 8-bit while cold heads drop to 4-bit.
                 cold_saved = sorted(cache._frame_lowering_bytes(cache.frames[f], 8)[0] for f in (0, 2, 3))
                 cache.budget = cache.persistent_bytes() - (cold_saved[0] + cold_saved[1] + cold_saved[2] // 2)
@@ -828,6 +851,329 @@ class DynamicPyramidTests(unittest.TestCase):
                 self.assertIn(2, ids)
                 self.assertIsNotNone(res)
                 cache.release_snapshot(1)
+
+    def test_head_table_incremental_novelty_uses_unpruned_reps_and_ema_alpha(self):
+        sink = [(torch.zeros(2, 2, 16), torch.zeros(2, 2, 16))]
+        for bad_alpha in (0, -0.1, 1.5, True):
+            with self.assertRaisesRegex(ValueError, 'ema_alpha'):
+                StreamingKVCache(sink, 100000, 8, compression_granularity='head', ema_alpha=bad_alpha)
+        cache_fast = StreamingKVCache(sink, 100000, 8, recent_frames=1, group_size=8,
+                                      dtype=torch.float32, compression_granularity='head', ema_alpha=0.5)
+        cache_slow = StreamingKVCache(sink, 100000, 8, recent_frames=1, group_size=8,
+                                      dtype=torch.float32, compression_granularity='head', ema_alpha=0.1)
+        # Frame 0: orthogonal high vs low tokens so pruning dramatically changes its representative.
+        f0 = torch.zeros(2, 8, 16)
+        f0[:, :4, 0] = 1.0
+        f0[:, 4:, 1] = 1.0
+        # Frame 1 & Frame 2: f1 identical to f0 before pruning; f2 strictly orthogonal to f0.
+        f1 = f0.clone()
+        f2 = torch.zeros_like(f0)
+        f2[:, :, 2] = 1.0  # Orthogonal jump on frame 2.
+        scores = torch.tensor([[10., 10., 10., 10., -1., -1., -1., -1.]] * 2)
+        for cache in (cache_fast, cache_slow):
+            cache.append_frame(0.0, [(f0, f0)], score_keys=[f0])
+            # Prune frame 0 before frame 1 arrives: its stored representative shifts to [1, 0, ...],
+            # while _HeadRateTable.last_full_rep keeps the unpruned full-frame mean [0.5, 0.5, ...].
+            cache.frames[0] = replace(cache.frames[0], layers=(cache.frames[0].layers[0].classify_scores(scores).drop_low(),), closed=True)
+            cache.append_frame(1.0, [(f1, f1)], score_keys=[f1])
+            # Frame 1 equals unpruned Frame 0 -> nu must be 0.0 despite Frame 0 having been pruned.
+            torch.testing.assert_close(cache._head_table.novelty_ema, torch.zeros(1, 2), atol=1e-6, rtol=0)
+            cache.append_frame(2.0, [(f2, f2)], score_keys=[f2])
+        # EMA updates must reflect the configured ema_alpha (0.5 vs 0.1).
+        torch.testing.assert_close(cache_fast._head_table.novelty_ema, torch.full((1, 2), 0.5), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(cache_slow._head_table.novelty_ema, torch.full((1, 2), 0.1), atol=1e-5, rtol=1e-5)
+        # Completely deleting the last frame clears last_full_rep so deleted frames are not compared against.
+        del cache_fast.frames[2]
+        self.assertIsNone(cache_fast._head_table.last_full_rep)
+        cache_fast.append_frame(3.0, [(f0, f0)], score_keys=[f0])
+        row3 = cache_fast._head_table.fid_to_row[3]
+        torch.testing.assert_close(cache_fast._head_table.rel_nov[row3], torch.ones(1, 2), atol=1e-6, rtol=0)
+        cache_fast.audit_accounting()
+
+    def test_head_scoring_failure_uses_compact_layout_and_participates_in_headwise_budget(self):
+        torch.manual_seed(99)
+        sink = [(torch.zeros(2, 2, 64), torch.zeros(2, 2, 64))]
+        cache = StreamingKVCache(sink, 100000, 32, recent_frames=1, group_size=32,
+                                 dtype=torch.float32, compression_granularity='head')
+        # Frame 0: scoring fails (missing score_keys) -> falls back to equal-length compact layout.
+        k0 = torch.randn(2, 32, 64)
+        cache.append_frame(0.0, [(k0, k0)])
+        cache.close_segment([torch.ones(2, 4, 64)])
+        self.assertEqual(cache.counts['scoring_failures'], 1)
+        e0 = cache.frames[0].layers[0]
+        self.assertEqual(e0.high_offsets, (0, 32, 64))
+        self.assertEqual(e0.low_offsets, (0, 0, 0))
+        # Frame 1 (normal) and Frame 2 (recent).
+        for f in (1, 2):
+            kf = torch.randn(2, 32, 64)
+            cache.append_frame(float(f), [(kf, kf)], score_keys=[kf])
+        cache.close_segment([torch.ones(2, 4, 64)])
+        # Drop low on Frame 1 first so budget pressure directly tests headwise lowering of fallback Frame 0 vs Frame 1.
+        cache.frames[1] = replace(cache.frames[1], layers=(cache.frames[1].layers[0].drop_low(),))
+        # Mark Frame 1 as retrieved so Frame 0 (failed scoring, hits=0) is lowered first.
+        snap = cache.acquire_snapshot(1)
+        cache.record_activation(1, {1, 2}, head_activations={0: ((1,), (1,))})
+        cache.release_snapshot(1)
+        cache.budget = cache.persistent_bytes() - 4000
+        cache._enforce_budget()
+        cache.audit_accounting()
+        self.assertIn(1, cache.frames)
+        self.assertEqual(cache.frames[1].layers[0].head_bit_widths(), (16, 16))
+        self.assertTrue(any(b < 16 for b in cache.frames[0].layers[0].head_bit_widths()))
+
+    def test_mixed_precision_compact_layer_kv_bytes_and_rate_stats(self):
+        from model.suprkv.quantization import CompactPackedKV, PackedKV
+        torch.manual_seed(123)
+        sink = [(torch.zeros(3, 2, 16), torch.zeros(3, 2, 16))]
+        cache = StreamingKVCache(sink, 100000, 16, recent_frames=1, group_size=8,
+                                 dtype=torch.float32, compression_granularity='head')
+        k = torch.randn(3, 16, 16)
+        v = torch.randn(3, 16, 16)
+        cache.append_frame(0.0, [(k, v)], score_keys=[k])
+        cache.append_frame(1.0, [(k, v)], score_keys=[k])
+        compact_entry = cache.frames[0].layers[0].to_compact_full()
+        # Build mixed-precision CompactPackedKV: head 0 = 16-bit (unpacked), head 1 = 8-bit, head 2 = 2-bit.
+        p1_k = PackedKV.quantize(k[1:2], 8, axis='channel', bits=8)
+        p1_v = PackedKV.quantize(v[1:2], 8, axis='token', bits=8)
+        p2_k = PackedKV.quantize(k[2:3], 8, axis='channel', bits=2)
+        p2_v = PackedKV.quantize(v[2:3], 8, axis='token', bits=2)
+        mixed_k = CompactPackedKV.from_head_updates(
+            compact_entry.high_k, compact_entry.high_offsets, 16, 16, 8, 'channel', {1: p1_k, 2: p2_k},
+        )
+        mixed_v = CompactPackedKV.from_head_updates(
+            compact_entry.high_v, compact_entry.high_offsets, 16, 16, 8, 'token', {1: p1_v, 2: p2_v},
+        )
+        mixed_entry = replace(compact_entry, high_k=mixed_k, high_v=mixed_v, bits=mixed_k.bits)
+        self.assertEqual(mixed_entry.head_bit_widths(), (16, 8, 2))
+        cache.frames[0] = replace(cache.frames[0], layers=(mixed_entry,), closed=True)
+        # _layer_kv_bytes(None) must sum each head's actual bit-width bytes, not 16-bit for all 3 heads.
+        from model.suprkv.cache import _head_kv_bytes_for_bits
+        expected_bytes = sum(_head_kv_bytes_for_bits(16, 16, b, 4, 8) for b in (16, 8, 2))
+        self.assertEqual(cache._layer_kv_bytes(mixed_entry, None, 8), expected_bytes)
+        self.assertEqual(cache._layer_kv_bytes(mixed_entry, (16, 8, 2), 8), expected_bytes)
+        # _ensure_rate_stats must compute per-head r8 using each head's true bit-width (no 257*85 blowup).
+        cache._ensure_rate_stats([0], check_novelty=False)
+        r8_mixed = cache._rate_stats[0].r8
+        self.assertTrue(1e-4 < r8_mixed < 1.0, f'Unexpected mixed r8={r8_mixed}')
+        # Also verify 16-bit-only CompactPackedKV (empty scale tensor) stays valid without crashing.
+        only16_entry = mixed_entry.drop_heads({1, 2})
+        self.assertEqual(only16_entry.head_bit_widths(), (16, 0, 0))
+        self.assertEqual(only16_entry.high_k.scale.numel(), 0)
+        cache.frames[0] = replace(cache.frames[0], layers=(only16_entry,), closed=True)
+        cache._rate_stats.pop(0, None)
+        cache._ensure_rate_stats([0], check_novelty=False)
+        self.assertTrue(1e-4 < cache._rate_stats[0].r8 < 1.0)
+        cache.audit_accounting()
+
+    def test_r8_outlier_sensitivity_preserved_after_16_to_8_and_direct_lowering(self):
+        from model.suprkv.batch_quantization import update_compact_layers
+        from model.suprkv.quantization import CompactPackedKV
+        devices = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                torch.manual_seed(303)
+                sink = [(torch.zeros(2, 2, 32, device=device, dtype=torch.float32),
+                         torch.zeros(2, 2, 32, device=device, dtype=torch.float32))]
+                cache = StreamingKVCache(sink, 10**9, 32, recent_frames=1, group_size=32,
+                                         dtype=torch.float32, compression_granularity='head')
+                # Head 0 has a sharp outlier (true r8 >> 1/255); Head 1 is clean uniform (r8 ~ 1/255).
+                clean = torch.linspace(-1.0, 1.0, 32 * 32, device=device, dtype=torch.float32).view(32, 32)
+                outlier = clean * 0.2
+                outlier[0, 0] = 40.0
+                kv = torch.stack([outlier, clean])
+                cache.append_frame(0.0, [(kv, kv)], score_keys=[kv])
+                cache.append_frame(1.0, [(kv.clone(), kv.clone())], score_keys=[kv])
+                cache.frames[0] = replace(cache.frames[0], layers=(cache.frames[0].layers[0].to_compact_full(),), closed=True)
+                cache.frames[1] = replace(cache.frames[1], closed=True)
+                table = cache._head_table
+                table.sync_novelty(cache.frames)
+                table.sync_r8(cache.frames, [0], cache.group_size)
+                table.sync_meta(cache.frames, [0], cache.group_size)
+                row = table.fid_to_row[0]
+                r8_before_outlier = float(table.r8[row, 0, 0])
+                r8_before_clean = float(table.r8[row, 0, 1])
+                self.assertGreater(r8_before_outlier, 1.5 / 255.0)
+                self.assertGreater(r8_before_outlier, 1.5 * r8_before_clean)
+                # Lower both heads 16->8 via real _enforce_budget (leave headroom for CompactPackedKV wrapper metadata).
+                one_16_to_8 = int(table.step_saved[row, 0, 0, 0])
+                cache.budget = cache.persistent_bytes() - int(one_16_to_8 * 1.4)
+                cache._enforce_budget()
+                self.assertEqual(cache.frames[0].layers[0].head_bit_widths(), (8, 8))
+                self.assertAlmostEqual(float(table.r8[row, 0, 0]), r8_before_outlier, places=6)
+                self.assertAlmostEqual(float(table.r8[row, 0, 1]), r8_before_clean, places=6)
+                # Under 8->4 pressure for one head, clean head 1 must lower before outlier head 0.
+                one_head_saved = int(table.step_saved[row, 0, 1, 1])
+                cache.budget = cache.persistent_bytes() - max(1, one_head_saved // 2)
+                cache._enforce_budget()
+                self.assertEqual(cache.frames[0].layers[0].head_bit_widths(), (8, 4))
+                # Single-pass 16->4 and 16->2 direct lowering must match sequential quantize(8).shrink() bit-for-bit.
+                raw_entry = cache.frames[1].layers[0].to_compact_full()
+                for target_bits in (8, 4, 2):
+                    direct = update_compact_layers([(raw_entry, {0: (16, target_bits), 1: (16, target_bits)}, ())], 32)[0]
+                    ref_k = CompactPackedKV.quantize(raw_entry.high_k, raw_entry.high_offsets, 32, axis='channel')
+                    ref_v = CompactPackedKV.quantize(raw_entry.high_v, raw_entry.high_offsets, 32, axis='token')
+                    while ref_k.bits > target_bits:
+                        ref_k, ref_v = ref_k.shrink(), ref_v.shrink()
+                    self.assertEqual(direct.head_bit_widths(), (target_bits, target_bits))
+                    torch.testing.assert_close(direct.high_k.data, ref_k.data, rtol=0, atol=0)
+                    torch.testing.assert_close(direct.high_k.scale, ref_k.scale, rtol=0, atol=0)
+                    torch.testing.assert_close(direct.high_k.offset, ref_k.offset, rtol=0, atol=0)
+                    torch.testing.assert_close(direct.high_v.data, ref_v.data, rtol=0, atol=0)
+                    torch.testing.assert_close(direct.high_v.scale, ref_v.scale, rtol=0, atol=0)
+                    torch.testing.assert_close(direct.high_v.offset, ref_v.offset, rtol=0, atol=0)
+
+    def test_r8_unpacked_respects_group_size_on_cpu_and_cuda(self):
+        from model.suprkv.cache import _unpacked_grouped_spans
+        devices = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                torch.manual_seed(405)
+                # tokens=20 > group_size=8 and dim=24 > group_size=8 so both K (token) and V (channel) split into 3 groups.
+                sink = [(torch.zeros(2, 2, 24, device=device, dtype=torch.float32),
+                         torch.zeros(2, 2, 24, device=device, dtype=torch.float32))]
+                cache = StreamingKVCache(sink, 10**9, 20, recent_frames=1, group_size=8,
+                                         dtype=torch.float32, compression_granularity='head')
+                hk = torch.randn(2, 20, 24, device=device, dtype=torch.float32) * 0.1
+                hv = torch.randn(2, 20, 24, device=device, dtype=torch.float32) * 0.1
+                # Localized spikes in group 0 only -> grouped span << ungrouped full-span.
+                hk[0, 0, :] = 20.0
+                hv[0, :, 0] = 20.0
+                cache.append_frame(0.0, [(hk, hv)], score_keys=[hk])
+                cache.append_frame(1.0, [(hk, hv)], score_keys=[hk])
+                cache.frames[0] = replace(cache.frames[0], layers=(cache.frames[0].layers[0].to_compact_full(),), closed=True)
+                cache.frames[1] = replace(cache.frames[1], closed=True)
+                table = cache._head_table
+                table.sync_r8(cache.frames, [0], group_size=8)
+                row = table.fid_to_row[0]
+                for h in range(2):
+                    ks, vs = _unpacked_grouped_spans(hk[h], hv[h], 8, is_compact=True, sqrt_weight=True)
+                    d8 = 257.0 * math.sqrt(0.5 * (float(ks.square().sum()) / hk[h].numel()
+                                                  + float(vs.square().sum()) / hv[h].numel()))
+                    rms = math.sqrt(0.5 * (float(hk[h].square().mean()) + float(hv[h].square().mean())))
+                    expected_r8 = max(1e-6, min(10.0, d8 / (math.sqrt(12.0) * max(rms, 1e-12))))
+                    self.assertAlmostEqual(float(table.r8[row, 0, h]), expected_r8, places=5)
+                r8_g8 = float(table.r8[row, 0, 0])
+                # Changing group_size to 32 (ungrouped) must invalidate and recompute a strictly larger r8.
+                table.sync_r8(cache.frames, [0], group_size=32)
+                r8_g32 = float(table.r8[row, 0, 0])
+                self.assertGreater(r8_g32, r8_g8 * 1.4)
+
+    def test_r8_tail_group_element_weighted_no_128_to_129_drop(self):
+        """Adding 1 token across group_size=128 (128->129) must not drop r8 by ~29% on unpacked or packed paths."""
+        from model.suprkv.quantization import CompactPackedKV
+        devices = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                torch.manual_seed(406)
+                dim = 128
+                # Base 128 tokens with realistic dynamic range, plus 1 extra token for the 129-token head.
+                base_k = torch.randn(128, dim, device=device, dtype=torch.float32)
+                base_k[0, :] = 12.0
+                base_v = torch.randn(128, dim, device=device, dtype=torch.float32) * 0.1
+                extra_k = torch.zeros(1, dim, device=device, dtype=torch.float32)
+                extra_v = torch.zeros(1, dim, device=device, dtype=torch.float32)
+                k128, v128 = base_k, base_v
+                k129 = torch.cat([base_k, extra_k], dim=0)
+                v129 = torch.cat([base_v, extra_v], dim=0)
+
+                sink = [(torch.zeros(2, 2, dim, device=device, dtype=torch.float32),
+                         torch.zeros(2, 2, dim, device=device, dtype=torch.float32))]
+                cache = StreamingKVCache(sink, 10**9, 130, recent_frames=1, group_size=128,
+                                         dtype=torch.float32, compression_granularity='head')
+                dummy = torch.zeros(2, 130, dim, device=device, dtype=torch.float32)
+                cache.append_frame(0.0, [(dummy, dummy)], score_keys=[dummy])
+                cache.append_frame(1.0, [(dummy.clone(), dummy.clone())], score_keys=[dummy])
+                # Head 0 has 128 tokens (1 full K-group); Head 1 has 129 tokens (128 + 1-token tail group).
+                e0 = replace(
+                    cache.frames[0].layers[0],
+                    high_k=torch.cat([k128, k129], dim=0),
+                    high_v=torch.cat([v128, v129], dim=0),
+                    high_indices=torch.cat([
+                        torch.arange(128, dtype=torch.int32, device=device),
+                        torch.arange(129, dtype=torch.int32, device=device),
+                    ]),
+                    high_offsets=(0, 128, 257),
+                    low_offsets=(0, 0, 0),
+                )
+                cache.frames[0] = replace(cache.frames[0], layers=(e0,), closed=True)
+                cache.frames[1] = replace(cache.frames[1], closed=True)
+                table = cache._head_table
+                table.sync_r8(cache.frames, [0], group_size=128)
+                row = table.fid_to_row[0]
+                r8_128 = float(table.r8[row, 0, 0])
+                r8_129 = float(table.r8[row, 0, 1])
+                # Element-weighted r8 changes smoothly (< 2%), whereas unweighted group mean drops ~29%.
+                self.assertAlmostEqual(r8_129 / r8_128, 1.0, delta=0.02)
+
+                # Also verify packed path (Triton on CUDA / PyTorch on CPU) and framewise _ensure_rate_stats.
+                pk = CompactPackedKV.quantize(e0.high_k, e0.high_offsets, 128, axis='channel', bits=8)
+                pv = CompactPackedKV.quantize(e0.high_v, e0.high_offsets, 128, axis='token', bits=8)
+                e0_packed = replace(e0, high_k=pk, high_v=pv, bits=8)
+                cache.frames[0] = replace(cache.frames[0], layers=(e0_packed,), closed=True)
+                table.sync_r8(cache.frames, [0], group_size=128)
+                pr8_128 = float(table.r8[row, 0, 0])
+                pr8_129 = float(table.r8[row, 0, 1])
+                self.assertAlmostEqual(pr8_129 / pr8_128, 1.0, delta=0.02)
+                cache._rate_stats.pop(0, None)
+                cache._ensure_rate_stats([0], check_novelty=False)
+                self.assertAlmostEqual(cache._rate_stats[0].r8, 0.5 * (pr8_128 + pr8_129), places=5)
+
+    def test_qa_decay_and_soft_lfu_evict_stale_hit_frame_over_fresh_novel_frame(self):
+        from model.suprkv.runtime import StreamingConfig
+        for bad in (0.0, -0.1, 1.5, True):
+            with self.assertRaises(ValueError):
+                StreamingConfig(qa_decay=bad)
+        devices = ['cpu'] + (['cuda:0'] if torch.cuda.is_available() else [])
+        for device in devices:
+            with self.subTest(device=device):
+                torch.manual_seed(505)
+                sink = [(torch.zeros(2, 2, 16, device=device, dtype=torch.float32),
+                         torch.zeros(2, 2, 16, device=device, dtype=torch.float32))]
+                cache = StreamingKVCache(sink, 10**9, 16, recent_frames=1, group_size=8,
+                                         dtype=torch.float32, compression_granularity='head', qa_decay=0.9)
+                # Frames 0, 1, 2 are nearly identical static background (low novelty on Frame 1),
+                # while Frame 3 is a sharp scene cut (high novelty). Frame 4 is protected recent.
+                bg = torch.ones(2, 16, 16, device=device, dtype=torch.float32)
+                bg[:, :, 8:] = 0.0
+                bg = bg + 0.05 * torch.randn_like(bg)
+                cut = torch.zeros(2, 16, 16, device=device, dtype=torch.float32)
+                cut[:, :, 8:] = 1.0
+                cut = cut + 0.05 * torch.randn_like(cut)
+                for f, kv in enumerate((bg, bg.clone(), bg.clone(), cut, cut.clone())):
+                    cache.append_frame(float(f), [(kv, kv)], score_keys=[kv])
+                cache.close_segment([torch.ones(2, 4, 16, device=device, dtype=torch.float32)])
+                # Move historical frames 0..3 to uniform 2-bit so eviction directly compares Soft LFU costs.
+                for f in range(4):
+                    e = cache.frames[f].layers[0].drop_low().shrink(8).shrink(8).shrink(8)
+                    cache.frames[f] = replace(cache.frames[f], layers=(e,))
+                # Frame 1 (low-novelty static duplicate) gets 1 hit at q=0, followed by 10 questions hitting Frame 0.
+                cache.acquire_snapshot(0)
+                cache.record_activation(0, {1}, head_activations={0: ((1,), (1,))})
+                cache.release_snapshot(0)
+                for qid in range(1, 11):
+                    cache.acquire_snapshot(qid)
+                    cache.record_activation(qid, {0}, head_activations={0: ((0,), (0,))})
+                    cache.release_snapshot(qid)
+                table = cache._head_table
+                r1 = table.fid_to_row[1]
+                r3 = table.fid_to_row[3]
+                # Observable integer Frame.hits remains exact (1 > 0), while decayed scheduling heat fades to 0.9^10.
+                self.assertEqual(cache.frames[1].hits, 1)
+                self.assertEqual(cache.frames[3].hits, 0)
+                self.assertAlmostEqual(float(table.hits[r1, 0, 0]), 0.9 ** 10, places=5)
+                self.assertEqual(float(table.hits[r3, 0, 0]), 0.0)
+                # Under Soft LFU, stale low-novelty Frame 1 (hits=1, decayed ~0.35) must be evicted
+                # BEFORE fresh high-novelty scene-cut Frame 3 (hits=0).
+                for expected_victim in (2, 1):
+                    kv_b = (cache.frames[expected_victim].layers[0].head_storage_bytes(0)
+                            + cache.frames[expected_victim].layers[0].head_storage_bytes(1))
+                    cache.budget = cache.persistent_bytes() - (kv_b + 1)
+                    cache._enforce_budget()
+                    self.assertNotIn(expected_victim, cache.frames)
+                cache.audit_accounting()
+                self.assertIn(0, cache.frames)
+                self.assertIn(3, cache.frames)
+                self.assertTrue(all(n > 0 for n in cache.frames[3].layers[0].head_token_counts()))
 
 
 if __name__ == '__main__':

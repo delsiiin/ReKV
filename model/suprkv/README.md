@@ -12,7 +12,7 @@ Video-LLaVA 通过 `--model video_llava_7b` 选择，复用现有的视觉特征
 Qwen2.5-VL 使用 `--model qwen2_5_vl_3b`、`qwen2_5_vl_7b` 或 `qwen2_5_vl_72b`；
 `--model_path` 可覆盖为本地同类模型。Python 入口需设置
 `StreamingConfig(model_path='Qwen/Qwen2.5-VL-7B-Instruct', model_family='qwen2_5_vl')`。
-SuPr-KV 原生适配 Qwen2.5-VL：视觉编码直接调用 checkpoint 默认的 `Qwen2_5_VLProcessor`，保留原图宽高比与相邻 2 帧时间 patch 合并（`temporal_patch_size=2`，流式奇数尾帧在问答或段提交时自动单帧 pad，不前瞻未来帧），CUDA 默认按 checkpoint 原生 `bfloat16` 加载；视频编码、缓存检索、问答与主模型摘要均使用原生 3D M-RoPE（按真实时间戳保留绝对 `t` 轴与 `(h, w)` 空间坐标，仅当超出 `max_position_embeddings` 时对检索帧的 `t` 轴做紧凑重排，同时保持空间坐标不变），并兼容 `summary`/`frame_mean_query`、`layer`/`head`、`adaptive_retrieval`、`offload` 以及 CUDA ragged/packed 加速路径。
+SuPr-KV 原生适配 Qwen2.5-VL：视觉编码直接调用 checkpoint 默认的 `Qwen2_5_VLProcessor`，保留原图宽高比与相邻 2 帧时间 patch 合并（`temporal_patch_size=2`，流式奇数尾帧在问答或段提交时自动单帧 pad，不前瞻未来帧），CUDA 默认按 checkpoint 原生 `bfloat16` 加载；视频编码、缓存检索、问答与主模型摘要均使用原生 3D M-RoPE（按真实时间戳保留绝对 `t` 轴与 `(h, w)` 空间坐标，仅当超出 `max_position_embeddings` 时对检索帧的 `t` 轴做紧凑重排，同时保持空间坐标不变），并兼容 `summary`/`frame_mean_query`、`layer`/`head`、逐 KV head `budget_tokens` 检索、`offload` 以及 CUDA ragged/packed 加速路径。
 独立摘要模型仍为 OneVision。完整语义与运行示例见 [主文档](../../README.md#qwen25-vl-with-all-inference-methods)。
 
 ## 逐帧编码与字节预算触发
@@ -42,7 +42,11 @@ SuPr-KV 原生适配 Qwen2.5-VL：视觉编码直接调用 checkpoint 默认的 
 替换帧表时重新绑定并校验，reset 解除订阅。CUDA 下将缺失/失效的帧×层一起反量化，
 通过高低分区有序索引的归并位置恢复原 token 顺序，避免逐 head 的反量化、拼接和排序启动。
 编码保留原始连续视频位置：删除历史 token 后不重编号或再次旋转已存储 K；
-新帧位置为 `sink_tokens + frame_id * frame_tokens`，避免不同 head 的保留长度改变位置。
+新帧位置在 `max_position_embeddings` 以内为 `sink_tokens + frame_id * frame_tokens`，避免不同 head 的保留长度改变位置。
+当 1D RoPE 长视频（如 OneVision 超过 32k 或 Video-LLaVA 超过 4k）在编码阶段逼近 `max_position_embeddings` 时，
+仅在 `EncodingPrefix` 的反量化编码视图上按帧槽或逐 head 存活 token 做一次性的位置差紧凑回卷（右对齐至当前编码游标），
+同时新帧写入持久缓存的 K 仍保留单调绝对位置 `rope_start = sink_tokens + frame_id * frame_tokens`，
+不改写已量化持久载荷，与 QA 检索重定位、pre-RoPE 代表向量及 CPU 卸载完全解耦。
 编码前缀使用 `EncodingKV(key, value)`，直接读取已完成 RoPE 的历史 K，
 不再逐帧、逐层、逐 head 构造历史位置张量。检索重定位仍保留源位置元数据。
 
@@ -327,8 +331,8 @@ if __name__ == '__main__':
 - summary 使用 observation 代码中的提示词，在独立原生上下文生成；重新分词并提取纯文本 prefill 的 RoPE 前 Q。每层按原生 GQA 映射求 summary Q 与暂存的 **RoPE 前 K** 的点积均值，不做 softmax，不跨层平均。默认 `layer` 聚合摘要 token 和全部 heads，以该层帧内均分划分共享高低分区；`head` 只聚合摘要 token 和同组 Q heads，以每个 KV head 自己的帧内均分独立分类。大于或等于均分归为高分，其余归为低分。分区掩码作用于 **RoPE 后 K 和原始 V**，K/V 成对删留；V 不应用 RoPE。summary 为空/计算失败时全帧按高分保留并记录原因。
 - 持久缓存、量化载荷和问题快照中的 K 均为编码时局部 attention 使用的 RoPE 后 K。RoPE 前 K 仅作为分区评分工作内存，段提交成功或评分失败后均释放；不进入快照。未启用压缩的基线也存储 RoPE 后 K，但不保留评分副本。
 - sink 为初始化提示词；最新两帧是 recent，始终使用原始模型精度。未闭合段全精度暂存并可检索。各层的标签在段提交时固定。
-- 每帧后达到字节预算会立即提交当前段/批次；常规评分提交后也检查预算。达到预算时：先丢弃所有已闭合非保护帧的低分区；若仍超预算，则基于边际失真/字节比 $\text{Cost}(s, b \to b') = E_s I(s)\,\Delta\mathcal{E}(s, b \to b') / \Delta B_{\text{eff}}(s, b \to b')$ 将各候选槽位的降位动作（`16→8`、`8→4`、`4→2`）与 `2-bit` 冷槽位淘汰动作（`2→0`，优先 LFU 再按边际失真/字节比）纳入统一调度，按预算缺口增量推进直至低于预算——在 `head` 粒度（未开启 offload）下，上述评估、降位与淘汰全链路统一到 `(帧, 层, KV head)` 粒度，由向量化状态表按各 `(层, head)` 独立的相邻帧新颖度、量化 `scale` 敏感度、累计问答检索概率、命中率与时间近因独立调度，同一 `(帧, 层)` 内不同 head 可并存不同位宽（`16/8/4/2/0-bit`）；在 `layer` 粒度或开启 CPU `offload` 时按帧粒度调度。从而在长视频稳态下自组织维持混合精度金字塔，避免全缓存同步降位引发的瞬时 `2-bit` 精度坍缩。
-- 一个问题在任一层用到某帧，该帧只加一次命中，recent 同样计数；summary 不增加命中。采用单调问题 ID 去重，不积累无限增长的历史 ID 集合。
+- 每帧后达到字节预算会立即提交当前段/批次；常规评分提交后也检查预算。达到预算时：先丢弃所有已闭合非保护帧的低分区；若仍超预算，则基于边际失真/字节比 $\text{Cost}(s, b \to b') = E_s I(s)\,\Delta\mathcal{E}(s, b \to b') / \Delta B_{\text{eff}}(s, b \to b')$ 将各候选槽位的降位动作（`16→8`、`8→4`、`4→2`）与 `2-bit` 冷槽位淘汰动作（`2→0`，软 LFU 直接按 `Cost` 竞争，平局按 FIFO）纳入统一调度，按预算缺口增量推进直至低于预算——在 `head` 粒度（未开启 offload）下，上述评估、降位与淘汰全链路统一到 `(帧, 层, KV head)` 粒度，由向量化状态表按各 `(层, head)` 独立的相邻帧新颖度、16-bit 原始张量按 `group_size` 分组计算的精确量化敏感度 `r8`（跨 `16→8→4→2` 保留，不再用打包参数覆盖导致离群值敏感度坍缩）、按问题指数衰减（`qa_decay=0.9`）的竞争分母问答概率 `qa_prob` 与选择性检索命中热度 `hit_score` 以及时间近因独立调度，同一 `(帧, 层)` 内不同 head 可并存不同位宽（`16/8/4/2/0-bit`），并支持 `plan_batch` 单次直接执行 `16→8/4/2` 降位；在 `layer` 粒度（无 offload）下同样采用问答衰减与软 LFU 按帧粒度调度；开启 CPU `offload` 时保持纯 LFU+FIFO 卸载。从而在长视频稳态下自组织维持混合精度金字塔，避免全缓存同步降位引发的瞬时 `2-bit` 精度坍缩与早期帧长期占坑。
+- 每次问答在叠加新信号前先将已有槽位的调度 `qa_prob` 与 `hit_score` 乘以衰减系数 `qa_decay`（默认 `0.9`）；其中 `hit_score` 仅在该 `(层, head)` 的检索真正淘汰了至少 1 个候选历史帧（`0 < selected < alive`）时递增 `+1.0`，避免缓存未满或 `qa_budget` 过大时的全选噪声。`Frame.hits` / `Frame.head_hits` 保留精确整数累计次数供统计日志与 CPU offload 使用；一个问题在任一层用到某帧，该帧只加一次命中，recent 同样计数；summary 不增加命中。采用单调问题 ID 去重，不积累无限增长的历史 ID 集合。
 - 分组方向参考 KIVI：**K per-channel**，固定 head 和 channel，沿 token 维分组；**V per-token**，固定 head 和 token，沿 channel 维分组。默认 group size=128。首次压缩先生成 16bit 整数编码，再降到 8bit；后续逐次降为 4/2bit。初始化、整数降位和打包仍采用 PM-KVQ 的公式、int16 容器和高位优先顺序。不使用 outlier calibration；sink、recent 始终保留原始模型精度，高分区在预算不足时渐进降位。
 
 ### 量化计算
@@ -346,25 +350,21 @@ if __name__ == '__main__':
 
 K 的分组按高分 token 的原始顺序进行，不跨 head、帧或层拼组；组内 token 共享该 channel 的量化参数。每个 head 反量化后恢复为 `[1, N_h, D]`，保持原始 token 顺序。较短 head 的 K 尾组会增加每个有效 token 分摊的参数与填充开销，预算账本按实际 storage 字节计量。
 
-这里的 K 是 RoPE 后 K。每帧记录编码时的旋转起点 `rope_start`，存活 token 的源位置为 `rope_start + 原始帧内索引`。问答检索阶段（1D RoPE 与 3D M-RoPE 统一）未超 `max_position_embeddings` 时直接保留编码期原始绝对位置与跨 head 统一 `qa_rope_base`（免去重旋转计算，保持跨 head 相位一致、帧内空间间距与帧间真实时间跨度）；超窗时，1D RoPE 按各 head 自身选中序列（非自适应时按共享序列）排入无交叠的完整帧槽位（避免跨 head 并集误触发超窗，并保持 recent 帧距问题相对距离跨 head 一致且与检索 `topk` 规模对齐），若极短窗口（如 4k）下连单 head 完整帧槽位也无法容纳，则退回严格单调递增的存活 token 紧凑重排，绝不产生帧间位置交叠或时间倒置。量化发生在源位置旋转之后，位置差旋转不会重新量化或改写持久缓存。
+这里的 K 是 RoPE 后 K。每帧记录编码时的旋转起点 `rope_start`，存活 token 的源位置为 `rope_start + 原始帧内索引`。问答检索阶段（1D RoPE 与 3D M-RoPE 统一）未超 `max_position_embeddings` 时直接保留编码期原始绝对位置与跨 head 统一 `qa_rope_base`（免去重旋转计算，保持跨 head 相位一致、帧内空间间距与帧间真实时间跨度）；超窗时，1D RoPE 按各 head 自身选中序列（共享检索回退时按共享序列）排入无交叠的完整帧槽位（避免跨 head 并集误触发超窗，并保持 recent 帧距问题相对距离跨 head 一致且按各 head 选中帧规模对齐），若极短窗口（如 4k）下连单 head 完整帧槽位也无法容纳，则退回严格单调递增的存活 token 紧凑重排，绝不产生帧间位置交叠或时间倒置。量化发生在源位置旋转之后，位置差旋转不会重新量化或改写持久缓存。
 
 底层 `StreamingKVCache.append_frame(timestamp, layers, score_keys=..., rope_start=...)` 的 `layers` 接收 RoPE 后 K/V，`score_keys` 接收逐层 RoPE 前 K；缺少评分 K 时分区会明确记录错误并按全高分保留，不会误用 RoPE 后 K 评分。完整前缀编码使用 `EncodingKV(key, value)`，兼容滑窗路径使用 `RotaryCache(key, value, positions)`；`head` 模式的逐 head 检索与解码使用 `HeadwiseRotaryCache(heads)`，每个 head 持有独立的长度和位置，各自映射到原生 GQA 的 Q head 组。CPU/普通路径按 head 读取，CUDA packed 路径复用单组融合 kernel；滑窗溢出时每个 head 独立切换到原有 dense 路径。两种路径均不填充到最长 head。
 
 `retrieve_layer(..., headwise=True)` 返回 `(HeadwiseRotaryCache, frame_ids)`。矩形兼容接口只适用于总长度相同的 heads；源索引不同但长度相同时，位置数组为 `[Hkv, N]`。`LayerFrame.materialize_head(h)` 可读取单个 head；`materialize()` 只允许等长 heads，recent 帧因保留完整高低分区仍可使用此接口。
 
-### 跨 KV head 动态分配检索帧
+### 逐 KV head 独立预算检索
 
-默认每层的 KV head 共享一组检索帧。用 `--adaptive-retrieval` 开启动态分配，或在 Python 中设置 `StreamingConfig(adaptive_retrieval=True)`。该开关适用于 `layer` 和 `head` 两种压缩粒度。
+问答检索预算与压缩存储预算 `budget_tokens` 解耦：默认按 `sink_tokens + retrieve_size * frame_tokens` 计算单次问答的逐 head token 检索上限（从而 `--retrieve_size` / `topk` 真实生效），亦可通过 `--qa_budget_tokens` / `StreamingConfig(qa_budget_tokens=...)` 显式覆盖（设置时结果目录追加 `qa_budget_<N>/`）。
 
-```bash
-bash run_methods.sh suprkv -- --adaptive-retrieval --retrieve_size 32
-```
+每层在等距候选位置（1D RoPE 为 `-ceil(N/2)`，3D M-RoPE 为 `t = qa_pos - 1`）上，每个 KV head 独立计算其 GQA group 内所有 Q head 与问题 token 对各历史帧代表向量的缩放点积均值（`head_history_scores`，除以 `sqrt(head_dim)`）；已在某 `(层, head)` 淘汰为空（0 存活 token）的帧在该 head 上遮蔽为 `-inf`，并以包含历史帧（含 `log(count)` 长度偏置）、recent 帧、sink 与因果 `question_key` 的完整竞争分母计算 softmax 概率，在每次问答时按 `qa_decay` 衰减旧值后回写 `_HeadRateTable.qa_prob` / `_FrameRateStats.qa_prob`。随后每个 KV head 按当前层该 head 的**实际存活 token 数**独立扣减必选的 `sink` 与 `recent` token，得到可用历史预算 `hist_budget = max(0, qa_budget - sink_tokens - recent_tokens_h)`，沿分数降序（稳定排序）贪心纳入历史帧，遇到单帧超出剩余预算时跳过该帧继续尝试后续更小帧，保证每个 head 的总检索 token 数满足 `sink + recent + selected_hist <= qa_budget`。激活记录在 `Frame.hits` / `Frame.head_hits` 保留真实整数命中（`recent` 帧仅计入帧级 `Frame.hits`），同时仅当该 `(层, head)` 检索具有区分度（`0 < selected < alive`）时递增经 `qa_decay` 衰减的调度命中热度；在 `head` 粒度且未启用 offload 时，预算淘汰按软 LFU 统一以 `Cost` 独立丢弃各 `(层, KV head)` 的低价值帧并释放存储，当一帧所有层和 head 均被清空时彻底移除该帧。
 
-每层先在每个 Q head 和问题 token 上构造完整 prompt 的缩放点积 logits（除以 `sqrt(head_dim)`）：包括历史候选帧代表向量、近期保护帧代表向量（帧代表项按当前层各 KV head 实际存活 token 数加 `log(retained_tokens)` 以在剪枝后仍按真实 token 规模对齐；已在某 `(层, head)` 淘汰为空的帧在该 head 上遮蔽为 `-inf`）、与实际 QA 一致的 `_rope1d_layout(..., max_frames=topk)` 预期 `qa_rope_base`（未超窗为编码期绝对终点；超窗且完整帧槽位可容纳时按 `topk` 帧槽位；极短窗口回退存活 token 紧凑重排时同步按各 head 预期存活 token 前缀长度）相对重定位的 sink token，以及带因果遮罩的问题自身 Key；3D M-RoPE 发生长度溢出紧凑重排时同样按 `topk` 与 `qa_reserved_tokens` 对齐实际 QA 位置；随后沿完整 prompt 维做 softmax，切出历史候选帧对应的概率列，再沿问题 token 与同一 KV head 对应的 GQA Q heads 求均值。将得到的 `[KV head, 历史帧]` 概率矩阵在单 head 最多分得 `2 × (retrieve_size − R)` 个历史帧的上限约束下执行全局 top-k（防止 MHA 模型中单个 head 独占过长上下文）。由于 sink、recent 与问题自身参与分母竞争，各 KV head 的历史概率和自然反映其对历史的真实关注度，避免不看历史的局部/sink head 凭借平坦分布抢占检索配额。每个 KV head 都保留快照中实际存在的 `R` 个近期帧，整层共享 `H × (retrieve_size − R)` 个历史名额，其中 `H` 为 KV head 数。候选不足时全部保留。以 4 个 KV head、2 个近期帧、`retrieve_size=32` 为例，整层有 120 个历史名额，单个 head 最多分到 60 个历史帧。激活记录按 `(层, KV head)` 独立累计真实历史检索命中（不计入无条件保留的 `recent` 帧）；在 `head` 粒度且未启用 offload 时，预算淘汰按 `(head_hits, frame_id)` 对每个 `(层, KV head)` 独立丢弃各自访问频率最低的帧，释放其存储，当一帧所有层和 head 均被清空时彻底移除该帧。
+每个 head 按时间顺序读取自己选中的帧，独立重定位 RoPE，供其 GQA 组回答和生成。问题的 `hit_frames` 记录各层各 head 的帧 ID 并集。
 
-每个 head 按时间顺序读取自己选中的帧，独立重定位 RoPE，供其 GQA 组回答和生成。问题的 `hit_frames` 记录各层各 head 的帧 ID 并集。开启开关的评测结果写入单独的 `adaptive_retrieval/` 子目录。
-
-CUDA 动态检索在同一个 kernel 中对问题 Q 和所有帧（历史与近期）代表 K 应用 FP32 RoPE，并同步对 sink 和问题 Key 施加对应的相对 RoPE。同一问题内，候选位置顺序和旋转频率相同的层复用正弦、余弦表，检索结束后释放。变长 KV 读取只遍历一次各 head 选中的帧，同时计算缓存长度和写入位置。
+CUDA 检索在同一个 kernel 中对问题 Q 和历史帧代表 K 应用 FP32 RoPE。同一问题内，候选位置顺序和旋转频率相同的层复用正弦、余弦表，检索结束后释放。变长 KV 读取只遍历一次各 head 选中的帧，同时计算缓存长度和写入位置。
 
 第一次超预算压缩的路径是 **原始模型精度 → 16bit 整数编码 → 8bit 整数编码**。INT16 是本次压缩的中间阶段，不作为新增预算事件；未触发降位的高分区仍为原始模型精度，可压缩帧的低分区在超预算事件中直接删除。每个组取 `m=min(x)`、`M=max(x)`：
 
@@ -438,7 +438,8 @@ python tests/benchmark_suprkv_accounting.py \
 | `memory.feature_working_bytes` | 待总结段的两套视觉语言特征总占用（默认只有主模型） |
 | `gpu_peak_bytes` | 对应进程 PyTorch 分配显存峰值，包含模型权重 |
 | `process_peak_rss_bytes` | 对应进程 RSS 高水位，包含模型加载 |
-| `memory.bits` | 高分区各位宽的“层×帧”记录数；兼容键 `0` 保留且为 0，低分区删除见 `memory.counts` |
+| `memory.bits` | 高分区各位宽的“层×帧”记录数（`layer.bits`；当存活帧的某一层全部 head 被淘汰时计入键 `0`） |
+| `memory.head_bits` | 逐 `(帧, 层, KV head)` 的精确位宽分布（`16/8/4/2/0`，含已淘汰 head 计数） |
 | `memory.counts` | 超预算事件、低分区删除帧次、整帧淘汰次数 |
 | `summary_seconds/score_compress_seconds/encode_seconds` | 当前进程中编码相关累计耗时；编码时间不含闭段 summary |
 | `answers[].qa_seconds` | 同步问题检索与完整答案生成耗时 |
@@ -514,7 +515,7 @@ P1 基准分别测帧 Query 均值、K 首次 INT8、V 首次 INT8，报告预�
 `--compression-granularity head` 在 CUDA、batch=1、推理模式且未启用
 `--packed-attention` 时自动使用 `ragged_cache.py` / `ragged_kernels.py`。
 持久帧保持原有紧凑格式；问题级缓存按各 head 的实际长度加生成预留空间连续存放，
-不按最长 head 补齐。默认各 head 共享该层选中的帧；开启 `--adaptive-retrieval` 时，各 head 读取各自分到的帧。两种检索方式都支持逐 KV head 的 token 分区。
+不按最长 head 补齐。默认按 `budget_tokens` 逐 KV head 独立选帧，各 head 读取各自选中的帧（未传入 `budget_tokens` 的兼容调用按层共享选帧）。两种检索方式都支持逐 KV head 的 token 分区。
 
 - 一个恢复 kernel 处理该层全部帧/head/高低分区：反量化、合并时间顺序、
   将存储坐标的 K 旋转到各 head 的逻辑坐标。分区索引本身有序，通过 lower_bound
@@ -522,7 +523,7 @@ P1 基准分别测帧 Query 均值、K 首次 INT8、V 首次 INT8，报告预�
 - 全部 GQA head 共用一次变长 attention 调用；使用 split-K 局部 softmax 和合并，
   通过 offsets 和 lengths 跳过不存在的 token。
 - 生成时只旋转新 Q/K、把新 K/V 写入预留尾部。历史 K 不重复旋转、历史 KV 不逐步 cat。
-  默认每 head 预留 1024 token；异常长 prompt 超出容量时按需扩容。只复用单 token 的
+  问答路径按实际 `qa_reserved_tokens`（`max(问题, 生成 prompt) + max_new_tokens`）预留每 head 尾部容量（未传入时默认预留 1024 token）；异常长输入超出容量时按需扩容。只复用单 token 的
   小型 attention 工作区，prefill 工作区用后释放。
 - 问题级缓存可变，限同一问题顺序解码使用。检索 probe 写入临时尾部但不提交长度，
   不污染后续 prompt，也不修改持久帧或快照。新问题重新检索和创建问题级缓存。
