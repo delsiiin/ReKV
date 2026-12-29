@@ -89,7 +89,9 @@ function renderAttentionMap(data, measure, variant, options = {}) {
   const target = options.target ?? 'segmentAttentionMaps';
   const frame = state.result.frames[data.frame_index], values = variant[measure.key];
   const label = `${ropeLabel(variant.rope)} · ${measure.label}`;
-  const range = similarityColorRange(values), pruning = frameMeanPruning(values);
+  const isScheffe = measure.pruningMode === 'scheffe' && typeof scheffePruning === 'function';
+  const range = similarityColorRange(values);
+  const pruning = isScheffe ? scheffePruning(values, variant[measure.prunedKey]) : frameMeanPruning(values);
   const section = node('div', 'attention-measure'); section.dataset.measure = measure.key;
   section.dataset.rope = variant.rope;
   section.append(node('h3', '', label));
@@ -99,7 +101,7 @@ function renderAttentionMap(data, measure, variant, options = {}) {
   section.append(legend);
   const pair = node('div', 'similarity-image-pair');
   for (const masked of [false, true]) {
-    const figure = node('figure'); figure.append(node('figcaption', '', masked ? '剪枝预览 · 低于当前帧均值留白' : label));
+    const figure = node('figure'); figure.append(node('figcaption', '', masked ? (isScheffe ? 'Scheffé 剪枝预览 · ≤ 当前帧均值留白' : '剪枝预览 · 低于当前帧均值留白') : label));
     const stage = node('div', 'attention-image-stage'); stage.style.aspectRatio = `${frame.width} / ${frame.height}`;
     const img = node('img'); img.src = frame.image_url; img.alt = `帧 ${data.frame_index + 1} · ${label}${masked ? '剪枝预览' : '热力图'}`;
     const svg = svgNode('svg', {viewBox: '0 0 1000 1000', preserveAspectRatio: 'none', role: 'img', 'aria-label': img.alt});
@@ -130,7 +132,12 @@ function renderAttentionMap(data, measure, variant, options = {}) {
     if (masked && pruning.threshold==null) figure.hidden=true;
     pair.append(figure);
   }
-  section.append(pair,node('p','muted',pruning.threshold==null?'无有效 Query，无法计算分数或剪枝阈值。':`帧内均值 ${fmt(pruning.threshold,8)} · 剪去 ${pruning.pruned.filter(Boolean).length}/${data.image_tokens} 个 token；等于均值保留。`));
+  const pruningNote = pruning.threshold==null
+    ? '无有效 Query，无法计算分数或剪枝阈值。'
+    : isScheffe
+      ? `帧内均值 ${fmt(pruning.threshold,8)} · 剪去 ${pruning.pruned.filter(Boolean).length}/${data.image_tokens} 个 token；严格大于均值保留${pruning.flat ? '（平坦帧回退保留单锚点 #0）' : ''}。`
+      : `帧内均值 ${fmt(pruning.threshold,8)} · 剪去 ${pruning.pruned.filter(Boolean).length}/${data.image_tokens} 个 token；等于均值保留。`;
+  section.append(pair,node('p','muted',pruningNote));
   $(target).append(section);
 }
 function readAttentionToken(index) {

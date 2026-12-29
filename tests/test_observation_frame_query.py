@@ -149,11 +149,12 @@ class FrameQueryTests(unittest.TestCase):
 
     def test_strategy_validation_ignores_unused_summarizer(self):
         dataset = SimpleNamespace(get=lambda _: dict(conversations=[{}]))
-        params = dict(sample_id='x', mode='compression', scoring_strategy='frame_mean_query',
-                      summarizer_model_path='  /missing/checkpoint  ')
-        actual = validate_params(params, dataset)
-        self.assertEqual(actual['scoring_strategy'], 'frame_mean_query')
-        self.assertIsNone(actual['summarizer_model_path'])
+        for valid_strategy in ('frame_mean_query', 'frame_info_nucleus'):
+            params = dict(sample_id='x', mode='compression', scoring_strategy=valid_strategy,
+                          summarizer_model_path='  /missing/checkpoint  ')
+            actual = validate_params(params, dataset)
+            self.assertEqual(actual['scoring_strategy'], valid_strategy)
+            self.assertIsNone(actual['summarizer_model_path'])
         for strategy in ('invalid', None, [], True):
             with self.assertRaises(ValueError):
                 validate_params(dict(params, scoring_strategy=strategy), dataset)
@@ -202,6 +203,94 @@ class FrameQueryTests(unittest.TestCase):
         self.assertEqual(payload['head'], 'kv:1')
         self.assertEqual(payload['kv_head'], 1)
         self.assertEqual(payload['query_count'], 1)
+
+    def test_frame_info_nucleus_matches_suprkv_kernel_and_http_route(self):
+        from model.suprkv.segments import compute_info_nucleus_mask, frame_info_nucleus_scores
+        torch.manual_seed(77)
+        q_means, q_vars, keys, values = [], [], [], []
+        for layer in range(2):
+            q = torch.randn(1, 13, 16).bfloat16()
+            q[:, :2] = 1000; q[:, 11:] = -1000
+            k = torch.randn(1, 13, 8).half()
+            v = torch.randn(1, 13, 8).half()
+            v[:, :2] = 500; v[:, 11:] = -500
+            TokenStateStore(self.root, 'frame_query').frame_queries(layer, q, self.frames)
+            TokenStateStore(self.root, 'frame_query_var').frame_query_vars(layer, q, self.frames)
+            TokenStateStore(self.root).video(layer, k, self.frames)
+            TokenStateStore(self.root, 'value').video(layer, v, self.frames)
+            qf = q[:, 2:11].float().reshape(3, 3, 4, 4)
+            q_means.append(qf.mean(dim=1))
+            q_vars.append((qf - qf.mean(dim=1, keepdim=True)).square().mean(dim=1))
+            keys.append(k[:, 2:11].float().reshape(3, 3, 2, 4).permute(0, 2, 1, 3))
+            values.append(v[:, 2:11].float().reshape(3, 3, 2, 4).permute(0, 2, 1, 3))
+
+        q_stats0 = torch.stack([q_means[0], q_vars[0]], dim=1)
+        # Frame-local scope matches frame_info_nucleus_scores per-KV-head and layer-mean.
+        psi_head = frame_info_nucleus_scores(
+            q_stats0[1:2], [keys[0][1]], [values[0][1]],
+            headwise=True, frame_local=True,
+        )  # [1, 2, 3]
+        for kv_idx in range(2):
+            out = frame_query_attention(self.root, self.result, 0, 1, '0', f'kv:{kv_idx}',
+                                        scope='frame', strategy='frame_info_nucleus')
+            np.testing.assert_allclose(out['pre_softmax'], psi_head[0, kv_idx].numpy(), rtol=1e-5, atol=1e-6)
+            expected_keep = compute_info_nucleus_mask(psi_head[:, kv_idx])[0].numpy()
+            self.assertEqual(out['pre_pruned'], (~expected_keep).tolist())
+            self.assertEqual(out['scoring_strategy'], 'frame_info_nucleus')
+            self.assertEqual(out['pruning_rule'], 'scheffe')
+            self.assertAlmostEqual(out['segment_mass'], 1.0, places=6)
+
+        psi_layer = frame_info_nucleus_scores(
+            q_stats0[1:2], [keys[0][1]], [values[0][1]],
+            headwise=False, frame_local=True,
+        )
+        out_all = frame_query_attention(self.root, self.result, 0, 1, '0', 'all',
+                                        scope='frame', strategy='frame_info_nucleus')
+        np.testing.assert_allclose(out_all['pre_softmax'], psi_layer[0].numpy(), rtol=1e-5, atol=1e-6)
+
+        # Segment scope pools Query prior via Law of Total Variance across frames in the segment.
+        psi_seg = frame_info_nucleus_scores(
+            q_stats0[:2], [keys[0][0], keys[0][1]], [values[0][0], values[0][1]],
+            headwise=True, frame_local=False,
+        )
+        for f_idx in range(2):
+            seg_out = frame_query_attention(self.root, self.result, 0, f_idx, '0', 'kv:0',
+                                            scope='segment', strategy='frame_info_nucleus')
+            np.testing.assert_allclose(seg_out['pre_softmax'], psi_seg[f_idx, 0].numpy(), rtol=1e-5, atol=1e-6)
+            self.assertAlmostEqual(seg_out['segment_mass'], 2.0, places=6)
+
+        # Degenerate constant-V frame keeps 1 anchor token instead of pruning the entire frame.
+        v_const = np.ones((3, 3, 8), dtype=np.float16)
+        np.save(self.root / 'token_values/video-0.npy', v_const)
+        flat_out = frame_query_attention(self.root, self.result, 0, 0, '0', 'kv:0',
+                                         scope='frame', strategy='frame_info_nucleus')
+        np.testing.assert_allclose(flat_out['pre_softmax'], [0.0, 0.0, 0.0], atol=1e-7)
+        self.assertEqual(flat_out['pre_pruned'], [False, True, True])
+        np.save(self.root / 'token_values/video-0.npy',
+                values[0].permute(0, 2, 1, 3).reshape(3, 3, 8).numpy().astype(np.float16))
+
+        for bad_strategy in ('summary', '', None, 1):
+            with self.assertRaisesRegex(ValueError, 'strategy'):
+                frame_query_attention(self.root, self.result, 0, 0, '0', 'all', strategy=bad_strategy)
+
+        job = 'c' * 24
+        (self.root / job).mkdir()
+        for name in ('token_keys', 'token_values', 'frame_query_means', 'frame_query_vars'):
+            (self.root / name).rename(self.root / job / name)
+        (self.root / job / 'result.json').write_text(json.dumps(self.result))
+        service = ObservationService.__new__(ObservationService)
+        service.cache = self.root; service.similarity_lock = threading.Lock()
+        handler = handler_for(service).__new__(handler_for(service))
+        handler.send_json = Mock()
+        handler.path = (f'/api/frame-query-attention/{job}'
+                        '?segment=0&frame=1&layer=0&head=kv:0&scope=frame&strategy=frame_info_nucleus')
+        handler.do_GET()
+        route_out = handler.send_json.call_args.args[0]
+        self.assertEqual(route_out['scoring_strategy'], 'frame_info_nucleus')
+        self.assertEqual(route_out['pruning_rule'], 'scheffe')
+        handler.path = f'/api/frame-query-attention/{job}?segment=0&frame=1&layer=0&strategy=invalid'
+        handler.do_GET()
+        self.assertEqual(handler.send_json.call_args.args[1], 404)
 
 
 if __name__ == '__main__':

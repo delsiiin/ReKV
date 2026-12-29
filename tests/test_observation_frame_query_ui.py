@@ -44,7 +44,7 @@ class Element {
   }
 }
 const elements = {};
-globalThis.$ = id => elements[id] ??= new Element(/(Segment|Frame|Layer|Head|Summary|Rope|Scope)$/.test(id) ? 'select' : 'div');
+globalThis.$ = id => elements[id] ??= new Element(/(Segment|Frame|Layer|Head|Summary|Rope|Scope|Strategy)$/.test(id) ? 'select' : 'div');
 globalThis.node = (tag, cls = '', text = '') => { const el = new Element(tag, text); if (cls) el.classes.add(cls); return el; };
 globalThis.svgNode = (tag, attrs = {}, text = '') => { const el = node(tag, '', text); for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, v); return el; };
 globalThis.fmt = value => String(value);
@@ -62,7 +62,7 @@ globalThis.state = {result: {
     segments: [{id:0, frame_indices:[0,1]}, {id:1, frame_indices:[2]}]}
 }};
 const app = read('observation/dist/app.js'), attention = read('observation/dist/attention.js'), frame = read('observation/dist/frame-query.js');
-loadFunctions(app, ['frameMeanPruning', 'similarityColorRange', 'cosineColor']);
+loadFunctions(app, ['frameMeanPruning', 'scheffePruning', 'similarityColorRange', 'cosineColor']);
 loadFunctions(attention, ['attentionFrames', 'renderAttentionMap']); loadFunctions(frame);
 new Function(frame.slice(frame.indexOf("$('exportFrameQueryCsv').addEventListener")))();
 let summaryRenders = 0, frameRenders = 0;
@@ -120,7 +120,23 @@ async function main() {
   pending[3].resolve(response({...data, scope:'frame', head:'kv:1', head_mode:'kv_group', kv_head:1, query_count:1}));
   await Promise.resolve(); await Promise.resolve();
   assert($('frameQueryMeta').textContent.includes('逐帧独立 (frame)') && $('frameQueryMeta').textContent.includes('KV Head 2（GQA 组平均）'), 'render frame scope and KV head group label');
-  const third = render(); clearFrameQuery(); pending[4].resolve(response(data)); await third;
+  assert($('frameQueryStrategy').options.length === 1 && $('frameQueryStrategy').value === 'frame_mean_query', 'legacy result restricts strategy selector to frame_mean_query');
+  state.result.segment_experiment.frame_query_attention.strategies = ['frame_mean_query', 'frame_info_nucleus'];
+  initFrameQuery();
+  assert($('frameQueryStrategy').options.length === 2, 'new result exposes frame_info_nucleus option');
+  pending[4].resolve(response(data));
+  await Promise.resolve(); await Promise.resolve();
+  $('frameQueryStrategy').value = 'frame_info_nucleus'; $('frameQueryStrategy').emit('change');
+  assert(pending[5].url.includes('strategy=frame_info_nucleus'), 'strategy sent in API request');
+  const infoData = {...data, scope:'frame', head:'kv:1', head_mode:'kv_group', kv_head:1, query_count:1,
+    scoring_strategy:'frame_info_nucleus', pruning_rule:'scheffe', pre_softmax:[0.1, 0.5], post_softmax:[0.4, 0.6],
+    pre_frame_mean:0.3, pre_pruned:[true, false]};
+  pending[5].resolve(response(infoData));
+  await Promise.resolve(); await Promise.resolve();
+  assert($('frameQueryMeta').textContent.includes('信息核 Value-Innovation') && $('frameQueryReadout').textContent.includes('Value-Innovation ψ'), 'render info nucleus meta and token readout');
+  const infoCsv = frameQueryCsv(infoData).split('\n').map(row => row.split(','));
+  assert(infoCsv[0][18] === 'scoring_strategy' && infoCsv[1][18] === 'frame_info_nucleus' && infoCsv[1][13] === '1' && infoCsv[2][13] === '0', 'CSV exports scoring_strategy and Scheffe pruning');
+  const third = render(); clearFrameQuery(); pending[6].resolve(response(data)); await third;
   assert(frameQueryState.data === null && $('frameQueryPanel').hidden, 'clear prevents late response from repopulating panel');
   delete state.result.segment_experiment.frame_query_attention;
   initFrameQuery(); assert($('frameQueryMeta').textContent.includes('重新生成') && $('frameQueryFrame').disabled && $('frameQueryHead').disabled, 'legacy cache message');

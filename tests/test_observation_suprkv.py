@@ -80,6 +80,27 @@ class CompressionParameterTests(unittest.TestCase):
         self.assertEqual(validate_params(dict(raw, frame_score_batch_size=3, scoring_strategy='summary'), dataset)['frame_score_batch_size'], 1)
         self.assertNotIn('frame_score_batch_size', validate_params(dict(raw, mode='video'), dataset))
 
+    def test_info_nucleus_and_rate_policy_validation(self):
+        dataset = SimpleNamespace(get=lambda _: dict(conversations=[dict(question='q')]))
+        base = dict(sample_id='sample', mode='compression')
+        self.assertEqual(validate_params(base, dataset)['rate_policy'], 'legacy')
+        ib = validate_params(dict(base, scoring_strategy='frame_info_nucleus', scoring_scope='frame',
+                                  frame_score_batch_size=4, compression_granularity='head',
+                                  rate_policy='info_bottleneck', summarizer_model_path=' /unused '), dataset)
+        self.assertEqual(ib['scoring_strategy'], 'frame_info_nucleus')
+        self.assertEqual(ib['scoring_scope'], 'frame')
+        self.assertEqual(ib['frame_score_batch_size'], 4)
+        self.assertEqual(ib['rate_policy'], 'info_bottleneck')
+        self.assertIsNone(ib['summarizer_model_path'])
+        seg = validate_params(dict(base, scoring_strategy='frame_info_nucleus', scoring_scope='segment',
+                                   frame_score_batch_size=4), dataset)
+        self.assertEqual(seg['scoring_scope'], 'segment')
+        self.assertEqual(seg['frame_score_batch_size'], 1)
+        for bad_policy in ('convex', '', None, True, 1):
+            with self.subTest(bad_policy=bad_policy), self.assertRaisesRegex(ValueError, 'rate_policy'):
+                validate_params(dict(base, rate_policy=bad_policy), dataset)
+        self.assertNotIn('rate_policy', validate_params(dict(sample_id='sample', mode='video'), dataset))
+
     def test_compression_granularity_validation_and_default(self):
         dataset = SimpleNamespace(get=lambda _: dict(conversations=[dict(question='q')]))
         base = dict(sample_id='sample', mode='compression')
@@ -224,6 +245,10 @@ class CompressionParameterTests(unittest.TestCase):
                 frame_params = dict(params, scoring_strategy='frame_mean_query', compression_granularity='head')
                 self.assertNotEqual(service.cache_key(frame_params), service.cache_key(dict(frame_params, scoring_scope='frame')))
                 self.assertNotEqual(service.cache_key(frame_params), service.cache_key(dict(frame_params, frame_score_batch_size=3)))
+                info_params = dict(params, scoring_strategy='frame_info_nucleus', compression_granularity='head')
+                self.assertNotEqual(service.cache_key(frame_params), service.cache_key(info_params))
+                self.assertNotEqual(service.cache_key(info_params), service.cache_key(dict(info_params, scoring_scope='frame')))
+                self.assertNotEqual(service.cache_key(info_params), service.cache_key(dict(info_params, rate_policy='info_bottleneck')))
                 self.assertNotEqual(key, service.cache_key(dict(params, qa_budget_tokens=4096)))
                 self.assertNotEqual(key, service.cache_key(dict(params, qa_decay=0.8)))
                 self.assertNotEqual(key, service.cache_key(dict(params, distortion_exponent=1.5)))
@@ -714,6 +739,56 @@ class CompressionModelTests(unittest.TestCase):
             self.assertEqual(expanded[-1], after['timeline'][-1]['frame_states'])
             self.assertEqual(len(expanded[1]['frames']), 2)
             json.dumps(result, allow_nan=False)
+
+    @torch.inference_mode()
+    def test_info_nucleus_and_info_bottleneck_paired_run_and_diagnostics(self):
+        params = dict(
+            self.params,
+            compression_granularity='head',
+            scoring_strategy='frame_info_nucleus',
+            scoring_scope='frame',
+            rate_policy='info_bottleneck',
+            compression_budget_tokens=600,
+            qa_budget_tokens=600,
+        )
+        result = compare(self.observer, list(range(4)), self.frames, self.record, params,
+                         lambda *_: None, lambda: None)['compression_experiment']
+        self.assertEqual(result['status'], 'complete', result['runs'])
+        self.assertEqual(result['config']['scoring_strategy'], 'frame_info_nucleus')
+        self.assertEqual(result['config']['rate_policy'], 'info_bottleneck')
+        self.assertEqual(result['method']['scoring_strategy'], 'frame_info_nucleus')
+        self.assertEqual(result['method']['rate_policy'], 'info_bottleneck')
+        self.assertEqual(result['method']['compression_score'], 'value_innovation_scheffe')
+        before, after = result['runs']['before'], result['runs']['after']
+        self.assertEqual(before['cache']['counts']['compressions'], 0)
+        self.assertTrue(all(p['rate_policy'] == 'legacy' for p in before['timeline']))
+        self.assertTrue(all(p['rate_policy'] == 'info_bottleneck' and p['scoring_strategy'] == 'frame_info_nucleus'
+                            for p in after['timeline']))
+        self.assertEqual(after['cache']['counts']['scoring_failures'], 0)
+        self.assertLessEqual(after['cache']['persistent_bytes'], after['cache']['budget_bytes'])
+        diag = after['head_rate_diagnostics']
+        self.assertEqual(diag['config']['rate_policy'], 'info_bottleneck')
+        self.assertIn('hull_skips', diag)
+        head0 = diag['layer_head_summary'][0][0]
+        self.assertIn('mean_prefix_surprise', head0)
+        self.assertIn('mean_val_energy', head0)
+        frame0 = diag['frames'][0]
+        self.assertIn('prefix_surprise', frame0)
+        self.assertIn('val_energy', frame0)
+        json.dumps(result, allow_nan=False)
+
+        # Verify segment-scoped layer-granularity frame_info_nucleus works independently of info_bottleneck.
+        seg_layer = compare(self.observer, list(range(4)), self.frames, self.record,
+                            dict(self.params, compression_granularity='layer',
+                                 scoring_strategy='frame_info_nucleus', scoring_scope='segment',
+                                 rate_policy='legacy'),
+                            lambda *_: None, lambda: None)['compression_experiment']
+        self.assertEqual(seg_layer['status'], 'complete', seg_layer['runs'])
+        self.assertEqual(seg_layer['method']['rate_policy'], 'legacy')
+        self.assertEqual(seg_layer['method']['compression_score'], 'value_innovation_scheffe')
+        self.assertEqual(seg_layer['runs']['after']['cache']['counts']['scoring_failures'], 0)
+        self.assertFalse(hasattr(self.llm.model, '_old_forward'))
+        json.dumps(seg_layer, allow_nan=False)
 
 
 if __name__ == '__main__':

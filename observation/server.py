@@ -30,7 +30,7 @@ def validate_params(raw, dataset, default_dtype='float16'):
                'max_new_tokens', 'video_window_size', 'segment_enabled', 'segment_ema_alpha',
                'segment_threshold_multiplier', 'segment_min_frames', 'summary_max_new_tokens',
                'compression_budget_tokens', 'compression_topk', 'compression_recent_frames', 'compression_max_segment_frames',
-               'qa_budget_tokens', 'qa_decay', 'distortion_exponent', 'novelty_clamp', 'novelty_power',
+               'qa_budget_tokens', 'qa_decay', 'distortion_exponent', 'novelty_clamp', 'novelty_power', 'rate_policy',
                'question_indices', 'custom_questions', 'summarizer_model_path', 'scoring_strategy', 'compression_granularity',
                'frame_score_batch_size', 'scoring_scope', 'offload_enabled', 'observe_head_retrieval',
                'observe_head_budget', 'head_budget_videos', 'head_budget_calibration'}
@@ -103,13 +103,17 @@ def validate_params(raw, dataset, default_dtype='float16'):
             raise ValueError('Invalid compression_granularity')
         compression['compression_granularity'] = granularity
         strategy = raw.get('scoring_strategy', 'summary')
-        if strategy not in ('summary', 'frame_mean_query'):
+        if strategy not in ('summary', 'frame_mean_query', 'frame_info_nucleus'):
             raise ValueError('Invalid scoring_strategy')
         compression['scoring_strategy'] = strategy
+        rate_policy = raw.get('rate_policy', 'legacy')
+        if rate_policy not in ('legacy', 'info_bottleneck'):
+            raise ValueError('Invalid rate_policy')
+        compression['rate_policy'] = rate_policy
         scope = raw.get('scoring_scope', 'segment')
         if scope not in ('segment', 'frame'):
             raise ValueError('Invalid scoring_scope')
-        compression['scoring_scope'] = scope if strategy == 'frame_mean_query' else 'segment'
+        compression['scoring_scope'] = scope if strategy in ('frame_mean_query', 'frame_info_nucleus') else 'segment'
         batch_size = raw.get('frame_score_batch_size', 1)
         if type(batch_size) is not int or batch_size < 1:
             raise ValueError('frame_score_batch_size must be a positive integer')
@@ -319,7 +323,7 @@ class ObservationService:
                 result['segment_experiment']['token_similarity']['url'] = f'/api/token-similarity/{job_id}'
                 result['segment_experiment']['segment_attention']['url'] = f'/api/segment-attention/{job_id}'
                 result['segment_experiment']['frame_query_attention']['url'] = f'/api/frame-query-attention/{job_id}'
-            result.update(schema_version=32, job_id=job_id, sample=record, parameters=params,
+            result.update(schema_version=33, job_id=job_id, sample=record, parameters=params,
                           sampling=sampling, total_elapsed_seconds=time.monotonic() - started)
             check_cancel()
             temporary = directory / 'result.tmp'
@@ -379,14 +383,16 @@ class ObservationService:
             result = json.loads((directory / 'result.json').read_text(encoding='utf-8'))
             return segment_attention(directory, result, summary, segment, frame, layer, rope)
 
-    def frame_query_attention(self, job_id, segment, frame, layer, head='all', scope='segment'):
+    def frame_query_attention(self, job_id, segment, frame, layer, head='all', scope='segment',
+                              strategy='frame_mean_query'):
         from observation.segments import frame_query_attention
         if not re.fullmatch(r'[a-f0-9]{24}', job_id):
             raise ValueError('Invalid job id')
         with self.similarity_lock:
             directory = self.cache / job_id
             result = json.loads((directory / 'result.json').read_text(encoding='utf-8'))
-            return frame_query_attention(directory, result, segment, frame, layer, head, scope=scope)
+            return frame_query_attention(directory, result, segment, frame, layer, head,
+                                         scope=scope, strategy=strategy)
 
 
 def handler_for(service):
@@ -433,11 +439,13 @@ def handler_for(service):
                 if match:
                     query = parse_qs(parsed.query, keep_blank_values=True)
                     required = {'segment', 'frame', 'layer'}
-                    if not required <= set(query) <= required | {'head', 'scope'} or any(len(v) != 1 for v in query.values()):
-                        raise ValueError('Expected segment, frame, layer and optional head/scope exactly once')
+                    if (not required <= set(query) <= required | {'head', 'scope', 'strategy'}
+                            or any(len(v) != 1 for v in query.values())):
+                        raise ValueError('Expected segment, frame, layer and optional head/scope/strategy exactly once')
                     return self.send_json(service.frame_query_attention(
                         match[1], int(query['segment'][0]), int(query['frame'][0]),
-                        query['layer'][0], query.get('head', ['all'])[0], query.get('scope', ['segment'])[0]))
+                        query['layer'][0], query.get('head', ['all'])[0], query.get('scope', ['segment'])[0],
+                        query.get('strategy', ['frame_mean_query'])[0]))
                 match = re.fullmatch(r'/api/segment-attention/([a-f0-9]{24})', path)
                 if match:
                     query = parse_qs(parsed.query, keep_blank_values=True)

@@ -187,11 +187,13 @@ class ObservationEngine:
         if segment_enabled and artifact_dir is None:
             raise ValueError('Segment token observations require an artifact directory')
         token_stores = {kind: TokenStateStore(artifact_dir, kind)
-                        for kind in ('key', 'hidden', 'query', 'key_rope', 'query_rope', 'frame_query')} if segment_enabled else {}
+                        for kind in ('key', 'value', 'hidden', 'query', 'key_rope', 'query_rope',
+                                     'frame_query', 'frame_query_var')} if segment_enabled else {}
 
         def capture_video_states(kind, layer, states):
             if kind == 'query':
                 token_stores['frame_query'].frame_queries(layer, states, frames)
+                token_stores['frame_query_var'].frame_query_vars(layer, states, frames)
             else:
                 token_stores[kind].video(layer, states, frames)
 
@@ -208,7 +210,8 @@ class ObservationEngine:
         cleanup = install_observer(decoder, capture, window=window, check_cancel=check_cancel,
                                    rotary_callback=capture_video_rotary if segment_enabled else None)
         try:
-            with capture_token_states(decoder, capture_video_states, check_cancel, include_queries=True) if segment_enabled else nullcontext():
+            with capture_token_states(decoder, capture_video_states, check_cancel,
+                                      include_queries=True, include_values=True) if segment_enabled else nullcontext():
                 prefill = decoder(inputs_embeds=inputs, use_cache=True, return_dict=True)
         finally:
             cleanup()
@@ -265,12 +268,13 @@ class ObservationEngine:
                                       definitions=dict(key='pre-RoPE k_proj output; concatenate native KV heads',
                                                        hidden='decoder block output after attention and MLP residuals, before final model norm'),
                                       rows='summary content tokens', columns='selected frame spatial tokens in row-major order'),
-                frame_query_attention=dict(query='FP32 token mean of pre-RoPE video Q per frame, in frame order',
-                    head_selection='all (default) or zero-based Query head index; native GQA mapping',
-                    key='all pre-RoPE image Keys in the same segment', rope_modes=['pre'],
-                    aggregation='separate mean of logits and probabilities over frame queries, heads and selected layers',
-                    normalization='softmax over the entire segment per frame query and head; no causal mask',
-                    compression_score='pre_softmax; threshold each frame at its mean'),
+                frame_query_attention=dict(query='FP32 token mean (and variance for frame_info_nucleus) of pre-RoPE video Q per frame, in frame order',
+                    strategies=['frame_mean_query', 'frame_info_nucleus'],
+                    head_selection='all (default), kv:<kv_head> GQA group, or zero-based Query head index; native GQA mapping',
+                    key='pre-RoPE image Keys (plus unrotated Values for frame_info_nucleus) in the selected segment or frame', rope_modes=['pre'],
+                    aggregation='separate mean of logits/probabilities (or Value-Innovation psi / Tempered Log-MGF pi) over queries, heads and selected layers',
+                    normalization='softmax over the selected scope per frame query and head; no causal mask',
+                    compression_score='pre_softmax mean threshold (frame_mean_query) or parameter-free Scheffe support psi > mean(psi) (frame_info_nucleus)'),
                 segment_attention=dict(query='independent summary native pre/post-RoPE Queries',
                                        key='native pre/post-RoPE Keys of original video and independent summary',
                                        rope_modes=['pre', 'post'],

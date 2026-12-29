@@ -34,8 +34,8 @@ ssh -L 8765:127.0.0.1:8765 user@server
 
 当前采集所选输入末尾窗口的注意力与帧 mass，并生成模型回答；默认启用新增的 segment 观察实验。
 问题前后对照、K/V magnitude、K/V 冗余与有效数量、注意力熵的计算及接口已移除。
-新结果使用 `schema_version=29`，`segment_experiment` 记录逐 token 相似度及 segment 注意力入口，
-另存各语言模型层未池化的视频 / summary Key、hidden states，以及 summary Query，不保存 Value。旧缓存文件保留在磁盘上；
+新结果使用 `schema_version=33`，`segment_experiment` 记录逐 token 相似度、segment 注意力及帧均值 Query / 信息核空间分布入口，
+另存各语言模型层未池化的视频 / summary Key、hidden states、summary Query，以及用于 `frame_info_nucleus` 观察的视频 Value（`token_values/`）与帧内 Query 方差（`frame_query_vars/`）。旧缓存文件保留在磁盘上；
 代码指纹变化会使新任务重新计算。更新后请重启服务并刷新页面。
 
 ## 输入与采样
@@ -245,33 +245,34 @@ CSV 导出所显示的全部模式及其前后分数、阈值、剪枝标记、s
 原有末尾窗口注意力、独立文字余弦相似度和问答计算仍保持各自口径。
 更新后需重启服务并重新生成一次，以采集 RoPE 后状态；之后切换无需重新运行模型。
 
-## 帧均值 Query → Key 注意力分布
+## 帧均值 Query / 信息核 Value-Innovation 空间分布
 
-普通视频/问题观察启用分段后，新增独立的帧均值 Query 热图，与 summary–segment 面板双向联动
+普通视频/问题观察启用分段后，新增独立的帧均值 Query / 信息核空间热图，与 summary–segment 面板双向联动
 segment、帧和层；summary 来源和原面板的 RoPE 模式独立保留。
 
-每层采集视频 `q_proj` 的 RoPE 前输出，仅沿每帧图片 token 维以 FP32 求均值，保留各 Query head，
-按帧顺序组成 `[帧数, query heads, head_dim]` 的观察窗口。支持切换 **Segment 分段**（同段全部图片 token 的 RoPE 前 K）与 **逐帧独立（`frame`）**（仅本帧图片 token 的 RoPE 前 K）。
-使用原生 GQA head 对应计算 `QKᵀ / √head_dim`，不包含提示词、summary、其他段或因果遮罩。
-热图分别展示平均 logits 和每个帧 Query/head 在归一化范围内的 softmax 平均概率；全部层视图最后平均各层结果。
-“Head / GQA 组”支持三种视图：全部 Heads 平均（`head=all`）、单个 **KV Head（GQA 组平均，`head=kv:<h>`，与 `--compression-granularity head` 线上分区口径一致）**、以及单个 Query Head（`head=<q>`）。
-逐帧独立 + KV Head（GQA 组平均）的 Softmax 前帧内均值剪枝预览与 `--scoring_strategy frame_mean_query --scoring_scope frame --compression-granularity head` 的评分公式一致（普通观察仍基于完整视频 prefill，流式上下文数值可能不同）。
+面板「评分策略」支持切换两种免摘要视觉评分：
 
-仅保存 `frame_query_means/video-{layer}.npy`（FP32，形状 `[视频帧数, query heads × head_dim]`），
-复用 `token_keys/video-{layer}.npy`，不保存完整视频 Q。结果元数据位于
+- **帧均值 Query（`strategy=frame_mean_query`，默认）**：每层采集视频 `q_proj` 的 RoPE 前输出，沿每帧图片 token 维以 FP32 求均值，按原生 GQA head 对应计算 `QKᵀ / √head_dim`（不包含提示词、summary、其他段或因果遮罩），并分别展示平均 logits 与归一化范围内的 softmax 平均概率；剪枝预览以帧内有效分数的算术平均为阈值（低于均值剪去）。
+- **信息核 Value-Innovation（`strategy=frame_info_nucleus`）**：同时结合帧均值 Query $\mu_q$、帧内与 GQA 组间全方差 $\sigma_q^2$、RoPE 前 Key $k_t$ 与 Value $v_t$，按 Tempered Log-MGF 计算后验查询路由概率 $\pi_t = \operatorname{softmax}_t\left(\frac{k_t \cdot \mu_q}{\sqrt{d}} + \frac{k_t^2 \cdot \sigma_q^2}{2 d \tau_{\mathrm{eff}}}\right)$ 与期望注意力输出 $\bar{y} = \sum_t \pi_t v_t$，分别展示 **Value-Innovation $\psi_t = \pi_t \|v_t - \bar{y}\|_2$**（在 `head=all` 跨头聚合及 `layer` 共享粒度下按各头 $\pi$ 加权 Value 均方根离散度做无量纲归一化）与 **Tempered Log-MGF $\pi_t$**；剪枝预览采用无超参 Scheffé $L_1$ 均值准则（保留 $\psi_t > \bar{\psi}$ 的高分 token，整帧/整段 $\psi$ 退化为常数时至少保留 1 个最高 $\pi_t$ 锚点 token）。
+
+两种策略均支持切换 **Segment 分段**（同段全部图片 token）与 **逐帧独立（`frame`）**（仅本帧图片 token）；全部层视图最后平均各层结果。
+“Head / GQA 组”支持三种视图：全部 Heads 平均（`head=all`）、单个 **KV Head（GQA 组平均，`head=kv:<h>`，与 `--compression-granularity head` 线上分区口径一致）**、以及单个 Query Head（`head=<q>`）。
+逐帧独立 + KV Head（GQA 组平均）下的剪枝预览分别与 `--scoring_strategy {frame_mean_query,frame_info_nucleus} --scoring_scope frame --compression-granularity head` 的评分与剪枝公式一致（普通观察仍基于完整视频 prefill，流式上下文数值可能不同）。
+
+保存 `frame_query_means/video-{layer}.npy` 与 `frame_query_vars/video-{layer}.npy`（均为 FP32，形状 `[视频帧数, query heads × head_dim]`），
+复用 `token_keys/video-{layer}.npy` 与 `token_values/video-{layer}.npy`（仅保存视频帧 Value，不保存完整视频 Q 或 summary Value）。结果元数据位于
 `segment_experiment.frame_query_attention`。接口为：
 
 ```text
-GET /api/frame-query-attention/{job_id}?segment=0&frame=0&layer=0&head=kv:0&scope=frame
+GET /api/frame-query-attention/{job_id}?segment=0&frame=0&layer=0&head=kv:0&scope=frame&strategy=frame_info_nucleus
 ```
 
 `layer` 支持 `all` 或从 0 开始的层号，frame 必须属于 segment。
-可选 `head` 为 `all`（默认）、`kv:<kv_head>`（从 0 开始的 KV head GQA 组）或从 0 开始的 Query head 编号；可选 `scope` 为 `segment`（默认）或 `frame`。
-返回 `pre_softmax`、`post_softmax`、`pre_frame_mean`、`post_frame_mean`、`frame_masses`、`segment_mass` 与计算口径，
-另含 `scope`、`head`、`head_mode`、`query_heads`、`kv_heads` 和 `kv_head`。CSV 增加 `query_head`、`kv_head` 和 `scope` 列。
-已有帧均值 Q 与 Key 缓存可直接计算单 head 分布，无需额外保存模型状态。
-旧缓存缺少帧均值 Q 时需重启服务、刷新页面并重新生成观察数据。
-普通观察使用完整视频 prefill，实际压缩使用流式上下文；公式一致，Q/K 数值不保证一致。
+可选 `head` 为 `all`（默认）、`kv:<kv_head>`（从 0 开始的 KV head GQA 组）或从 0 开始的 Query head 编号；可选 `scope` 为 `segment`（默认）或 `frame`；可选 `strategy` 为 `frame_mean_query`（默认）或 `frame_info_nucleus`。
+返回 `pre_softmax`、`post_softmax`、`pre_frame_mean`、`post_frame_mean`、`frame_masses`、`segment_mass`、`scoring_strategy`、`pruning_rule`（`frame_info_nucleus` 时另含布尔数组 `pre_pruned`）与计算口径，
+另含 `scope`、`head`、`head_mode`、`query_heads`、`kv_heads` 和 `kv_head`。CSV 记录 `query_head`、`kv_head`、`scope` 与 `scoring_strategy` 列。
+旧缓存若缺少 `token_values/` 或 `frame_query_vars/`，仍可正常浏览 `frame_mean_query`，切换 `frame_info_nucleus` 时需重启服务、刷新页面并重新生成观察数据。
+普通观察使用完整视频 prefill，实际压缩使用流式上下文；公式一致，Q/K/V 数值不保证一致。
 
 ## 原末尾窗口注意力计算口径
 
@@ -332,7 +333,7 @@ python -m unittest discover -s tests -p 'test_observation*.py' -v
 
 ## KV 压缩前后对照
 
-重启服务、刷新页面，在左侧「观察输入」选择 **KV 压缩前后对照**。设置 FP16-token 等价 memory budget（默认 1024）、recent 帧数（默认 2）、检索帧数上限（默认 64）和段帧数上限（默认 32），再点击「运行压缩对照」。EMA 和 summary 参数沿用左侧输入；默认 summary 策略分段并生成摘要，不受注意力观察的启用复选框影响。`frame_mean_query` 在 layer/head 两种粒度下均可通过「评分范围」切换原 Segment 分段评分与逐帧独立评分，默认保留 Segment。
+重启服务、刷新页面，在左侧「观察输入」选择 **KV 压缩前后对照**。设置 FP16-token 等价 memory budget（默认 1024）、recent 帧数（默认 2）、检索帧数上限（默认 64）和段帧数上限（默认 32），再点击「运行压缩对照」。EMA 和 summary 参数沿用左侧输入；默认 summary 策略分段并生成摘要，不受注意力观察的启用复选框影响。`frame_mean_query` 与 `frame_info_nucleus` 在 layer/head 两种粒度下均可通过「评分范围」切换原 Segment 分段评分与逐帧独立评分，默认保留 Segment。
 
 ### KV head 检索选帧与层并集对照
 
@@ -357,28 +358,29 @@ python -m observation.plot_head_retrieval "results/rvs_observation/<任务ID>/re
 
 压缩前固定使用未压缩的矩形 KV 基线，所选粒度只作用于压缩后。预算触发、recent 保护、渐进降位和整帧淘汰规则共用原流程。结果缓存按粒度区分；实时进度及最终结果标题显示所选模式。`runs.before/after` 和每个 `timeline` 状态点记录 `compression_enabled`、`compression_granularity`，完整 JSON 可核对实际执行配置。
 
-「Token 评分策略」支持 `summary`（默认）和 `frame_mean_query`。后者使用每帧的 RoPE 前 Q 均值，
-选择「帧均值 Query」后，层级共享和逐 KV head 两种粒度均显示「评分范围」开关，默认 **Segment 分段评分（原流程）**：
-使用视觉 EMA 和分段帧数确定边界，段内帧 Query 对整段 Key 评分，再平均 Query 帧维；
+「Token 评分策略」支持 `summary`（默认）、`frame_mean_query` 和 `frame_info_nucleus`。其中 `frame_mean_query` 使用每帧 RoPE 前 Q 均值计算 softmax 前分数并以均分为高低分区阈值；`frame_info_nucleus` 进一步结合帧内 Q 均值与方差（Tempered Log-MGF $\pi_t$）及 RoPE 前 Value 残差范数计算 Value-Innovation $\psi_t = \pi_t \|v_t - \bar{y}\|_2$，按无超参 Scheffé $L_1$ 均值准则划分高低分区（`method.compression_score="value_innovation_scheffe"`）。
+选择「帧均值 Query」或「信息核 Value-Innovation」后，层级共享和逐 KV head 两种粒度均显示「评分范围」开关，默认 **Segment 分段评分（原流程）**：
+使用视觉 EMA 和分段帧数确定边界，段内帧 Query 统计对整段 token 评分；
 层级共享聚合全部 heads，逐 KV head 仅聚合同一 GQA 组的 Q heads。
-切换为 **逐帧独立评分** 后，每帧只对本帧 K 评分，不运行分段器；head 聚合方式仍由所选粒度决定。
+切换为 **逐帧独立评分** 后，每帧只对本帧 token 评分，不运行分段器；head 聚合方式仍由所选粒度决定。
 此时显示「评分批处理帧数 N」，默认 1，可设为任意正整数：累积 N 帧后统一评分、分区和检查预算，
-帧间评分仍独立；末尾不足 N 帧会在问答前提交。N 越大，常规评分提交间隔和临时 Q/K 内存可能增大；预算逐帧检查，达到阈值会提前提交。
+帧间评分仍独立；末尾不足 N 帧会在问答前提交。N 越大，常规评分提交间隔和临时 Q/K/V 工作内存可能增大；预算逐帧检查，达到阈值会提前提交。
 实时进度和结果标题显示批处理帧数，结果 JSON 的 `config.frame_score_batch_size` 记录配置，
 提交记录的 `scored_frames` 记录实际处理帧数。结果 JSON 的 `config.scoring_scope` 记录 `segment` 或 `frame`。
-Segment 模式及其他评分组合隐藏 N 设置，服务端按默认 1 归一化。
-使用 **softmax 前**分数，按所选粒度逐层逐帧计算 token 均分阈值，等于均分归为高分。
-新策略跳过摘要模型加载、摘要生成和文字 Q 提取，忽略摘要模型配置；对应阶段显示“未启用”。
-帧均值 Query 的 Segment 模式只使用视觉 EMA 与帧数限制，不受摘要上下文容量约束；逐帧模式不使用这些分段参数。
-帧均值 Q 计入临时工作内存，提交后释放，
-不计入持久 KV 预算。API `POST /api/jobs` 增加 `scoring_strategy`，配置、提交记录和结果 JSON 记录策略。
-评分异常按当前待处理帧全高分保留，OOM 和取消继续传播。新策略热图位于普通观察页。
+Segment 模式及 `summary` 评分隐藏 N 设置，服务端按默认 1 归一化。
+两种免摘要策略均跳过摘要模型加载、摘要生成和文字 Q 提取，忽略摘要模型配置；对应阶段显示“未启用”。
+免摘要策略的 Segment 模式只使用视觉 EMA 与帧数限制，不受摘要上下文容量约束；逐帧模式不使用这些分段参数。
+帧级 Q 统计计入临时工作内存，提交后释放，
+不计入持久 KV 预算。API `POST /api/jobs` 支持 `scoring_strategy`，配置、提交记录和结果 JSON 记录策略。
+评分异常按当前待处理帧全高分保留，OOM 和取消继续传播。两种免摘要策略的空间热图均位于普通观察页。
+
+「码率-失真策略」（API：`rate_policy`）支持 `legacy`（原启发式，默认）和 `info_bottleneck`（信息瓶颈下凸包）。当 `compression_granularity="head"` 且未开启 CPU 卸载时，`info_bottleneck` 利用对角 Fisher 敏感度、层历史 Welford 校准的一阶 Value 创新幅度与前缀惊奇度，在真实槽位释放字节空间构建率失真下凸包（Lower Convex Hull），在全局拉格朗日斜率下联合执行多档跳变降位（如 `16→4`、`8→0`，自动排除极少 token 槽位元数据体积倒增的无效打包），页面自动禁用仅作用于 `legacy` 策略的失真幂次与新颖度截断/幂次输入；当处于 `layer` 粒度或开启 CPU 卸载时自动回退原帧级预算控制，互不干扰。基线侧固定为未压缩且 `rate_policy="legacy"`。
 
 结果包含：
 
 - **显存**：持久 KV 张量字节、编码前缀反量化工作内存（`encoding_prefix_working_bytes`）、编码结束时 `torch.cuda.memory_allocated`、全程 `max_memory_allocated` 分别比较；显示节省量、比例及可拖动的逐帧曲线。负的节省量表示增加。顶部卡片同时报告整帧淘汰数与逐 head 淘汰数（`evicted_head_frames`）以及 `head_bits`（`16/8/4/2/0`）分布。
 - **开销**：共 18 个互斥阶段，除原有阶段外新增 `encoding_prefix`（编码前缀反量化与整理）、`budget_planning`（金字塔预算规划）和 `head_budget_update`（逐 head 降位与淘汰融合更新），且 `frame_score_batch_size=1` 单次快速路径同样归入 `segment_commit` 子阶段。CUDA 在边界同步，父阶段扣除子阶段。
-- **金字塔参数与调度诊断**：`mode="compression"` 支持透传 `qa_budget_tokens`、`qa_decay`（默认 0.9）、`distortion_exponent`（默认 1.25）、`novelty_clamp`（默认 4.0）和 `novelty_power`（默认 1.0），全部进入缓存指纹；`head` 粒度压缩结束后导出 `runs.after.head_rate_diagnostics`，展示各 `(Layer, KV Head)` 的位宽分布、均值新颖度、`r8`、`qa_prob` 与 `hits` 并支持下载完整 JSON。
+- **金字塔参数与调度诊断**：`mode="compression"` 支持透传 `rate_policy`（默认 `"legacy"`，可选 `"info_bottleneck"`）、`qa_budget_tokens`、`qa_decay`（默认 0.9）、`distortion_exponent`（默认 1.25）、`novelty_clamp`（默认 4.0）和 `novelty_power`（默认 1.0），全部进入缓存指纹；`head` 粒度压缩结束后导出 `runs.after.head_rate_diagnostics`，展示各 `(Layer, KV Head)` 的位宽分布、均值新颖度、`r8`、`qa_prob`、`hits`，并在 `info_bottleneck` 策略下额外展示下凸包跳档次数（`hull_skips`）、均值前缀惊奇度（`mean_prefix_surprise`）、均值 Value 能量（`mean_val_energy`）及逐帧 `prefix_surprise` / `val_energy` / `target_bits`，支持下载完整 JSON。
 - **每帧缓存状态与长视频增量快照**：支持按层和单个 **KV Head** 查看，区分「低分 token 剪枝」与「单 head 0-bit 淘汰」，并提供当前快照的 **`Layer × KV Head` 金字塔位宽分布矩阵**。当视频超过 64 帧时，后端对 `timeline` 自动启用增量帧状态（`frame_states_delta`，每 32 帧及末尾写入关键帧），避免 $O(T^2 \cdot L \cdot H)$ 的序列化与 JSON 体积膨胀；前端自动透明还原。
 - **问答激活同步**：多问题问答将各 `(layer, KV head)` 真实检索激活 `head_activations` 回写至 `record_activation`，与 `StreamingRuntime.ask()` 保持一致。
 - **回答**：支持勾选多个标注问题，或输入自定义问题（每行一个），合计 1–32 题。每侧只编码一次视频，在最后一帧后按列表顺序独立回答，共用视频缓存，不带入上一题的回答。通过问题下拉框切换压缩前后回答、命中帧及生成终止原因；参考答案只用于展示，不作为输入。
@@ -393,9 +395,9 @@ Segment 模式及其他评分组合隐藏 N 设置，服务端按默认 1 归一
 计时不含模型加载和视频解码，属于单次、基线先执行的配对测量；首次 kernel 初始化会影响耗时。两侧测量前各自清理 allocator 缓存并重置峰值，避免把第一侧的显存峰值带到第二侧。预算过小会在对应侧显示错误；CUDA OOM 直接终止任务，不触发摘要重试，也不伪造节省值。取消任务不发布完整结果。
 
 API 沿用 `POST /api/jobs`，设置 `mode="compression"` 及 `compression_budget_tokens`、`compression_recent_frames`、`compression_topk`、`compression_max_segment_frames`。结果 `compression_experiment` 包含 `runs.before/after`、`memory`、`stages`、逐帧 `timeline` 和提交记录。JSON 导出包含全部口径和配置。缓存指纹包含压缩算法源码及参数，修改量化或策略代码后自动重新计算。
-`scoring_strategy="frame_mean_query"` 时，`compression_granularity="layer"` 或 `"head"` 均可传
+`scoring_strategy` 为 `"frame_mean_query"` 或 `"frame_info_nucleus"` 时，`compression_granularity="layer"` 或 `"head"` 均可传
 `scoring_scope="segment"`（默认，原流程）或 `"frame"`（逐帧模式）。逐帧模式可传
-`frame_score_batch_size`（正整数，默认 1）；两种模式以及逐帧模式的不同 N 使用不同结果缓存。
+`frame_score_batch_size`（正整数，默认 1）；两种模式、不同 `rate_policy` 以及逐帧模式的不同 N 使用不同结果缓存。
 
 压缩参数区的「摘要模型」提供主模型（默认）、LLaVA-OneVision 0.5B、自定义 OneVision 三种选择。
 自定义路径支持 Hugging Face ID 或本地目录；API 使用 `summarizer_model_path`，默认 `null`。
@@ -467,13 +469,13 @@ CUDA 分配量及峰值包含压缩侧新增权重；持久 KV 预算不包含�
 在项目根目录、已有模型权重和 EgoSchema 视频的 CUDA 环境中执行：
 
 ```bash
-python -m observation.head_budget --device cuda:0
+python -m observation.head_budget --device cuda:0 --scoring-strategy frame_info_nucleus --scoring-scope frame --rate-policy info_bottleneck
 python -m observation.plot_head_budget results/head_budget_observation
 ```
 
 第一条命令顺序运行校准、评估、绘图。完整视频写完后原子保存，中断后可用相同参数续跑。第二条命令只读取保存的实测数据并重新出图。其他样本量、配额或种子使用独立的 `--output` 目录。公开标签来自 `data/egoschema/Subset/test-00000-of-00001.parquet`，按视频 ID 排序后以固定种子抽样。默认 4 个视频用于估计固定配额，另 16 个视频各一道五选一题用于评估。
 
-- **候选和分数**　OneVision 7B 使用 SuPr-KV 的 `head + frame_mean_query + frame` 压缩配置。以 0.5 FPS 采样完整视频，持久缓存预算 8192，每个 head 保留 2 个近期帧。对每个 Q head 和问题 token，分别计算历史帧代表向量、近期帧代表向量（两者均加 `log(token_count)` 权重）、按前缀长度重定位的 sink token 以及因果可见问题 token 的缩放点积并做完整 prompt softmax；随后切出历史帧概率列，沿问题 token 与同一 KV head 对应的 GQA Q heads 求均值。默认每层 4 个 KV head、每 head 平均 30 个历史名额，展平后的总额为 120。每个被选的 head 只读自己对应的帧，按时间顺序重建该 head 的 RoPE 坐标。所有策略均使用足以容纳可能最长 head 的问答窗口。
+- **候选和分数**　OneVision 7B 默认使用 SuPr-KV 的 `head + frame_mean_query + frame + legacy` 压缩配置（可通过 `--scoring-strategy`、`--scoring-scope`、`--rate-policy` 切换 `frame_info_nucleus` 与 `info_bottleneck`）。以 0.5 FPS 采样完整视频，持久缓存预算 8192，每个 head 保留 2 个近期帧。对每个 Q head 和问题 token，分别计算历史帧代表向量、近期帧代表向量（两者均加 `log(token_count)` 权重）、按前缀长度重定位的 sink token 以及因果可见问题 token 的缩放点积并做完整 prompt softmax；随后切出历史帧概率列，沿问题 token 与同一 KV head 对应的 GQA Q heads 求均值。默认每层 4 个 KV head、每 head 平均 30 个历史名额，展平后的总额为 120。每个被选的 head 只读自己对应的帧，按时间顺序重建该 head 的 RoPE 坐标。所有策略均使用足以容纳可能最长 head 的问答窗口。
 - **注意力覆盖**　对同一个压缩快照执行一次全候选检索前向。逐层读取实际重定位后的 K 和因果可见的问题 K，以相同的 Q、位置和 `1/sqrt(d)` 计算 token softmax，然后按帧求和、平均问题 token 和 GQA 组。记录历史总质量、按检索概率排序的累积覆盖率，以及均匀配额的下一帧占全部注意力的比例。额外在同一次前向中比较相同名额的等额、动态和真实注意力上界；该上界只衡量可覆盖的历史注意力。
 - **单层配额交换**　从逐头等额的实际检索缓存出发，在第 6、13、20 层分别单独交换 4 个名额。遍历有方向的 head 对，选择“接收方候补帧概率之和减去转出方末尾帧概率之和”最大的方向，并与反向和其余方向中固定种子抽取的一对比较。其余层精确复用该题等额选帧；每次重新执行含选项的完整问答提示前向。效应量为正确选项相对最强错误选项的 log 概率差相对于等额的变化。模型隐状态保持 FP16，五个选项的输出投影与 log-softmax 使用 FP32，以分辨微小变化。
 - **端到端对比**　分别运行原版共享（原始检索分数）、概率共享（完整 prompt softmax 切出历史列并在各 head 间取均值后共享帧）、逐头等额、完整 prompt softmax 后切出历史列展平的动态配额、按独立校准视频平均占比得到的逐层固定配额。每个策略独立执行所有层的检索和贪心回答，最多生成 16 个 token。报告生成答案准确率、分差和每题所有层合计的视觉 head-token 数（包含近期帧）。由于 sink、近期帧与因果问题参与同一 softmax 分母，各 head 的历史概率行和自动反映其对历史的总关注度。用固定配额对照检验逐题动态分配的额外价值。

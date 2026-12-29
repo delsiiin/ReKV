@@ -218,17 +218,20 @@ def frame_info_nucleus_scores(query_stats, keys, values, *, headwise=True, frame
                 & torch.isfinite(k_t).all() & torch.isfinite(v_t).all()):
             raise ValueError('Nonfinite frame Q/K/V')
         group = q_heads // kv_heads
+        qm_g = q_mean.reshape(len(keys), kv_heads, group, dim)
+        qv_g = q_var.reshape(len(keys), kv_heads, group, dim)
         if frame_local:
-            q_hat = q_mean.reshape(len(keys), kv_heads, group, dim).mean(dim=2)
-            q_var_hat = q_var.reshape(len(keys), kv_heads, group, dim).mean(dim=2)
+            # Full Law of Total Variance across the G query heads sharing each KV head:
+            # Var(q | frame, kv_head) = E_g[Var(q | g)] + Var_g(E[q | g]).
+            q_hat = qm_g.mean(dim=2)
+            q_var_hat = (qv_g.mean(dim=2) + (qm_g - q_hat.unsqueeze(2)).square().mean(dim=2)).clamp(min=0.0)
         else:
-            # Segment-wide query prior: pool mean & total variance (law of total variance) across segment frames.
-            qm_g = q_mean.reshape(len(keys), kv_heads, group, dim)
-            qv_g = q_var.reshape(len(keys), kv_heads, group, dim)
-            seg_mean = qm_g.mean(dim=0, keepdim=True)
-            seg_var = qv_g.mean(dim=0, keepdim=True) + (qm_g - seg_mean).square().mean(dim=0, keepdim=True)
-            q_hat = seg_mean.mean(dim=2).expand(len(keys), -1, -1)
-            q_var_hat = seg_var.mean(dim=2).expand(len(keys), -1, -1)
+            # Segment-wide query prior: full Law of Total Variance across (segment frames x GQA heads).
+            seg_mean = qm_g.mean(dim=(0, 2), keepdim=True)
+            seg_var = (qv_g.mean(dim=(0, 2), keepdim=True)
+                       + (qm_g - seg_mean).square().mean(dim=(0, 2), keepdim=True)).clamp(min=0.0)
+            q_hat = seg_mean.squeeze(2).expand(len(keys), -1, -1)
+            q_var_hat = seg_var.squeeze(2).expand(len(keys), -1, -1)
 
         k_ref = k_t[:, :, :1, :]
         k_mean = k_ref + (k_t - k_ref).mean(dim=2, keepdim=True)
@@ -243,10 +246,17 @@ def frame_info_nucleus_scores(query_stats, keys, values, *, headwise=True, frame
         pi = torch.softmax(logits, dim=-1)
         v_ref = v_t[:, :, :1, :]
         y_mean = v_ref.squeeze(2) + torch.einsum('fhn,fhnd->fhd', pi, v_t - v_ref)
-        psi = pi * (v_t - y_mean.unsqueeze(2)).norm(dim=-1)
+        v_dev = (v_t - y_mean.unsqueeze(2)).norm(dim=-1)
+        psi = pi * v_dev
         if not torch.isfinite(psi).all():
             raise ValueError('Nonfinite frame information-nucleus scores')
-        return psi.mean(dim=1) if not headwise else psi
+        if not headwise:
+            # Normalize each KV head by its pi-weighted RMS Value dispersion before cross-head averaging
+            # so arbitrary pre-o_proj per-head Value scales (v_h -> alpha_h * v_h + b_h) stay dimensionless.
+            head_disp = torch.sqrt((pi * v_dev.square()).sum(dim=-1, keepdim=True).clamp(min=0.0))
+            psi_norm = torch.where(head_disp > 1e-12, psi / head_disp.clamp(min=1e-12), torch.zeros_like(psi))
+            return psi_norm.mean(dim=1)
+        return psi
 
 
 def compute_info_nucleus_mask(psi):

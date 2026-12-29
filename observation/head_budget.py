@@ -419,6 +419,10 @@ def main():
     parser.add_argument('--topk', type=int, default=32)
     parser.add_argument('--recent', type=int, default=2)
     parser.add_argument('--budget-tokens', type=int, default=8192)
+    parser.add_argument('--scoring-strategy', choices=('summary', 'frame_mean_query', 'frame_info_nucleus'),
+                        default='frame_mean_query')
+    parser.add_argument('--scoring-scope', choices=('segment', 'frame'), default='frame')
+    parser.add_argument('--rate-policy', choices=('legacy', 'info_bottleneck'), default='legacy')
     parser.add_argument('--swap', type=int, default=4)
     parser.add_argument('--layers', type=int, nargs='+', default=[6, 13, 20])
     args = parser.parse_args()
@@ -431,10 +435,12 @@ def main():
     path = Path(args.model)
     if not path.is_dir():
         path = Path(hf_hub_download(args.model, 'config.json', local_files_only=True)).parent
+    scope = args.scoring_scope if args.scoring_strategy in ('frame_mean_query', 'frame_info_nucleus') else 'segment'
     config = asdict(StreamingConfig(model_path=str(path), device=args.device, topk=args.topk,
                                     recent_frames=args.recent, budget_tokens=args.budget_tokens,
-                                    scoring_strategy='frame_mean_query', compression_granularity='head',
-                                    scoring_scope='frame', frame_score_batch_size=8))
+                                    scoring_strategy=args.scoring_strategy, compression_granularity='head',
+                                    scoring_scope=scope, frame_score_batch_size=8 if scope == 'frame' else 1,
+                                    rate_policy=args.rate_policy))
     args.output.mkdir(parents=True, exist_ok=True)
     code_hash = hashlib.sha256(
         Path(__file__).read_bytes() + (ROOT / 'model/suprkv/cache.py').read_bytes()

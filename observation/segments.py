@@ -75,11 +75,29 @@ def capture_queries(decoder, callback, check_cancel=lambda: None):
 
 
 @contextmanager
-def capture_token_states(decoder, callback, check_cancel=lambda: None, *, include_queries=False):
+def capture_values(decoder, callback, check_cancel=lambda: None):
+    """Capture v_proj output before head reshape, without modifying outputs."""
+    handles = []
+    try:
+        for index, layer in enumerate(decoder.layers):
+            def hook(module, inputs, output, index=index):
+                check_cancel()
+                callback(index, output)
+            handles.append(layer.self_attn.v_proj.register_forward_hook(hook))
+        yield
+    finally:
+        for handle in handles:
+            handle.remove()
+
+
+@contextmanager
+def capture_token_states(decoder, callback, check_cancel=lambda: None, *, include_queries=False, include_values=False):
     with capture_keys(decoder, lambda layer, x: callback('key', layer, x), check_cancel), \
             capture_hidden_states(decoder, lambda layer, x: callback('hidden', layer, x), check_cancel), \
             (capture_queries(decoder, lambda layer, x: callback('query', layer, x), check_cancel)
-             if include_queries else nullcontext()):
+             if include_queries else nullcontext()), \
+            (capture_values(decoder, lambda layer, x: callback('value', layer, x), check_cancel)
+             if include_values else nullcontext()):
         yield
 
 
@@ -177,9 +195,9 @@ def cosine_matrix(text, visual):
     return [[float(x) if np.isfinite(x) else None for x in row] for row in output]
 
 
-STATE_DIRECTORIES = {'key': 'token_keys', 'hidden': 'token_hidden', 'query': 'token_queries',
+STATE_DIRECTORIES = {'key': 'token_keys', 'value': 'token_values', 'hidden': 'token_hidden', 'query': 'token_queries',
                      'key_rope': 'token_keys_rope', 'query_rope': 'token_queries_rope',
-                     'frame_query': 'frame_query_means'}
+                     'frame_query': 'frame_query_means', 'frame_query_var': 'frame_query_vars'}
 
 
 class TokenStateStore:
@@ -209,6 +227,15 @@ class TokenStateStore:
         selected = queries[0, frames[0]['token_start']:frames[-1]['token_end']]
         means = selected.reshape(len(frames), count, -1).float().mean(dim=1)
         self.write(f'video-{layer}.npy', means)
+
+    def frame_query_vars(self, layer, queries, frames):
+        count = frames[0]['token_end'] - frames[0]['token_start']
+        selected = queries[0, frames[0]['token_start']:frames[-1]['token_end']].reshape(len(frames), count, -1).float()
+        q_ref = selected[:, :1, :]
+        dq = selected - q_ref
+        dq_mean = dq.mean(dim=1)
+        var = ((dq * dq).mean(dim=1) - dq_mean * dq_mean).clamp(min=0.0)
+        self.write(f'video-{layer}.npy', var)
 
 
 def token_similarity(directory, result, summary_index, frame_index, layer, representation='key'):
@@ -299,13 +326,92 @@ def mean_segment_attention(query, key, heads, kv_heads, query_chunk=32, key_mask
     return before / (len(selected_heads) * len(query)), after / (len(selected_heads) * len(query))
 
 
-def frame_query_attention(directory, result, segment_index, frame_index, layer, head='all', scope='segment'):
-    """Frame-mean pre-RoPE Q attends to image keys in its own segment or own frame."""
+def mean_frame_info_nucleus(q_mean, q_var, key, value, heads, kv_heads, *, scope='frame', head_mode='all',
+                            selected_head=None, kv_head=None):
+    """Tempered Log-MGF attention `pi` and Value-Innovation score `psi = pi * ||v - y_mean||_2`."""
+    q_mean = np.asarray(q_mean, dtype=np.float64)
+    q_var = np.asarray(q_var, dtype=np.float64)
+    key = np.asarray(key, dtype=np.float64)
+    value = np.asarray(value, dtype=np.float64)
+    if (q_mean.ndim != 2 or q_var.shape != q_mean.shape or key.ndim != 3 or value.shape != key.shape
+            or min(q_mean.shape) < 1 or min(key.shape) < 1 or key.shape[0] != q_mean.shape[0]
+            or heads < 1 or kv_heads < 1 or heads % kv_heads
+            or q_mean.shape[1] % heads or key.shape[2] % kv_heads
+            or q_mean.shape[1] // heads != key.shape[2] // kv_heads):
+        raise ValueError('Invalid Q/K/V dimensions or GQA head configuration for frame_info_nucleus')
+    if not (np.isfinite(q_mean).all() and np.isfinite(q_var).all()
+            and np.isfinite(key).all() and np.isfinite(value).all()):
+        raise ValueError('Information-nucleus scoring requires finite Q/K/V states')
+    frames, count, _ = key.shape
+    dim = q_mean.shape[1] // heads
+    group = heads // kv_heads
+    qm = q_mean.reshape(frames, heads, dim)
+    qv = np.maximum(q_var.reshape(frames, heads, dim), 0.0)
+    k = key.reshape(frames, count, kv_heads, dim).transpose(0, 2, 1, 3)
+    v = value.reshape(frames, count, kv_heads, dim).transpose(0, 2, 1, 3)
+
+    if head_mode == 'query':
+        q_idx = int(selected_head)
+        kh = q_idx // group
+        qm_g = qm[:, q_idx:q_idx + 1, None, :]
+        qv_g = qv[:, q_idx:q_idx + 1, None, :]
+        k_sub = k[:, kh:kh + 1, :, :]
+        v_sub = v[:, kh:kh + 1, :, :]
+    elif head_mode == 'kv_group':
+        kh = int(kv_head)
+        qm_g = qm.reshape(frames, kv_heads, group, dim)[:, kh:kh + 1, :, :]
+        qv_g = qv.reshape(frames, kv_heads, group, dim)[:, kh:kh + 1, :, :]
+        k_sub = k[:, kh:kh + 1, :, :]
+        v_sub = v[:, kh:kh + 1, :, :]
+    else:
+        qm_g = qm.reshape(frames, kv_heads, group, dim)
+        qv_g = qv.reshape(frames, kv_heads, group, dim)
+        k_sub = k
+        v_sub = v
+
+    if scope == 'frame':
+        q_hat = qm_g.mean(axis=2)
+        q_var_hat = np.maximum(qv_g.mean(axis=2) + np.square(qm_g - q_hat[:, :, None, :]).mean(axis=2), 0.0)
+    else:
+        seg_mean = qm_g.mean(axis=(0, 2), keepdims=True)
+        seg_var = np.maximum(
+            qv_g.mean(axis=(0, 2), keepdims=True) + np.square(qm_g - seg_mean).mean(axis=(0, 2), keepdims=True),
+            0.0,
+        )
+        q_hat = np.broadcast_to(seg_mean.squeeze(2), (frames, qm_g.shape[1], dim))
+        q_var_hat = np.broadcast_to(seg_var.squeeze(2), (frames, qm_g.shape[1], dim))
+
+    k_ref = k_sub[:, :, :1, :]
+    k_mean = k_ref + (k_sub - k_ref).mean(axis=2, keepdims=True)
+    dk = k_sub - k_mean
+    m_t = (dk * q_hat[:, :, None, :]).sum(axis=-1) / np.sqrt(dim)
+    s_sq = np.maximum((dk * dk * q_var_hat[:, :, None, :]).sum(axis=-1) / float(dim), 0.0)
+    temp_sq = 1.0 + (m_t * m_t + s_sq).mean(axis=-1, keepdims=True)
+    inv_temp = 1.0 / np.sqrt(temp_sq)
+    logits = m_t * inv_temp + 0.5 * np.log1p(s_sq / temp_sq)
+    shifted = logits - logits.max(axis=-1, keepdims=True)
+    pi = np.exp(shifted)
+    pi /= pi.sum(axis=-1, keepdims=True)
+    v_ref = v_sub[:, :, :1, :]
+    y_mean = v_ref.squeeze(2) + np.einsum('fhn,fhnd->fhd', pi, v_sub - v_ref)
+    v_dev = np.linalg.norm(v_sub - y_mean[:, :, None, :], axis=-1)
+    psi = pi * v_dev
+    if head_mode == 'all':
+        head_disp = np.sqrt(np.maximum((pi * np.square(v_dev)).sum(axis=-1, keepdims=True), 0.0))
+        psi = np.where(head_disp > 1e-12, psi / np.maximum(head_disp, 1e-12), 0.0)
+    return psi.mean(axis=1).reshape(-1), pi.mean(axis=1).reshape(-1)
+
+
+def frame_query_attention(directory, result, segment_index, frame_index, layer, head='all', scope='segment',
+                          strategy='frame_mean_query'):
+    """Frame-mean Q or Stage-1 Information-Nucleus attends to image keys/values in its segment or frame."""
     experiment = result.get('segment_experiment', {})
     if 'frame_query_attention' not in experiment:
         raise ValueError('Frame Query means are unavailable; regenerate the observation')
     if scope not in ('segment', 'frame'):
         raise ValueError('Invalid scope; expected segment or frame')
+    if strategy not in ('frame_mean_query', 'frame_info_nucleus'):
+        raise ValueError('Invalid strategy; expected frame_mean_query or frame_info_nucleus')
     segments = experiment['segments']
     for value, upper, name in [(segment_index, len(segments), 'segment'),
                                 (frame_index, len(result['frames']), 'frame')]:
@@ -350,25 +456,66 @@ def frame_query_attention(directory, result, segment_index, frame_index, layer, 
         try:
             q = np.load(Path(directory) / 'frame_query_means' / f'video-{index}.npy', mmap_mode='r', allow_pickle=False)
             k = np.load(Path(directory) / 'token_keys' / f'video-{index}.npy', mmap_mode='r', allow_pickle=False)
+            if strategy == 'frame_info_nucleus':
+                q_var = np.load(Path(directory) / 'frame_query_vars' / f'video-{index}.npy', mmap_mode='r', allow_pickle=False)
+                v = np.load(Path(directory) / 'token_values' / f'video-{index}.npy', mmap_mode='r', allow_pickle=False)
         except FileNotFoundError as exc:
-            raise ValueError('Frame Q/K states are unavailable; regenerate the observation') from exc
+            msg = ('Frame Q/K/V states for frame_info_nucleus are unavailable; regenerate the observation'
+                   if strategy == 'frame_info_nucleus'
+                   else 'Frame Q/K states are unavailable; regenerate the observation')
+            raise ValueError(msg) from exc
         if (q.ndim != 2 or q.shape[0] != len(result['frames']) or k.ndim != 3
                 or k.shape[:2] != (len(result['frames']), count)):
             raise ValueError('Stored frame Q/K dimensions do not match the result')
-        logits, probabilities = mean_segment_attention(q[first:last], k[first:last].reshape(total, -1),
-                                                       heads, kv_heads, head=selected_head)
-        before += logits
-        after += probabilities
+        if strategy == 'frame_info_nucleus':
+            if q_var.shape != q.shape or v.shape != k.shape:
+                raise ValueError('Stored frame Q-var/V dimensions do not match the result')
+            psi, pi = mean_frame_info_nucleus(
+                q[first:last], q_var[first:last], k[first:last], v[first:last],
+                heads, kv_heads, scope=scope, head_mode=head_mode,
+                selected_head=selected_head if head_mode == 'query' else None, kv_head=kv_head,
+            )
+            before += psi
+            after += pi
+        else:
+            logits, probabilities = mean_segment_attention(q[first:last], k[first:last].reshape(total, -1),
+                                                           heads, kv_heads, head=selected_head)
+            before += logits
+            after += probabilities
     before /= len(selected)
     after /= len(selected)
     offset = (frame_index - first) * count
     pre, post = before[offset:offset + count], after[offset:offset + count]
     if head_mode == 'all':
-        head_desc = 'all heads'
+        head_desc = 'all KV heads' if strategy == 'frame_info_nucleus' else 'all heads'
     elif head_mode == 'kv_group':
         head_desc = f'the GQA query group of KV head {kv_head}'
     else:
         head_desc = 'the selected Query head'
+    if strategy == 'frame_info_nucleus':
+        mean_psi = float(pre.mean())
+        max_psi = float(pre.max())
+        is_flat = max_psi <= mean_psi * (1.0 + 1e-6)
+        pre_pruned = [i != 0 for i in range(count)] if is_flat else [bool(val <= mean_psi) for val in pre]
+        return dict(
+            segment_index=segment_index, frame_index=frame_index, layer=layer, rope='pre',
+            scope=scope, head=head, head_mode=head_mode, query_heads=heads, kv_heads=kv_heads,
+            kv_head=kv_head,
+            query_count=last - first, image_tokens=count, segment_tokens=total,
+            frame_token_start=result['frames'][frame_index]['token_start'],
+            pre_softmax=pre.tolist(), post_softmax=post.tolist(),
+            pre_frame_mean=mean_psi, post_frame_mean=float(post.mean()),
+            pre_pruned=pre_pruned, pruning_rule='scheffe',
+            frame_masses=[dict(frame_index=first + i, mass=float(row.sum()))
+                          for i, row in enumerate(after.reshape(-1, count))],
+            segment_mass=float(after.sum()), scoring_strategy='frame_info_nucleus',
+            normalization=('per frame and head: Tempered Log-MGF softmax over image tokens in each frame '
+                           + ('using frame-local Query mean/variance' if scope == 'frame'
+                              else 'using segment-pooled Law-of-Total-Variance Query prior')),
+            aggregation=f'separate mean of Value-Innovation psi and Tempered Log-MGF pi over {head_desc} and selected layers',
+            compression_score='value_innovation_scheffe; keep psi > mean(psi) with 1-token flat-frame anchor',
+            positional_encoding='pre-RoPE centered Q/K and unrotated V; no rotation applied',
+        )
     return dict(segment_index=segment_index, frame_index=frame_index, layer=layer, rope='pre',
                 scope=scope, head=head, head_mode=head_mode, query_heads=heads, kv_heads=kv_heads,
                 kv_head=kv_head,

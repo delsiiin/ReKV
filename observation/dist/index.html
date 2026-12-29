@@ -40,16 +40,19 @@
       <p class="field-note">保留淘汰时剩余的压缩 KV，检索命中后加载；已删除的低分 token 不恢复。CPU 缓存单独统计，不占压缩预算。</p>
       <p class="field-note">压缩前固定保留原精度 KV；此选项只作用于压缩后。两侧使用相同帧和问题，对比内存、耗时与回答。</p>
       <label for="compressionScoring">Token 评分策略</label>
-      <select id="compressionScoring"><option value="summary">Summary Query（默认）</option><option value="frame_mean_query">帧均值 Query（跳过摘要）</option></select>
+      <select id="compressionScoring"><option value="summary">Summary Query（默认）</option><option value="frame_mean_query">帧均值 Query（跳过摘要）</option><option value="frame_info_nucleus">信息核 Value-Innovation（跳过摘要，无参数 Scheffé 剪枝）</option></select>
       <div id="compressionScoringScopeControls" hidden>
         <label for="compressionScoringScope">评分范围</label>
         <select id="compressionScoringScope"><option value="segment">Segment 分段评分（原流程，默认）</option><option value="frame">逐帧独立评分（支持 N 帧批处理）</option></select>
-        <p class="field-note">Segment 按视觉变化和帧数分段，段内 Query 对整段 Key 评分；逐帧模式不分段，每帧 Query 只评分本帧 Key。</p>
+        <p class="field-note">Segment 按视觉变化和帧数分段，段内共享或交叉 Query 评分；逐帧模式不分段，每帧仅用本帧 Query 统计量评分本帧。</p>
       </div>
       <div id="compressionFrameBatchControls" hidden>
         <label for="compressionFrameBatchSize">评分批处理帧数 N</label><input id="compressionFrameBatchSize" type="number" value="1" min="1" step="1" required disabled>
-        <p class="field-note">每帧 Query 只评分本帧 Key。累积 N 帧后统一评分和检查压缩预算，尾部不足 N 帧也会处理。N 越大，临时内存和预算检查间隔越大；此模式不使用 EMA 或分段帧数。</p>
+        <p class="field-note">每帧独立评分本帧 token。累积 N 帧后统一评分和检查压缩预算，尾部不足 N 帧也会处理。N 越大，临时内存和预算检查间隔越大；此模式不使用 EMA 或分段帧数。</p>
       </div>
+      <label for="compressionRatePolicy">率失真降位与淘汰策略</label>
+      <select id="compressionRatePolicy"><option value="legacy">原金字塔边际失真（legacy，默认）</option><option value="info_bottleneck">信息瓶颈下凸包（info_bottleneck，逐 KV head）</option></select>
+      <p class="field-note">信息瓶颈策略使用在线前缀惊奇度、层归一化 Value 能量、Fisher 加权 r8 与 5 点下凸包跳档调度（仅在逐 KV head 且未开启 CPU 卸载时生效）。</p>
       <label for="compressionSummarizer">摘要模型</label>
       <select id="compressionSummarizer"><option value="main">主模型（默认）</option><option value="llava-hf/llava-onevision-qwen2-0.5b-ov-hf">LLaVA-OneVision 0.5B</option><option value="custom">自定义 OneVision</option></select>
       <div id="compressionSummarizerCustom" hidden><label for="compressionSummarizerPath">模型 ID 或本地目录</label><input id="compressionSummarizerPath" type="text" disabled placeholder="组织/模型名 或 /path/to/model"></div>
@@ -209,18 +212,19 @@
       <p class="tiny">RoPE 前取原生 q_proj / k_proj 输出，RoPE 后取模型实际旋转后的 Q/K，均使用原生 GQA head 对应关系。两组采用相同的 summary-Key mask。summary 仍独立编码，RoPE 使用各自输入的原生位置编号（未将 summary 重定位到视频之后）。遮罩作用于观察分布，不改变原模型 forward；这是跨输入 QK 对照，并非完整上下文中的原生注意力。</p>
     </section>
     <section id="frameQueryPanel" class="panel" hidden>
-      <div class="panel-heading"><div><h2>帧均值 Query → Key 注意力分布</h2><p id="frameQueryMeta" class="muted"></p></div><button id="exportFrameQueryCsv" class="text-button" type="button" disabled>↓ 当前帧 CSV</button></div>
+      <div class="panel-heading"><div><h2>帧 Query / 信息核 → Key-Value 评分与剪枝分布</h2><p id="frameQueryMeta" class="muted"></p></div><button id="exportFrameQueryCsv" class="text-button" type="button" disabled>↓ 当前帧 CSV</button></div>
       <div class="similarity-controls">
-        <label for="frameQueryScope">评分范围<select id="frameQueryScope"><option value="segment">Segment 分段（段内交叉）</option><option value="frame">逐帧独立（frame）</option></select></label>
+        <label for="frameQueryStrategy">评分策略<select id="frameQueryStrategy"><option value="frame_mean_query">帧均值 Query（frame_mean_query）</option><option value="frame_info_nucleus">信息核 Value-Innovation（frame_info_nucleus）</option></select></label>
+        <label for="frameQueryScope">评分范围<select id="frameQueryScope"><option value="segment">Segment 分段（段内池化/交叉）</option><option value="frame">逐帧独立（frame）</option></select></label>
         <label for="frameQueryLayer">注意力层<select id="frameQueryLayer"></select></label>
         <label for="frameQueryHead">Head / GQA 组<select id="frameQueryHead"></select></label>
         <label for="frameQuerySegment">Segment / Query 与 Key<select id="frameQuerySegment"></select></label>
         <label for="frameQueryFrame">段内图片帧<select id="frameQueryFrame"></select></label>
       </div>
-      <p class="muted">每帧图片 token 的 RoPE 前 Q 沿 token 维求均值，保留各 head。支持切换 Segment 分段与逐帧独立（frame）范围，并可选择全部 Heads 平均、单个 KV Head（GQA 组平均，对齐逐 KV head 压缩口径）或单个 Query Head。</p>
+      <p class="muted">支持对比一阶帧均值 Query（RoPE 前 Q 均值点积 K，均分阈值）与信息核 Value-Innovation（融合帧内 Q 均值与方差的 Tempered Log-MGF 调温注意力 π × Value 创新范数 ‖v − ȳ‖₂，无参数 Scheffé 支撑集 ψ &gt; mean(ψ)）。可切换 Segment / 逐帧独立范围，以及全部 Heads、单个 KV Head（GQA 组，对齐线上逐 head 剪枝公式）或单个 Query Head。</p>
       <p id="frameQueryMass" class="muted"></p><div id="frameQueryMaps"></div>
       <p id="frameQueryReadout" class="spatial-readout" aria-live="polite"></p>
-      <p class="tiny">各图独立使用当前帧 min–max 色阶，跨 head 比较请读取原始分数。逐帧 + KV Head（GQA 组平均）视图的 Softmax 前帧内均值剪枝与线上 --scoring_strategy frame_mean_query --scoring_scope frame --compression-granularity head 公式一致；普通观察来自完整视频 prefill，实际压缩来自流式上下文，Q/K 数值可能不同。</p>
+      <p class="tiny">各图独立使用当前帧 min–max 色阶，跨 head 比较请读取原始分数。逐帧 + KV Head（GQA 组）视图下的剪枝预览与线上 --scoring_strategy {frame_mean_query,frame_info_nucleus} --scoring_scope frame --compression-granularity head 公式一致；普通观察来自完整视频 prefill，实际压缩来自流式上下文，Q/K/V 数值可能不同。</p>
     </section>
     <section id="answerPanel" class="panel" hidden><div class="panel-heading"><h2>模型回答</h2><span id="answerStatus" class="tag"></span></div><p id="answerQuestion" class="answer-question"></p><div class="answer-columns"><div><div class="eyebrow">MODEL RESPONSE</div><p id="modelAnswer" class="answer-text"></p></div><div class="reference-answer"><div class="eyebrow">REFERENCE ANSWER</div><p id="referenceAnswer" class="answer-text"></p></div></div><p id="answerMeta" class="muted"></p></section>
     <details id="inputDetails" class="panel" hidden><summary>本次模型输入与采样信息</summary><pre id="inputMetadata"></pre></details>

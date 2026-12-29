@@ -66,6 +66,21 @@ assert(parameters().frame_score_batch_size === 3, 'retain batch size after switc
 $('compressionScoringScope').value = 'segment'; update();
 assert($('compressionFrameBatchSize').disabled && parameters().scoring_scope === 'segment', 'restore original segment mode');
 $('compressionScoringScope').value = 'frame'; update();
+$('compressionScoring').value = 'frame_info_nucleus'; update();
+assert(!$('compressionScoringScopeControls').hidden && !$('compressionFrameBatchControls').hidden, 'info nucleus shows scope and batch controls');
+assert(parameters().scoring_strategy === 'frame_info_nucleus' && parameters().frame_score_batch_size === 3, 'info nucleus payload');
+assert(parameters().summarizer_model_path === null && $('compressionSummarizer').disabled, 'info nucleus skips summary controls');
+assert(parameters().rate_policy === 'legacy', 'default legacy rate policy');
+$('compressionRatePolicy').value = 'info_bottleneck';
+$('compressionGranularity').value = 'head';
+$('compressionOffload').checked = false;
+update();
+assert(parameters().rate_policy === 'info_bottleneck', 'info bottleneck rate policy in payload');
+assert($('compressionDistortionExp').disabled && $('compressionNoveltyClamp').disabled && $('compressionNoveltyPower').disabled, 'IB disables legacy distortion/novelty controls');
+$('compressionOffload').checked = true; update();
+assert(!$('compressionDistortionExp').disabled && !$('compressionNoveltyClamp').disabled && !$('compressionNoveltyPower').disabled, 'offload fallback re-enables legacy controls');
+$('compressionOffload').checked = false;
+$('compressionRatePolicy').value = 'legacy';
 $('compressionScoring').value = 'summary'; update();
 assert($('compressionFrameBatchSize').disabled && !('frame_score_batch_size' in parameters()), 'summary excludes frame batch');
 assert(!$('compressionSummarizer').disabled && $('compressionSummarizerPath').required, 'restore summary controls');
@@ -125,6 +140,26 @@ e.config.scoring_scope = 'segment';
 render(result, '/result.json', false);
 assert($('compressionLabel').textContent.includes('Segment 分段评分') && !$('compressionLabel').textContent.includes('每 3 帧'), 'segment result ignores batch size');
 assert($('compressionCostTable').children[0].rows[0][2] === '未启用', 'summary stage disabled');
+e.config.scoring_strategy = 'frame_info_nucleus';
+e.config.scoring_scope = 'frame';
+e.config.frame_score_batch_size = 1;
+e.config.rate_policy = 'info_bottleneck';
+e.config.offload_enabled = false;
+globalThis.renderHeadRateDiagnostics = load(results, 'renderHeadRateDiagnostics');
+e.runs.after.head_rate_diagnostics = {
+  resident_frame_count: 2,
+  hull_skips: 5,
+  bit_distribution: {'8': 2},
+  config: {rate_policy: 'info_bottleneck', qa_decay: 0.9},
+  layer_head_summary: [[{layer: 0, head: 0, alive_frames: 2, total_resident_frames: 2,
+    bit_counts: {'8': 2}, mean_bits: 8, mean_prefix_surprise: 1.25, mean_val_energy: 3.5,
+    mean_r8: 0.12, total_qa_prob: 0.5, total_hits: 1}]],
+};
+render(result, '/result.json', false);
+assert($('compressionLabel').textContent.includes('评分：信息核 Value-Innovation'), 'info nucleus result label');
+assert($('compressionLabel').textContent.includes('率失真：信息瓶颈下凸包'), 'info bottleneck result label');
+assert(!$('compressionRateDiagPanel').hidden && $('compressionRateDiagMeta').textContent.includes('下凸包跳档 5 次'), 'IB diagnostics meta');
+assert($('compressionRateDiagSummary').children[0].headers.includes('均值前缀惊奇度') && $('compressionRateDiagSummary').children[0].headers.includes('均值 Value 能量'), 'IB diagnostics columns');
 globalThis.node = () => ({});
 globalThis.followLatestCacheState = () => {};
 const live = load(results, 'renderCompressionLive');
@@ -134,9 +169,12 @@ live(job);
 assert($('compressionLabel').textContent.includes('压缩后 · 逐 KV head'), 'live headwise mode');
 job.compression_live.point.scoring_scope = 'frame';
 job.compression_live.point.frame_score_batch_size = 3;
+job.compression_live.point.scoring_strategy = 'frame_info_nucleus';
+job.compression_live.point.rate_policy = 'info_bottleneck';
 job.compression_live.revision = 2;
 live(job);
 assert($('compressionLabel').textContent.includes('每 3 帧批处理'), 'live batch size');
+assert($('compressionLabel').textContent.includes('信息核 Value-Innovation') && $('compressionLabel').textContent.includes('信息瓶颈下凸包'), 'live info nucleus and IB labels');
 job.compression_live.revision = 3;
 job.compression_live.side = 'before';
 job.compression_live.point.compression_enabled = false;

@@ -78,7 +78,7 @@ class InfoRateDistortionTests(unittest.TestCase):
         self.assertAlmostEqual(net_gain, tv_dist, places=5)
 
         qm_h0 = qs_r[0, 0, :2].mean(0)
-        qv_h0 = qs_r[0, 1, :2].mean(0)
+        qv_h0 = qs_r[0, 1, :2].mean(0) + (qs_r[0, 0, :2] - qm_h0.unsqueeze(0)).square().mean(0)
         dk0 = kr[0] - kr[0].mean(0, keepdim=True)
         m0 = (dk0 @ qm_h0) / math.sqrt(dim)
         s_sq0 = ((dk0 * dk0) @ qv_h0 / float(dim)).clamp(min=0.0)
@@ -302,6 +302,103 @@ class InfoRateDistortionTests(unittest.TestCase):
         self.assertTrue(method.result_dir(base_args, 'egoschema').endswith(
             'budget_4096/qa_budget_4096/compression_head/scoring_frame_mean_query/per_frame/batch_1'
         ))
+
+    def test_dimensional_alignment_and_scale_invariance(self):
+        """Verify cross-head/cross-layer scale invariance, temporal Value response, and exact slot-byte convex hull."""
+        torch.manual_seed(123)
+        device = torch.device('cuda:0' if torch.cuda.is_available() else 'cpu')
+        kv_heads, q_heads, tokens, dim = 2, 4, 196, 128
+
+        # 1. Stage-1 layer-shared (`headwise=False`) invariance to arbitrary per-head Value scales & biases.
+        q = torch.randn((q_heads, tokens, dim), device=device, dtype=torch.float32)
+        k = torch.randn((kv_heads, tokens, dim), device=device, dtype=torch.float32)
+        v = torch.randn((kv_heads, tokens, dim), device=device, dtype=torch.float32)
+        qs = frame_query_stats(q).unsqueeze(0)
+        psi_layer_base = frame_info_nucleus_scores(qs, [k], [v], headwise=False, frame_local=True)
+        v_rescaled = v.clone()
+        v_rescaled[0] = v[0] * 500.0 + 30.0
+        v_rescaled[1] = v[1] * 0.002 - 45.0
+        psi_layer_scaled = frame_info_nucleus_scores(qs, [k], [v_rescaled], headwise=False, frame_local=True)
+        torch.testing.assert_close(psi_layer_base, psi_layer_scaled, atol=1e-5, rtol=1e-4)
+        self.assertTrue(torch.equal(compute_info_nucleus_mask(psi_layer_base),
+                                    compute_info_nucleus_mask(psi_layer_scaled)))
+
+        # 2. Stage-2 cross-layer Value scale invariance, temporal innovation sensitivity, and offline surprise baseline.
+        sink = (
+            (torch.zeros((kv_heads, 4, dim), device=device, dtype=torch.float16),
+             torch.zeros((kv_heads, 4, dim), device=device, dtype=torch.float16)),
+            (torch.zeros((kv_heads, 4, dim), device=device, dtype=torch.float16),
+             torch.zeros((kv_heads, 4, dim), device=device, dtype=torch.float16)),
+        )
+        cache = StreamingKVCache(
+            sink, budget_tokens=100000, frame_tokens=tokens, recent_frames=1, group_size=128,
+            dtype=torch.float16, compression_granularity='head', scoring_scope='frame',
+            rate_policy='info_bottleneck',
+        )
+        base_v = torch.randn((kv_heads, tokens, dim), device=device, dtype=torch.float32)
+        base_k = torch.randn((kv_heads, tokens, dim), device=device, dtype=torch.float16)
+        base_qs = frame_query_stats(q.to(torch.float16))
+        # Append 4 identical quiet frames (amplitude ~ 0.1), 1 global high-energy scene cut (amplitude ~ 1.5),
+        # and 1 dark low-energy frame (amplitude ~ 0.02); Layer 1 is scaled 100x larger than Layer 0.
+        amplitudes = [0.1, 0.1, 0.1, 0.1, 1.5, 0.02]
+        for fid, amp in enumerate(amplitudes):
+            v0 = (base_v * amp).to(torch.float16)
+            v1 = ((base_v * amp) * 100.0).to(torch.float16)
+            # Omit prefix_surprises to also verify offline mem_nov fallback zero-novelty baseline = ln(2).
+            cache.append_and_close_frame(
+                float(fid), [(base_k.clone(), v0), (base_k.clone(), v1)],
+                score_keys=[base_k.clone(), base_k.clone()],
+                frame_queries=[base_qs, base_qs],
+                scoring_strategy='frame_info_nucleus', prefix_surprises=None,
+                rope_start=4 + fid * tokens,
+            )
+        table = cache._head_table
+        cands = sorted(cache.frames)
+        table.sync_novelty(cache.frames)
+        table.sync_r8(cache.frames, cands, cache.group_size)
+        table.sync_meta(cache.frames, cands, cache.group_size)
+
+        # Duplicate frame 1 (mem_nov == 0) must calibrate to ln(2) nats (1.0 bit), matching frame 0.
+        row0, row1 = table.fid_to_row[0], table.fid_to_row[1]
+        torch.testing.assert_close(table.prefix_surprise[row1], table.prefix_surprise[row0], atol=1e-4, rtol=1e-4)
+
+        # Cross-layer 100x Value scale invariance + cross-frame temporal sensitivity.
+        for fid in cands:
+            r = table.fid_to_row[fid]
+            torch.testing.assert_close(table.val_energy[r, 0], table.val_energy[r, 1], atol=2e-2, rtol=2e-2)
+        r_cut = table.fid_to_row[4]
+        r_dark = table.fid_to_row[5]
+        self.assertGreater(float(table.val_energy[r_cut, 0].mean()), 2.0)
+        self.assertLess(float(table.val_energy[r_dark, 0].mean()), 0.2)
+
+        # 3. Stage-1 1-token concentrated anchor head vs bloated multi-token head in Stage-2 byte convex hull:
+        # 1-token anchor must reject memory-inflating 16->8/4/2 packings and carry much higher cost/byte.
+        v_anchor = torch.ones((kv_heads, tokens, dim), device=device, dtype=torch.float16) * 0.5
+        cache.append_and_close_frame(
+            6.0, [(base_k.clone(), v_anchor), (base_k.clone(), v_anchor.clone())],
+            score_keys=[base_k.clone(), base_k.clone()],
+            frame_queries=[base_qs, base_qs],
+            scoring_strategy='frame_info_nucleus',
+            prefix_surprises=[torch.full((kv_heads,), math.log(2.0), device=device),
+                              torch.full((kv_heads,), math.log(2.0), device=device)],
+            rope_start=4 + 6 * tokens,
+        )
+        cands = sorted(cache.frames)
+        table.sync_novelty(cache.frames)
+        table.sync_r8(cache.frames, cands, cache.group_size)
+        table.sync_meta(cache.frames, cands, cache.group_size)
+        r_anchor = table.fid_to_row[6]
+        r_bloated = table.fid_to_row[0]
+        # Equalize importance & r8 to isolate pure slot-byte convex hull geometry (n=1 vs n~98).
+        w_eq = torch.ones((2, 1), device=device, dtype=torch.float32)
+        r8_eq = torch.full((2, 1), 0.01, device=device, dtype=torch.float32)
+        bits_eq = torch.full((2, 1), 16, device=device, dtype=torch.int8)
+        sb_pair = torch.stack([table.slot_bytes[r_anchor, 0, :1], table.slot_bytes[r_bloated, 0, :1]], dim=0)
+        costs, tbits, hsaved = table._compute_ib_hull_step(bits_eq, r8_eq, w_eq, sb_pair)
+        self.assertEqual(int(tbits[0, 0]), 0)  # n=1 skips memory-increasing 8/4/2 packings
+        self.assertGreater(int(hsaved[0, 0]), 0)
+        self.assertGreater(float(costs[0, 0]), 10.0 * float(costs[1, 0]))  # n=1 anchor protected per byte
+        cache.audit_accounting()
 
 
 if __name__ == '__main__':

@@ -177,7 +177,8 @@ def _run_pass(model, processor, images, frames, questions, config, compressed, p
     pass_config = dict(config, compression_enabled=compressed,
                        offload_enabled=config.get('offload_enabled', False) if compressed else False,
                        scoring_scope=config.get('scoring_scope', 'segment') if compressed else 'segment',
-                       compression_granularity=config.get('compression_granularity', 'layer') if compressed else 'layer')
+                       compression_granularity=config.get('compression_granularity', 'layer') if compressed else 'layer',
+                       rate_policy=config.get('rate_policy', 'legacy') if compressed else 'legacy')
     use_delta = bool(config.get('timeline_delta', len(frames) > TIMELINE_DELTA_THRESHOLD))
     with borrowed_engine(model, processor, pass_config, profiler, check_cancel, summarizer) as engine:
         timeline, commits = [], []
@@ -259,6 +260,8 @@ def _run_pass(model, processor, images, frames, questions, config, compressed, p
             base_point = dict(frame_index=index, timestamp=frames[index]['timestamp'], kind=kind,
                               compression_enabled=compressed,
                               compression_granularity=engine.cache.compression_granularity,
+                              scoring_strategy=engine.scoring_strategy,
+                              rate_policy=engine.rate_policy,
                               scoring_scope='frame' if engine.framewise_scoring else 'segment',
                               frame_score_batch_size=engine.frame_score_batch_size,
                               persistent_tensor_bytes=stats['persistent_tensor_bytes'],
@@ -386,6 +389,7 @@ def compare(observation, images, frames, record, params, progress, check_cancel,
         distortion_exponent=params.get('distortion_exponent', 1.25),
         novelty_clamp=params.get('novelty_clamp', 4.0),
         novelty_power=params.get('novelty_power', 1.0),
+        rate_policy=params.get('rate_policy', 'legacy'),
         summary_max_new_tokens=params['summary_max_new_tokens'], max_new_tokens=params['max_new_tokens']))
     if 'timeline_delta' in params:
         config['timeline_delta'] = bool(params['timeline_delta'])
@@ -465,7 +469,10 @@ def compare(observation, images, frames, record, params, progress, check_cancel,
         frame_count=len(frames),
         cutoff_timestamp=frames[-1]['timestamp'], config=config, runs=runs, memory=memory, stages=stages,
         method=dict(model_instances=after.get('model_stats', {}).get('model_instances', 1),
-            scoring_strategy=config['scoring_strategy'], compression_score='pre_softmax',
+            scoring_strategy=config['scoring_strategy'],
+            rate_policy=config['rate_policy'],
+            compression_score=('value_innovation_scheffe'
+                               if config['scoring_strategy'] == 'frame_info_nucleus' else 'pre_softmax'),
             compression_granularity=config['compression_granularity'],
             summarizer_model_path=config['summarizer_model_path'],
             execution='sequential', cache_device=observation.device, dtype=dtype,

@@ -63,7 +63,8 @@ function updateWindowLabels() {
   const budget = compressionMode && $('observeHeadBudget').checked;
   $('headBudgetControls').hidden = !budget;
   $('budgetEvaluation').disabled = $('budgetCalibration').disabled = !budget;
-  const frameQueryScoring = $('compressionScoring').value === 'frame_mean_query';
+  const scoringStrategy = $('compressionScoring').value;
+  const frameQueryScoring = scoringStrategy === 'frame_mean_query' || scoringStrategy === 'frame_info_nucleus';
   const scopeSelectable = compressionMode && frameQueryScoring;
   $('compressionScoringScopeControls').hidden = !scopeSelectable;
   $('compressionScoringScope').disabled = !scopeSelectable;
@@ -75,6 +76,11 @@ function updateWindowLabels() {
   $('compressionSummarizerCustom').hidden = !customSummary;
   $('compressionSummarizerPath').disabled = !customSummary;
   $('compressionSummarizerPath').required = customSummary;
+  const ibActive = compressionMode && $('compressionRatePolicy').value === 'info_bottleneck'
+    && $('compressionGranularity').value === 'head' && !$('compressionOffload').checked;
+  ['compressionDistortionExp', 'compressionNoveltyClamp', 'compressionNoveltyPower'].forEach(id => {
+    $(id).disabled = ibActive;
+  });
   $('question').disabled = compressionMode;
   $('videoWindowSize').disabled = compressionMode;
   $('segmentEnabled').disabled = compressionMode;
@@ -136,10 +142,14 @@ async function loadSample(auto = true) {
   } catch (error) { if (generation === state.generation) showError(error); }
 }
 function parameters() {
+  const scoringStrategy = $('compressionScoring').value;
+  const frameQueryScoring = scoringStrategy === 'frame_mean_query' || scoringStrategy === 'frame_info_nucleus';
+  const ratePolicy = $('compressionRatePolicy').value === 'info_bottleneck' ? 'info_bottleneck' : 'legacy';
   return {sample_id: $('sample').value, dtype: $('dtype').value,
     max_frames: $('maxFrames').value === '' ? null : Number($('maxFrames').value),
     ...($('mode').value === 'compression' ? {
-      scoring_strategy: $('compressionScoring').value,
+      scoring_strategy: scoringStrategy,
+      rate_policy: ratePolicy,
       compression_granularity: $('compressionGranularity').value,
       offload_enabled: $('compressionOffload').checked,
       observe_head_retrieval: $('observeHeadRetrieval').checked,
@@ -150,11 +160,11 @@ function parameters() {
       novelty_power: Number($('compressionNoveltyPower').value),
       ...($('observeHeadBudget').checked ? {observe_head_budget: true,
         head_budget_videos: Number($('budgetEvaluation').value), head_budget_calibration: Number($('budgetCalibration').value)} : {}),
-      ...($('compressionScoring').value === 'frame_mean_query' ?
+      ...(frameQueryScoring ?
         {scoring_scope: $('compressionScoringScope').value,
          ...($('compressionScoringScope').value === 'frame' ?
            {frame_score_batch_size: Number($('compressionFrameBatchSize').value)} : {})} : {}),
-      summarizer_model_path: $('compressionScoring').value === 'frame_mean_query' || $('compressionSummarizer').value === 'main' ? null :
+      summarizer_model_path: frameQueryScoring || $('compressionSummarizer').value === 'main' ? null :
         ($('compressionSummarizer').value === 'custom' ? $('compressionSummarizerPath').value.trim() : $('compressionSummarizer').value),
       question_indices: [...$('compressionQuestions').querySelectorAll('input:checked')].map(input => Number(input.value)),
       custom_questions: $('compressionCustomQuestions').value.split('\n').map(q => q.trim()).filter(Boolean)
@@ -543,7 +553,7 @@ for (const [id, checked] of [['compressionQuestionsAll', true], ['compressionQue
     invalidate();
   });
 }
-['observeHeadBudget', 'budgetEvaluation', 'budgetCalibration', 'dtype', 'maxFrames', 'fps', 'startTime', 'mode', 'maxAnswerTokens', 'videoWindowSize', 'segmentEnabled', 'emaAlpha', 'segmentMinFrames', 'summaryMaxTokens', 'compressionBudget', 'compressionRecent', 'compressionTopk', 'compressionMaxSegment', 'compressionScoring', 'compressionGranularity', 'compressionOffload', 'compressionScoringScope', 'compressionFrameBatchSize', 'compressionSummarizer', 'compressionSummarizerPath'].forEach(id => $(id).addEventListener('change', invalidate));
+['observeHeadBudget', 'budgetEvaluation', 'budgetCalibration', 'dtype', 'maxFrames', 'fps', 'startTime', 'mode', 'maxAnswerTokens', 'videoWindowSize', 'segmentEnabled', 'emaAlpha', 'segmentMinFrames', 'summaryMaxTokens', 'compressionBudget', 'compressionQaBudget', 'compressionRecent', 'compressionTopk', 'compressionMaxSegment', 'compressionScoring', 'compressionRatePolicy', 'compressionGranularity', 'compressionOffload', 'compressionScoringScope', 'compressionFrameBatchSize', 'compressionSummarizer', 'compressionSummarizerPath', 'compressionQaDecay', 'compressionDistortionExp', 'compressionNoveltyClamp', 'compressionNoveltyPower'].forEach(id => $(id).addEventListener('change', invalidate));
 $('layer').addEventListener('change', renderView);
 $('massScale').addEventListener('change', renderMassDistribution);
 ['showOverlay', 'overlayMode', 'overlayOpacity'].forEach(id => $(id).addEventListener('input', () => { if (state.result) { renderImageOverlay(); activateToken(state.selectedToken); } }));
@@ -689,6 +699,18 @@ function frameMeanPruning(scores) {
   const anchor = valid[0];
   const threshold = anchor + valid.reduce((sum, value) => sum + (value - anchor), 0) / valid.length;
   return {threshold, pruned: scores.map(value => Number.isFinite(value) && value < threshold), valid: valid.length};
+}
+function scheffePruning(scores, explicitPruned = null) {
+  const valid = scores.filter(Number.isFinite);
+  if (!valid.length) return {threshold: null, pruned: scores.map(() => false), valid: 0, flat: false};
+  const anchor = valid[0];
+  const threshold = anchor + valid.reduce((sum, value) => sum + (value - anchor), 0) / valid.length;
+  const max = Math.max(...valid);
+  const flat = max <= threshold * (1 + 1e-6);
+  const pruned = Array.isArray(explicitPruned) && explicitPruned.length === scores.length
+    ? explicitPruned.map(Boolean)
+    : scores.map((value, idx) => Number.isFinite(value) && (flat ? idx !== 0 : value <= threshold));
+  return {threshold, pruned, valid: valid.length, flat};
 }
 async function renderSegmentSimilarity() {
   tokenSimilarity.controller?.abort();

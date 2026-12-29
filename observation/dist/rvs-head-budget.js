@@ -89,7 +89,7 @@ function renderBudgetCohort() {
   const ids = videos.map(v => v.sample_id).join('、');
   const calibration = study.calibration.map(v => v.sample_id).join('、') || '无';
   const source = mc ? 'EgoSchema · ' + study.split + ' · 种子 ' + study.seed : 'RVS ' + study.split;
-  $('budgetProvenance').textContent = `${source} · 评估 ${videos.length} 个视频（${questions.length} 题） · 独立校准 ${study.calibration.length} 个视频 · ${p.sample_fps} FPS · 从 ${p.start_time}s 开始 · ${p.max_frames ?? '全部'} 帧 · ${p.dtype} · KV 预算 ${p.compression_budget_tokens} · Top-K ${p.compression_topk} · recent ${p.compression_recent_frames} · ${p.compression_granularity} / ${p.scoring_strategy} / ${p.scoring_scope}。各评估视频等权。`;
+  $('budgetProvenance').textContent = `${source} · 评估 ${videos.length} 个视频（${questions.length} 题） · 独立校准 ${study.calibration.length} 个视频 · ${p.sample_fps} FPS · 从 ${p.start_time}s 开始 · ${p.max_frames ?? '全部'} 帧 · ${p.dtype} · KV 预算 ${p.compression_budget_tokens} · Top-K ${p.compression_topk} · recent ${p.compression_recent_frames} · ${p.compression_granularity} / ${p.scoring_strategy} / ${p.scoring_scope}${p.rate_policy ? ' / ' + p.rate_policy : ''}。各评估视频等权。`;
   $('budgetSampleIds').querySelector('p').textContent = `评估：${ids}。校准：${calibration}。`;
   const container = $('budgetAggregate');
   const cov = Object.entries({equal: '逐头等额', adaptive: '逐题动态', oracle: '注意力上界'}).map(([key, label]) =>

@@ -61,12 +61,17 @@ function renderCompressionResult(result, url, cached) {
   $('results').hidden = true; $('emptyState').hidden = true; $('compressionResults').hidden = false;
   const beforeStats = before.model_stats ?? {}, afterStats = after.model_stats ?? {};
   const summarizer = e.config?.summarizer_model_path ?? null;
-  const frameQuery = e.config?.scoring_strategy === 'frame_mean_query';
-  $('compressionLabel').textContent = `${e.frame_count} 帧 · ${e.method.dtype ?? 'float16'} · ${beforeStats.model_instances ?? 1} → ${afterStats.model_instances ?? e.method.model_instances ?? 1} 个模型 / 顺序执行 · 评分：${frameQuery ? '帧均值 Query' : 'Summary Query'} · 删除粒度：${e.config?.compression_granularity === 'head' ? '逐 KV head' : '层级共享（原流程）'} · 摘要配置：${frameQuery ? '未启用' : (summarizer ?? '主模型')} · 重试 ${afterStats.summary_retries ?? 0} 次 / 最终失败 ${afterStats.summary_failures ?? 0} 次 · ${cached ? '缓存结果' : fmt(result.total_elapsed_seconds, 1) + ' 秒'}`;
+  const strategy = e.config?.scoring_strategy ?? 'summary';
+  const frameQuery = strategy === 'frame_mean_query' || strategy === 'frame_info_nucleus';
+  const strategyName = strategy === 'frame_info_nucleus' ? '信息核 Value-Innovation' : strategy === 'frame_mean_query' ? '帧均值 Query' : 'Summary Query';
+  $('compressionLabel').textContent = `${e.frame_count} 帧 · ${e.method.dtype ?? 'float16'} · ${beforeStats.model_instances ?? 1} → ${afterStats.model_instances ?? e.method.model_instances ?? 1} 个模型 / 顺序执行 · 评分：${strategyName} · 删除粒度：${e.config?.compression_granularity === 'head' ? '逐 KV head' : '层级共享（原流程）'} · 摘要配置：${frameQuery ? '未启用' : (summarizer ?? '主模型')} · 重试 ${afterStats.summary_retries ?? 0} 次 / 最终失败 ${afterStats.summary_failures ?? 0} 次 · ${cached ? '缓存结果' : fmt(result.total_elapsed_seconds, 1) + ' 秒'}`;
   const scoringScope = e.config?.scoring_scope ?? afterStats.scoring_scope ?? 'segment';
   if (frameQuery) {
     $('compressionLabel').textContent += scoringScope === 'frame' ?
       ` · 逐帧独立评分 / 每 ${e.config.frame_score_batch_size ?? 1} 帧批处理` : ' · Segment 分段评分';
+  }
+  if (e.config?.rate_policy === 'info_bottleneck') {
+    $('compressionLabel').textContent += ' · 率失真：信息瓶颈下凸包';
   }
   if (e.config?.offload_enabled) {
     $('compressionLabel').textContent += ` · CPU 卸载开启 / ${after.cache?.offloaded_frames ?? 0} 帧`;
@@ -137,27 +142,44 @@ function renderHeadRateDiagnostics(diag) {
   }
   panel.hidden = false;
   const cfg = diag.config ?? {};
-  $('compressionRateDiagMeta').textContent = `常驻 ${diag.resident_frame_count} 帧 · 位宽槽位分布 ${formatHeadBits(diag.bit_distribution)} · qa_decay=${cfg.qa_decay ?? '—'} · distortion_exp=${cfg.distortion_exponent ?? '—'} · novelty_clamp=${cfg.novelty_clamp ?? '—'} · novelty_power=${cfg.novelty_power ?? '—'}`;
+  const isIb = cfg.rate_policy === 'info_bottleneck';
+  $('compressionRateDiagMeta').textContent = isIb
+    ? `常驻 ${diag.resident_frame_count} 帧 · 策略：信息瓶颈下凸包 (info_bottleneck) · 下凸包跳档 ${diag.hull_skips ?? 0} 次 · 位宽槽位分布 ${formatHeadBits(diag.bit_distribution)} · qa_decay=${cfg.qa_decay ?? '—'}`
+    : `常驻 ${diag.resident_frame_count} 帧 · 策略：原金字塔边际失真 (legacy) · 位宽槽位分布 ${formatHeadBits(diag.bit_distribution)} · qa_decay=${cfg.qa_decay ?? '—'} · distortion_exp=${cfg.distortion_exponent ?? '—'} · novelty_clamp=${cfg.novelty_clamp ?? '—'} · novelty_power=${cfg.novelty_power ?? '—'}`;
   const rows = [];
   diag.layer_head_summary.forEach(layerRows => {
     layerRows.forEach(item => {
       const bc = item.bit_counts ?? {};
-      rows.push([
-        `L${item.layer} / H${item.head}`,
-        `${item.alive_frames} / ${item.total_resident_frames}`,
-        `${bc['16'] ?? 0} / ${bc['8'] ?? 0} / ${bc['4'] ?? 0} / ${bc['2'] ?? 0} / ${bc['0'] ?? 0}`,
-        item.mean_bits == null ? '—' : fmt(item.mean_bits, 2),
-        item.mean_rel_nov == null ? '—' : fmt(item.mean_rel_nov, 3),
-        item.mean_r8 == null ? '—' : fmt(item.mean_r8, 4),
-        fmt(item.total_qa_prob, 4),
-        fmt(item.total_hits, 2),
-      ]);
+      if (isIb) {
+        rows.push([
+          `L${item.layer} / H${item.head}`,
+          `${item.alive_frames} / ${item.total_resident_frames}`,
+          `${bc['16'] ?? 0} / ${bc['8'] ?? 0} / ${bc['4'] ?? 0} / ${bc['2'] ?? 0} / ${bc['0'] ?? 0}`,
+          item.mean_bits == null ? '—' : fmt(item.mean_bits, 2),
+          item.mean_prefix_surprise == null ? '—' : fmt(item.mean_prefix_surprise, 3),
+          item.mean_val_energy == null ? '—' : fmt(item.mean_val_energy, 3),
+          item.mean_r8 == null ? '—' : fmt(item.mean_r8, 4),
+          fmt(item.total_qa_prob, 4),
+          fmt(item.total_hits, 2),
+        ]);
+      } else {
+        rows.push([
+          `L${item.layer} / H${item.head}`,
+          `${item.alive_frames} / ${item.total_resident_frames}`,
+          `${bc['16'] ?? 0} / ${bc['8'] ?? 0} / ${bc['4'] ?? 0} / ${bc['2'] ?? 0} / ${bc['0'] ?? 0}`,
+          item.mean_bits == null ? '—' : fmt(item.mean_bits, 2),
+          item.mean_rel_nov == null ? '—' : fmt(item.mean_rel_nov, 3),
+          item.mean_r8 == null ? '—' : fmt(item.mean_r8, 4),
+          fmt(item.total_qa_prob, 4),
+          fmt(item.total_hits, 2),
+        ]);
+      }
     });
   });
-  $('compressionRateDiagSummary').replaceChildren(compressionTable(
-    ['层 / KV Head', '存活帧', '16 / 8 / 4 / 2 / 0 bit 帧数', '平均位宽', '均值新颖度', '均值 r8', '累计 qa_prob', '累计 hits'],
-    rows,
-  ));
+  const headers = isIb
+    ? ['层 / KV Head', '存活帧', '16 / 8 / 4 / 2 / 0 bit 帧数', '平均位宽', '均值前缀惊奇度', '均值 Value 能量', '均值 Fisher r8', '累计 qa_prob', '累计 hits']
+    : ['层 / KV Head', '存活帧', '16 / 8 / 4 / 2 / 0 bit 帧数', '平均位宽', '均值新颖度', '均值 r8', '累计 qa_prob', '累计 hits'];
+  $('compressionRateDiagSummary').replaceChildren(compressionTable(headers, rows));
 }
 if ($('compressionRateDiagJson')) {
   $('compressionRateDiagJson').addEventListener('click', () => {
@@ -650,10 +672,16 @@ function renderCompressionLive(job) {
   $('compressionStateFollowLabel').hidden=false;
   const mode = update.point.compression_granularity === 'head' ? '逐 KV head' : '层级共享（原流程）';
   $('compressionLabel').textContent=`实时计算 · ${update.side==='after'?`压缩后 · ${mode}`:'原精度 基线（不压缩）'} · 完成帧 ${update.point.frame_index+1}/${job.preview.frames.length}`;
+  if (update.side === 'after' && update.point.scoring_strategy === 'frame_info_nucleus') {
+    $('compressionLabel').textContent += ' · 信息核 Value-Innovation';
+  }
   if (update.side === 'after' && update.point.scoring_scope === 'frame') {
     $('compressionLabel').textContent += ` · 每 ${update.point.frame_score_batch_size ?? 1} 帧批处理`;
   } else if (update.side === 'after' && update.point.scoring_scope === 'segment') {
     $('compressionLabel').textContent += ' · Segment 分段评分';
+  }
+  if (update.side === 'after' && update.point.rate_policy === 'info_bottleneck') {
+    $('compressionLabel').textContent += ' · 信息瓶颈下凸包';
   }
   if (update.point.offload_enabled) {
     $('compressionLabel').textContent += ` · CPU 卸载 ${update.point.offloaded_frames ?? 0} 帧 / ${mib(update.point.offloaded_tensor_bytes)}`;

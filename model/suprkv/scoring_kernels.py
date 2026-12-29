@@ -330,18 +330,27 @@ def _score_info_nucleus(Q_MEAN, Q_VAR, K, V_PTRS, LOGITS, PSI_OUT, ERROR,
     d_mask = d < D
     nf = tl.maximum(N.to(tl.float32), 1.0)
 
-    # Collapse GQA query mean & variance linearly across G heads in registers.
-    q_hat = tl.zeros((BD,), tl.float32)
-    q_var_hat = tl.zeros((BD,), tl.float32)
+    # Collapse GQA query mean & full Law-of-Total-Variance across G heads in registers.
+    qm0 = tl.load(Q_MEAN + ((item * H + h) * G) * D + d, d_mask, 0.0)
+    dq_g_sum = tl.zeros((BD,), tl.float32)
+    dq_g_sq_sum = tl.zeros((BD,), tl.float32)
+    q_var_acc = tl.zeros((BD,), tl.float32)
+    raw_q_invalid = (tl.abs(qm0) == float('inf')) | (qm0 != qm0)
     for g in range(G):
         q_idx = ((item * H + h) * G + g) * D + d
         qm = tl.load(Q_MEAN + q_idx, d_mask, 0.0)
         qv = tl.load(Q_VAR + q_idx, d_mask, 0.0)
-        q_hat += qm
-        q_var_hat += qv
-    q_hat = q_hat / float(G)
-    q_var_hat = tl.maximum(q_var_hat / float(G), 0.0)
-    invalid = (tl.sum(((tl.abs(q_hat) == float('inf')) | (q_hat != q_hat)
+        raw_q_invalid |= (tl.abs(qm) == float('inf')) | (qm != qm) | (tl.abs(qv) == float('inf')) | (qv != qv)
+        dq_g = tl.where(d_mask, qm - qm0, 0.0)
+        dq_g_sum += dq_g
+        dq_g_sq_sum += dq_g * dq_g
+        q_var_acc += qv
+    inv_g = 1.0 / float(G)
+    dq_g_mean = dq_g_sum * inv_g
+    q_hat = qm0 + dq_g_mean
+    inter_g_var = tl.maximum(dq_g_sq_sum * inv_g - dq_g_mean * dq_g_mean, 0.0)
+    q_var_hat = tl.maximum(q_var_acc * inv_g + inter_g_var, 0.0)
+    invalid = (tl.sum((raw_q_invalid | (tl.abs(q_hat) == float('inf')) | (q_hat != q_hat)
                        | (tl.abs(q_var_hat) == float('inf')) | (q_var_hat != q_var_hat)) & d_mask, 0) > 0)
 
     k_base = K + (item * H + h) * N * D
