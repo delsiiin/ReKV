@@ -36,7 +36,7 @@ def supported(query):
             and not torch.is_grad_enabled())
 
 
-def attend(query, key, value, heads, *, plan: CachedLayerEncodingPlan | None = None):
+def attend(query, key, value, heads, *, plan: CachedLayerEncodingPlan | None = None, surprise_out=None):
     """Each GQA group sees its own prefix and the causal current-frame tail.
 
     Inputs are post-RoPE. No positions are changed, and no persistent encoding
@@ -56,9 +56,10 @@ def attend(query, key, value, heads, *, plan: CachedLayerEncodingPlan | None = N
             query.contiguous(), key, value,
             plan.head_desc, plan.hist_desc, plan.num_hist,
             plan.num_kv_heads, plan.total_tokens, max(plan.longest, count),
+            surprise_out=surprise_out,
         )
     if any(isinstance(head, EncodingSegments) for head in heads):
-        return _attend_segments(query, key, value, heads)
+        return _attend_segments(query, key, value, heads, surprise_out=surprise_out)
     descriptors, offset, longest = [], 0, 0
     for head in heads:
         pk, pv = head.key, head.value
@@ -73,10 +74,10 @@ def attend(query, key, value, heads, *, plan: CachedLayerEncodingPlan | None = N
         longest = max(longest, length + count)
     from .encoding_kernels import pack_and_attend
     return pack_and_attend(query.contiguous(), key.contiguous(), value.contiguous(),
-                           descriptors, offset, longest)
+                           descriptors, offset, longest, surprise_out=surprise_out)
 
 
-def _attend_segments(query, key, value, heads):
+def _attend_segments(query, key, value, heads, *, surprise_out=None):
     descriptors, copies, offset, longest = [], [], 0, 0
     count = query.shape[-2]
     for h, head in enumerate(heads):
@@ -98,4 +99,5 @@ def _attend_segments(query, key, value, heads):
                        key.stride(-2), key.stride(-1), value.stride(-2), value.stride(-1)))
         offset += count
     from .encoding_kernels import pack_and_attend
-    return pack_and_attend(query.contiguous(), key, value, descriptors, offset, max(longest, count), copies)
+    return pack_and_attend(query.contiguous(), key, value, descriptors, offset, max(longest, count), copies,
+                           surprise_out=surprise_out)

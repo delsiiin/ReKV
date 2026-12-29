@@ -48,13 +48,16 @@ class OneVisionEngine:
         self.check_cancel = check_cancel
         self.compression_enabled = config.get('compression_enabled', True)
         self.scoring_strategy = config.get('scoring_strategy', 'summary')
-        if self.scoring_strategy not in ('summary', 'frame_mean_query'):
+        if self.scoring_strategy not in ('summary', 'frame_mean_query', 'frame_info_nucleus'):
             raise ValueError('Invalid scoring_strategy')
+        self.rate_policy = config.get('rate_policy', 'legacy')
+        if self.rate_policy not in ('legacy', 'info_bottleneck'):
+            raise ValueError('Invalid rate_policy')
         scope = config.get('scoring_scope', 'segment')
         if scope not in ('segment', 'frame'):
             raise ValueError('Invalid scoring_scope')
-        if scope == 'frame' and self.scoring_strategy != 'frame_mean_query':
-            raise ValueError('scoring_scope=frame requires frame_mean_query')
+        if scope == 'frame' and self.scoring_strategy not in ('frame_mean_query', 'frame_info_nucleus'):
+            raise ValueError('scoring_scope=frame requires frame_mean_query or frame_info_nucleus')
         self.framewise_scoring = scope == 'frame'
         self.frame_score_batch_size = config.get('frame_score_batch_size', 1)
         if type(self.frame_score_batch_size) is not int or self.frame_score_batch_size < 1:
@@ -170,7 +173,13 @@ class OneVisionEngine:
                                       qa_decay=self.config.get('qa_decay', 0.9),
                                       distortion_exponent=self.config.get('distortion_exponent', 1.25),
                                       novelty_clamp=self.config.get('novelty_clamp', 4.0),
-                                      novelty_power=self.config.get('novelty_power', 1.0))
+                                      novelty_power=self.config.get('novelty_power', 1.0),
+                                      rate_policy=self.rate_policy,
+                                      ib_beta_scale=self.config.get('ib_beta_scale', 1.0),
+                                      info_nucleus_mass=self.config.get('info_nucleus_mass', 0.78),
+                                      info_dispersion_tau=self.config.get('info_dispersion_tau', 0.05),
+                                      info_min_keep_ratio=self.config.get('info_min_keep_ratio', 0.08),
+                                      info_max_keep_ratio=self.config.get('info_max_keep_ratio', 0.75))
         self.segmenter = (None if self.framewise_scoring else
                           OnlineSegmenter(self.config['ema_alpha'], self.config['min_segment_frames'],
                                           self.config['max_segment_frames']))
@@ -265,10 +274,19 @@ class OneVisionEngine:
                     self.summarizer_error = failure
                     self.summarizer_features = []
                     summary_feature = None
+        is_frame_query_mode = self.scoring_strategy in ('frame_mean_query', 'frame_info_nucleus')
+        need_ib_signals = (
+            self.compression_enabled
+            and self.rate_policy == 'info_bottleneck'
+            and self.cache.compression_granularity == 'head'
+            and not self.cache.offload_enabled
+        )
         with measure(self.profiler, 'encoding_prefix'):
             contexts = self.encoding_prefix.contexts(self.cache,
                 capture_scores=self.compression_enabled,
-                capture_frame_query=self.compression_enabled and self.scoring_strategy == 'frame_mean_query',
+                capture_frame_query=self.compression_enabled and (self.scoring_strategy == 'frame_mean_query' or need_ib_signals),
+                capture_query_stats=self.compression_enabled and self.scoring_strategy == 'frame_info_nucleus',
+                capture_prefix_surprise=need_ib_signals,
                 max_position_embeddings=getattr(self.decoder.config, 'max_position_embeddings', None),
                 position_bias=getattr(self.decoder, 'position_bias', None))
         self._set_window('encode')
@@ -276,28 +294,31 @@ class OneVisionEngine:
         # Single-pass fast path for frame-local headwise scoring with batch_size=1:
         # avoids intermediate unclassified Frame and transient score_key/score_query ledger churn.
         if (self.compression_enabled and self.framewise_scoring
-                and self.scoring_strategy == 'frame_mean_query'
+                and is_frame_query_mode
                 and self.frame_score_batch_size == 1
                 and self.cache.compression_granularity == 'head'
                 and not self.frame_info and not self.cache._open_ids):
             captured = [context.captured for context in contexts]
             s_keys = [context.score_key for context in contexts]
             f_queries = [context.frame_query for context in contexts]
+            p_surps = [context.prefix_surprise for context in contexts] if need_ib_signals else None
             rope_start = contexts[0].position_start
             del contexts
             self.timings['encode_seconds'] += time.monotonic() - began - closed_seconds
             self.check_cancel()
             commit_began = time.monotonic()
             record = dict(segment_id=self.cache.segment_id, scoring_strategy=self.scoring_strategy,
+                          rate_policy=self.rate_policy,
                           summary_enabled=False, scoring_scope='frame', scored_frames=1)
             with measure(self.profiler, 'segment_commit'):
                 try:
                     self.cache.append_and_close_frame(
                         timestamp, captured, score_keys=s_keys, frame_queries=f_queries,
+                        scoring_strategy=self.scoring_strategy, prefix_surprises=p_surps,
                         rope_start=rope_start, _take_ownership=True, return_stats=False,
                     )
                 finally:
-                    del captured, s_keys, f_queries
+                    del captured, s_keys, f_queries, p_surps
                     self.encoding_prefix.prune(self.cache.frames)
                     self.clear_segment()
             self.timings['score_compress_seconds'] += time.monotonic() - commit_began
@@ -308,7 +329,9 @@ class OneVisionEngine:
         self.cache.append_frame(timestamp, [context.captured for context in contexts],
                                 score_keys=[context.score_key for context in contexts] if self.compression_enabled else None,
                                 frame_queries=[context.frame_query for context in contexts]
-                                    if self.compression_enabled and self.scoring_strategy == 'frame_mean_query' else None,
+                                    if self.compression_enabled and (is_frame_query_mode or need_ib_signals) else None,
+                                prefix_surprises=[context.prefix_surprise for context in contexts]
+                                    if need_ib_signals else None,
                                 rope_start=contexts[0].position_start,
                                 _take_ownership=True)
         del contexts
@@ -336,9 +359,10 @@ class OneVisionEngine:
             return self.stats(self.cache.close_uncompressed_segment(return_stats=return_stats)) if return_stats else self.cache.close_uncompressed_segment(return_stats=False)
         if not self.frame_info:
             return self.stats() if return_stats else None
-        if self.scoring_strategy == 'frame_mean_query':
+        if self.scoring_strategy in ('frame_mean_query', 'frame_info_nucleus'):
             began = time.monotonic()
             record = dict(segment_id=self.cache.segment_id, scoring_strategy=self.scoring_strategy,
+                          rate_policy=self.rate_policy,
                           summary_enabled=False, scoring_scope='frame' if self.framewise_scoring else 'segment',
                           scored_frames=len(self.frame_info))
             try:
@@ -494,6 +518,7 @@ class OneVisionEngine:
         result = self.cache.memory_stats() if cache_stats is None else dict(cache_stats)
         result.update(self.timings)
         result['scoring_strategy'] = self.scoring_strategy
+        result['rate_policy'] = self.rate_policy
         result['scoring_scope'] = 'frame' if self.framewise_scoring else 'segment'
         result['frame_score_batch_size'] = self.frame_score_batch_size
         result['encoding_prefix_working_bytes'] = self.encoding_prefix.working_bytes

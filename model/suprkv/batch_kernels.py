@@ -409,6 +409,134 @@ def compute_r8_unpacked_many(descriptors, out_flat, dim, dtype, default_r8, grou
 
 
 @triton.jit
+def _r8_ib_unpacked_batch(DESC, Q_NORM_SQ, OUT_R8, OUT_V_VAR, OUT_V_MEAN,
+                          D: tl.constexpr, GROUP: tl.constexpr, DTYPE: tl.constexpr,
+                          DEFAULT_R8: tl.constexpr, BT: tl.constexpr, BD: tl.constexpr):
+    """Single-pass Fisher-weighted r8 + intra-slot value variance + channel-mean value vector."""
+    slot = tl.program_id(0)
+    row = DESC + slot * 4
+    kp = tl.load(row).to(tl.pointer_type(DTYPE))
+    vp = tl.load(row + 1).to(tl.pointer_type(DTYPE))
+    n = tl.load(row + 2)
+    out_idx = tl.load(row + 3)
+
+    d = tl.arange(0, BD)
+    d_mask = d < D
+    k_ref = tl.load(kp + d, d_mask & (n > 0), 0.0).to(tl.float32)
+    v_ref = tl.load(vp + d, d_mask & (n > 0), 0.0).to(tl.float32)
+    dk_sum = tl.zeros((BD,), dtype=tl.float32)
+    dk_sq_sum = tl.zeros((BD,), dtype=tl.float32)
+    dv_ch_sum = tl.zeros((BD,), dtype=tl.float32)
+    dv_ch_sq_sum = tl.zeros((BD,), dtype=tl.float32)
+    hv_var_sum = 0.0
+    ks_sq_sum = 0.0
+    vs_sq_sum = 0.0
+
+    n_k_groups_i = tl.maximum(tl.cdiv(n, GROUP), 1)
+    for g_idx in range(0, n_k_groups_i):
+        g_start = g_idx * GROUP
+        g_end = tl.minimum(g_start + GROUP, n)
+        g_len = tl.maximum(g_end - g_start, 0).to(tl.float32)
+        k_max = tl.full((BD,), -float('inf'), tl.float32)
+        k_min = tl.full((BD,), float('inf'), tl.float32)
+        for sub in range(0, GROUP, BT):
+            t = g_start + sub + tl.arange(0, BT)
+            t_mask = t < g_end
+            mask = t_mask[:, None] & d_mask[None, :]
+            hk = tl.load(kp + t[:, None] * D + d[None, :], mask, 0.0).to(tl.float32)
+            hv = tl.load(vp + t[:, None] * D + d[None, :], mask, 0.0).to(tl.float32)
+
+            k_max = tl.maximum(k_max, tl.max(tl.where(mask, hk, -float('inf')), axis=0))
+            k_min = tl.minimum(k_min, tl.min(tl.where(mask, hk, float('inf')), axis=0))
+            dk = tl.where(mask, hk - k_ref[None, :], 0.0)
+            dk_sum += tl.sum(dk, axis=0)
+            dk_sq_sum += tl.sum(dk * dk, axis=0)
+
+            dv_c = tl.where(mask, hv - v_ref[None, :], 0.0)
+            dv_ch_sum += tl.sum(dv_c, axis=0)
+            dv_ch_sq_sum += tl.sum(dv_c * dv_c, axis=0)
+
+            v_mean_tok = tl.sum(hv, axis=1) / D
+            dv_tok = tl.where(mask, hv - v_mean_tok[:, None], 0.0)
+            hv_var_sum += tl.sum(tl.sum(dv_tok * dv_tok, axis=1), axis=0)
+
+            if GROUP >= D:
+                v_max = tl.max(tl.where(mask, hv, -float('inf')), axis=1)
+                v_min = tl.min(tl.where(mask, hv, float('inf')), axis=1)
+                v_span = tl.minimum(tl.maximum(v_max - v_min, 1e-5) / 65535.0, 1e5)
+                vs_sq_sum += tl.sum(tl.where(t_mask, v_span * v_span, 0.0), axis=0)
+            else:
+                for vg_start in range(0, D, GROUP):
+                    vg_len = tl.minimum(GROUP, D - vg_start).to(tl.float32)
+                    vg_mask = mask & (d[None, :] >= vg_start) & (d[None, :] < vg_start + GROUP)
+                    v_max = tl.max(tl.where(vg_mask, hv, -float('inf')), axis=1)
+                    v_min = tl.min(tl.where(vg_mask, hv, float('inf')), axis=1)
+                    v_span = tl.minimum(tl.maximum(v_max - v_min, 1e-5) / 65535.0, 1e5)
+                    vs_sq_sum += vg_len * tl.sum(tl.where(t_mask, v_span * v_span, 0.0), axis=0)
+
+        k_span = tl.minimum(tl.maximum(k_max - k_min, 1e-5) / 65535.0, 1e5)
+        ks_sq_sum += g_len * tl.sum(tl.where(d_mask, k_span * k_span, 0.0), axis=0)
+
+    nf = tl.maximum(n.to(tl.float32), 1.0)
+    denom = tl.maximum(nf * D, 1.0)
+    ks_sq = ks_sq_sum / denom
+    vs_sq = vs_sq_sum / nf if GROUP >= D else vs_sq_sum / denom
+
+    dk_mean = dk_sum / nf
+    k_var_ch = tl.maximum(dk_sq_sum / nf - dk_mean * dk_mean, 0.0)
+    sigma_k_sq = tl.sum(tl.where(d_mask, k_var_ch, 0.0), axis=0) / D
+    sigma_k = tl.sqrt(sigma_k_sq)
+    sigma_v = tl.sqrt(tl.maximum(hv_var_sum / denom, 0.0))
+
+    dv_ch_mean = dv_ch_sum / nf
+    v_var_ch = tl.maximum(dv_ch_sq_sum / nf - dv_ch_mean * dv_ch_mean, 0.0)
+    v_tok_var = tl.sum(tl.where(d_mask, v_var_ch, 0.0), axis=0) / D
+    v_mean_vec = v_ref + dv_ch_mean
+    tl.store(OUT_V_VAR + slot, v_tok_var)
+    tl.store(OUT_V_MEAN + slot * D + d, v_mean_vec, d_mask)
+
+    d8_k = 257.0 * tl.sqrt(ks_sq)
+    d8_v = 257.0 * tl.sqrt(vs_sq)
+    sqrt12 = 3.4641016151377544
+    k_deg = (sigma_k < 1e-6) & (d8_k <= 1e-7)
+    v_deg = (sigma_v < 1e-6) & (d8_v <= 1e-7)
+    r8_k = tl.where(k_deg, 0.0, d8_k / (sqrt12 * tl.maximum(sigma_k, 1e-12)))
+    r8_v = tl.where(v_deg, 0.0, d8_v / (sqrt12 * tl.maximum(sigma_v, 1e-12)))
+
+    q_nsq = tl.load(Q_NORM_SQ + out_idx)
+    q_nsq_eff = tl.where((q_nsq > 0.0) & (q_nsq == q_nsq) & (tl.abs(q_nsq) != float('inf')), q_nsq, float(D))
+    chi_sq = tl.maximum(q_nsq_eff * sigma_k_sq / float(D), 0.0)
+    w_k = chi_sq / (1.0 + chi_sq)
+    w_v = 1.0 - w_k
+    r8 = tl.where(
+        k_deg & v_deg, DEFAULT_R8,
+        tl.where(k_deg, r8_v, tl.where(v_deg, r8_k, tl.sqrt(w_k * r8_k * r8_k + w_v * r8_v * r8_v))),
+    )
+    is_fin = (r8 == r8) & (tl.abs(r8) != float('inf'))
+    r8 = tl.where(is_fin, tl.minimum(tl.maximum(r8, 1e-6), 10.0), DEFAULT_R8)
+    tl.store(OUT_R8 + out_idx, r8)
+
+
+def compute_r8_ib_unpacked_many(descriptors, q_norm_sq_flat, out_r8_flat, dim, dtype, default_r8, group_size=128):
+    """Return `(v_tok_var[num_descs], v_mean[num_descs, dim])` and write Fisher-weighted `r8` in place."""
+    device = out_r8_flat.device
+    num_descs = len(descriptors)
+    v_tok_var = torch.empty((num_descs,), dtype=torch.float32, device=device)
+    v_mean = torch.empty((num_descs, dim), dtype=torch.float32, device=device)
+    if not descriptors:
+        return v_tok_var, v_mean
+    desc = torch.tensor(descriptors, dtype=torch.int64, device=device)
+    scalar = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[dtype]
+    bd = max(16, triton.next_power_of_2(dim))
+    with torch.cuda.device(device):
+        _r8_ib_unpacked_batch[(num_descs,)](
+            desc, q_norm_sq_flat, out_r8_flat, v_tok_var, v_mean,
+            dim, int(group_size), scalar, float(default_r8), 32, bd, enable_fp_fusion=False,
+        )
+    return v_tok_var, v_mean
+
+
+@triton.jit
 def _r8_packed_batch(DESC, OUT, FACTOR: tl.constexpr, LEVELS: tl.constexpr,
                      DEFAULT_R8: tl.constexpr, BLOCK: tl.constexpr):
     slot = tl.program_id(0)

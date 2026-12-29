@@ -266,39 +266,51 @@ class Qwen2_5_VLEngine(OneVisionEngine):
                     self.summarizer_error = failure
                     self.summarizer_features = []
                     summary_feature = None
+        is_frame_query_mode = self.scoring_strategy in ('frame_mean_query', 'frame_info_nucleus')
+        need_ib_signals = (
+            self.compression_enabled
+            and self.rate_policy == 'info_bottleneck'
+            and self.cache.compression_granularity == 'head'
+            and not self.cache.offload_enabled
+        )
         positions_3d = build_video_mrope_positions(t_pos, grid_hw[0], grid_hw[1], self.sink_tokens, self.device)
         with measure(self.profiler, 'encoding_prefix'):
             contexts = self.encoding_prefix.contexts(
                 self.cache,
                 capture_scores=self.compression_enabled,
-                capture_frame_query=self.compression_enabled and self.scoring_strategy == 'frame_mean_query',
+                capture_frame_query=self.compression_enabled and (self.scoring_strategy == 'frame_mean_query' or need_ib_signals),
+                capture_query_stats=self.compression_enabled and self.scoring_strategy == 'frame_info_nucleus',
+                capture_prefix_surprise=need_ib_signals,
                 positions=positions_3d,
             )
         self._set_window('encode')
         self.decoder(inputs_embeds=feature, past_key_values=contexts, use_cache=True, return_dict=True)
         if (self.compression_enabled and self.framewise_scoring
-                and self.scoring_strategy == 'frame_mean_query'
+                and is_frame_query_mode
                 and self.frame_score_batch_size == 1
                 and self.cache.compression_granularity == 'head'
                 and not self.frame_info and not self.cache._open_ids):
             kv = [context.captured for context in contexts]
             sk = [context.score_key for context in contexts]
             fq = [context.frame_query for context in contexts]
+            ps = [context.prefix_surprise for context in contexts] if need_ib_signals else None
             del contexts
             self.timings['encode_seconds'] += time.monotonic() - began - closed_seconds
             self.check_cancel()
             commit_began = time.monotonic()
             record = dict(segment_id=self.cache.segment_id, scoring_strategy=self.scoring_strategy,
+                          rate_policy=self.rate_policy,
                           summary_enabled=False, scoring_scope='frame', scored_frames=1)
             with measure(self.profiler, 'segment_commit'):
                 try:
                     self.cache.append_and_close_frame(
                         ts_end, kv, score_keys=sk, frame_queries=fq,
+                        scoring_strategy=self.scoring_strategy, prefix_surprises=ps,
                         rope_start=t_pos, grid_hw=grid_hw,
                         _take_ownership=True, return_stats=False,
                     )
                 finally:
-                    del kv, sk, fq
+                    del kv, sk, fq, ps
                     self.encoding_prefix.prune(self.cache.frames)
                     self.clear_segment()
             self.timings['score_compress_seconds'] += time.monotonic() - commit_began
@@ -311,7 +323,9 @@ class Qwen2_5_VLEngine(OneVisionEngine):
             [context.captured for context in contexts],
             score_keys=[context.score_key for context in contexts] if self.compression_enabled else None,
             frame_queries=[context.frame_query for context in contexts]
-                if self.compression_enabled and self.scoring_strategy == 'frame_mean_query' else None,
+                if self.compression_enabled and (is_frame_query_mode or need_ib_signals) else None,
+            prefix_surprises=[context.prefix_surprise for context in contexts]
+                if need_ib_signals else None,
             rope_start=t_pos,
             grid_hw=grid_hw,
             _take_ownership=True,

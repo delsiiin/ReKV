@@ -36,6 +36,12 @@ class StreamingConfig:
     distortion_exponent: float = 1.25
     novelty_clamp: float = 4.0
     novelty_power: float = 1.0
+    rate_policy: str = 'legacy'
+    ib_beta_scale: float = 1.0
+    info_nucleus_mass: float = 0.78
+    info_dispersion_tau: float = 0.05
+    info_min_keep_ratio: float = 0.08
+    info_max_keep_ratio: float = 0.75
 
     def __post_init__(self):
         if type(self.offload_enabled) is not bool:
@@ -55,19 +61,34 @@ class StreamingConfig:
         if (isinstance(self.novelty_power, bool) or not isinstance(self.novelty_power, (int, float))
                 or not math.isfinite(self.novelty_power) or self.novelty_power < 0):
             raise ValueError('novelty_power must be a finite number >= 0')
+        if self.rate_policy not in ('legacy', 'info_bottleneck'):
+            raise ValueError('Invalid rate_policy')
+        if (isinstance(self.ib_beta_scale, bool) or not isinstance(self.ib_beta_scale, (int, float))
+                or not math.isfinite(self.ib_beta_scale) or self.ib_beta_scale <= 0):
+            raise ValueError('ib_beta_scale must be a positive finite number')
+        if (isinstance(self.info_nucleus_mass, bool) or not isinstance(self.info_nucleus_mass, (int, float))
+                or not math.isfinite(self.info_nucleus_mass) or not (0.0 < self.info_nucleus_mass <= 1.0)):
+            raise ValueError('info_nucleus_mass must be in (0, 1]')
+        if (isinstance(self.info_dispersion_tau, bool) or not isinstance(self.info_dispersion_tau, (int, float))
+                or not math.isfinite(self.info_dispersion_tau) or self.info_dispersion_tau < 0.0):
+            raise ValueError('info_dispersion_tau must be a finite number >= 0')
+        if (isinstance(self.info_min_keep_ratio, bool) or not isinstance(self.info_min_keep_ratio, (int, float))
+                or isinstance(self.info_max_keep_ratio, bool) or not isinstance(self.info_max_keep_ratio, (int, float))
+                or not (0.0 < self.info_min_keep_ratio <= self.info_max_keep_ratio <= 1.0)):
+            raise ValueError('info_min_keep_ratio and info_max_keep_ratio must satisfy 0 < min <= max <= 1')
         if self.model_family not in ('onevision', 'qwen2_5_vl', 'video_llava'):
             raise ValueError('Unsupported SuPr-KV model_family')
         if self.compression_granularity not in ('layer', 'head'):
             raise ValueError('Invalid compression_granularity')
-        if self.scoring_strategy not in ('summary', 'frame_mean_query'):
+        if self.scoring_strategy not in ('summary', 'frame_mean_query', 'frame_info_nucleus'):
             raise ValueError('Invalid scoring_strategy')
         if self.scoring_scope not in ('segment', 'frame'):
             raise ValueError('Invalid scoring_scope')
-        if self.scoring_scope == 'frame' and self.scoring_strategy != 'frame_mean_query':
-            raise ValueError('scoring_scope=frame requires frame_mean_query')
+        if self.scoring_scope == 'frame' and self.scoring_strategy not in ('frame_mean_query', 'frame_info_nucleus'):
+            raise ValueError('scoring_scope=frame requires frame_mean_query or frame_info_nucleus')
         if type(self.frame_score_batch_size) is not int or self.frame_score_batch_size < 1:
             raise ValueError('frame_score_batch_size must be a positive integer')
-        if self.scoring_strategy == 'frame_mean_query':
+        if self.scoring_strategy in ('frame_mean_query', 'frame_info_nucleus'):
             object.__setattr__(self, 'summarizer_model_path', None)
         value = self.summarizer_model_path
         if value is not None and (not isinstance(value, str) or not value.strip()):

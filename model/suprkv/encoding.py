@@ -695,7 +695,8 @@ class EncodingPrefix:
         return past
 
     def contexts(self, cache, *, capture_scores, capture_frame_query, positions=None,
-                 max_position_embeddings=None, position_bias=None):
+                 max_position_embeddings=None, position_bias=None,
+                 capture_query_stats=False, capture_prefix_surprise=False):
         if hasattr(cache, '_head_gen'):
             self._cache_ref = weakref.ref(cache)
         self.prune(cache.frames)
@@ -768,11 +769,20 @@ class EncodingPrefix:
                     vs = [sink_v] + [row[0][1] for row in materialized]
                     past = EncodingKV(torch.cat(ks, 1)[None], torch.cat(vs, 1)[None])
             if positions is not None:
-                contexts.append(EncodeLayer(past, capture_scores=capture_scores,
-                    capture_frame_query=capture_frame_query, positions=positions))
-            else:
-                contexts.append(EncodeLayer(past, capture_scores=capture_scores,
+                contexts.append(EncodeLayer(
+                    past, capture_scores=capture_scores,
                     capture_frame_query=capture_frame_query,
+                    capture_query_stats=capture_query_stats,
+                    capture_prefix_surprise=capture_prefix_surprise,
+                    positions=positions,
+                ))
+            else:
+                contexts.append(EncodeLayer(
+                    past, capture_scores=capture_scores,
+                    capture_frame_query=capture_frame_query,
+                    capture_query_stats=capture_query_stats,
+                    capture_prefix_surprise=capture_prefix_surprise,
                     next_position=base_next_pos,
-                    store_position=store_pos))
+                    store_position=store_pos,
+                ))
         return contexts

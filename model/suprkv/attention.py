@@ -6,7 +6,7 @@ from model.rekv.attention.dot_production_attention import get_multi_stage_dot_pr
 from .rotary import mrope_section_of, rotate_at, rotate_at_3d
 from .packed_attention import PackedRotaryCache, HeadwiseRotaryCache
 from .ragged_cache import RaggedKVCache, supported as ragged_supported
-from .segments import frame_query_mean
+from .segments import frame_query_mean, frame_query_stats
 from .encoding_attention import supported as encoding_attention_supported, attend as encoding_attention
 from .encoding_attention import EncodingSegments
 
@@ -51,7 +51,10 @@ class EncodeLayer:
     position_start: int = 0
     capture_scores: bool = True
     capture_frame_query: bool = False
+    capture_query_stats: bool = False
+    capture_prefix_surprise: bool = False
     frame_query: object = None
+    prefix_surprise: object = None
     # Absolute position for full-prefix video encoding. None retains the
     # sliding-window path used by compatibility callers.
     next_position: int | None = None
@@ -99,7 +102,9 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
             fresh_kv = (batch == 1 and num_heads_kv > 1 and length > 1)
             if context.capture_scores:
                 context.score_key = k[0].detach() if fresh_kv else k[0].detach().clone()
-            if context.capture_frame_query:
+            if context.capture_query_stats:
+                context.frame_query = frame_query_stats(q[0])
+            elif context.capture_frame_query:
                 context.frame_query = frame_query_mean(q[0])
             if context.positions is not None:
                 q = rotate_at_3d(q, context.positions, position_bias)
@@ -131,6 +136,34 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                     )
             attn_type = Attn if dim_head in (16, 32, 64, 128) else get_multi_stage_dot_production_attention(False)[0]
 
+            def _pytorch_prefix_surprise(hq, hk, past_k):
+                """Exact FP32 length-invariant Bayesian prefix surprise matching `_attend_gqa`."""
+                past_len = past_k.shape[-2]
+                cur_len = hk.shape[-2]
+                if past_len <= 0:
+                    return hq.new_full((hk.shape[1],), 0.6931471805599453, dtype=torch.float32)
+                qf = hq[0].float()
+                kf_past = past_k[0].float()
+                kf_cur = hk[0].float()
+                kv_h = kf_cur.shape[0]
+                grp = qf.shape[0] // kv_h
+                scale = 1.0 / (qf.shape[-1] ** 0.5)
+                qf_g = qf.view(kv_h, grp, cur_len, -1)
+                logits_hist = torch.einsum('hgmd,hnd->hgmn', qf_g, kf_past) * scale
+                logits_self = torch.einsum('hgmd,hnd->hgmn', qf_g, kf_cur) * scale
+                causal = torch.triu(torch.ones((cur_len, cur_len), dtype=torch.bool, device=hq.device), diagonal=1)
+                logits_self = logits_self.masked_fill(causal, float('-inf'))
+                lse_hist = torch.logsumexp(logits_hist, dim=-1)
+                lse_self = torch.logsumexp(logits_self, dim=-1)
+                lse_tot = torch.logaddexp(lse_hist, lse_self)
+                delta = (lse_tot - lse_hist).clamp(min=0.0)
+                t_idx = torch.arange(1, cur_len + 1, dtype=torch.float32, device=hq.device).view(1, 1, cur_len)
+                ratio = max(float(past_len), 1.0) / t_idx
+                s_small = torch.log1p(ratio * (torch.exp(delta.clamp(max=15.0)) - 1.0).clamp(min=0.0))
+                s_large = (delta + torch.log(ratio)).clamp(min=0.0)
+                s_val = torch.where(delta > 15.0, s_large, s_small)
+                return s_val.mean(dim=(1, 2)).detach()
+
             def attend(hq, hk, hv, past):
                 if isinstance(past, EncodingSegments):
                     past = past.materialize()
@@ -144,13 +177,37 @@ def streaming_attention_forward(n_local, n_init, fattn=True, packed_attention=Fa
                 if num_heads % num_heads_kv or len(context.past.heads) != num_heads_kv:
                     raise ValueError('Invalid headwise encoding prefix')
                 if use_fattn and encoding_attention_supported(q):
-                    result = encoding_attention(q, k, v, context.past.heads, plan=context.past.encoding_plan)
+                    surprise_buf = (
+                        torch.zeros((num_heads_kv,), dtype=torch.float32, device=q.device)
+                        if context.capture_prefix_surprise else None
+                    )
+                    result = encoding_attention(
+                        q, k, v, context.past.heads,
+                        plan=context.past.encoding_plan,
+                        surprise_out=surprise_buf,
+                    )
+                    if surprise_buf is not None:
+                        context.prefix_surprise = surprise_buf
                 else:
                     group = num_heads // num_heads_kv
-                    result = torch.cat([attend(q[:, h*group:(h+1)*group], k[:, h:h+1], v[:, h:h+1], past)
-                                        for h, past in enumerate(context.past.heads)], 1)
+                    s_parts = [] if context.capture_prefix_surprise else None
+                    outs = []
+                    for h, past in enumerate(context.past.heads):
+                        mat_past = past.materialize() if isinstance(past, EncodingSegments) else past
+                        hq_h = q[:, h*group:(h+1)*group]
+                        hk_h = k[:, h:h+1]
+                        hv_h = v[:, h:h+1]
+                        if s_parts is not None:
+                            s_parts.append(_pytorch_prefix_surprise(hq_h, hk_h, mat_past.key))
+                        outs.append(attend(hq_h, hk_h, hv_h, mat_past))
+                    if s_parts is not None:
+                        context.prefix_surprise = torch.cat(s_parts, dim=0)
+                    result = torch.cat(outs, 1)
             elif isinstance(context.past, (RotaryCache, EncodingKV)):
-                result = attend(q, k, v, context.past)
+                mat_past = context.past.materialize() if isinstance(context.past, EncodingSegments) else context.past
+                if context.capture_prefix_surprise:
+                    context.prefix_surprise = _pytorch_prefix_surprise(q, k, mat_past.key)
+                result = attend(q, k, v, mat_past)
             else:
                 raise ValueError('Full-prefix encoding requires explicit post-RoPE KV')
             result = result.transpose(1, 2).reshape(batch, length, num_heads*dim_head)
