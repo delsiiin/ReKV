@@ -1,6 +1,7 @@
 """Single-process OneVision model. Native isolated summaries, ReKV streaming attention."""
 from contextlib import contextmanager
 from functools import partial
+import math
 import time
 import resource
 import os
@@ -34,6 +35,52 @@ def native_decoder(decoder):
             module.forward = forward
 
 
+@torch.no_grad()
+def extract_o_proj_head_norms(decoder):
+    """Return `[num_layers, max_kv_heads]` FP32 per-KV-head output-projection RMS norms.
+
+    For each KV head `h` with GQA query group `G_h`, computes
+    `||W_O^{(l, G_h)}||_F / sqrt(D_out)`, mapping pre-`o_proj` per-element Value RMS
+    amplitude into residual-stream RMS output perturbation space. Returns `None` if the
+    decoder does not expose standard dense 2D `self_attn.o_proj.weight` tensors.
+    """
+    layers = getattr(decoder, 'layers', None)
+    if not layers:
+        return None
+    per_layer = []
+    max_kv = 0
+    for layer in layers:
+        attn = getattr(layer, 'self_attn', None)
+        o_proj = getattr(attn, 'o_proj', None)
+        weight = getattr(o_proj, 'weight', None)
+        cfg = getattr(attn, 'config', None)
+        if not isinstance(weight, torch.Tensor) or weight.ndim != 2 or cfg is None:
+            return None
+        num_heads = getattr(cfg, 'num_attention_heads', None)
+        num_kv_heads = getattr(cfg, 'num_key_value_heads', None)
+        if (not isinstance(num_heads, int) or not isinstance(num_kv_heads, int)
+                or num_heads < 1 or num_kv_heads < 1 or num_heads % num_kv_heads):
+            return None
+        head_dim = getattr(attn, 'head_dim', weight.shape[1] // num_heads)
+        out_dim, in_dim = weight.shape
+        if out_dim < 1 or not isinstance(head_dim, int) or head_dim < 1 or in_dim != num_heads * head_dim:
+            return None
+        group = num_heads // num_kv_heads
+        w = weight.detach().float().view(out_dim, num_kv_heads, group, head_dim)
+        norms = w.square().sum(dim=(0, 2, 3)).sqrt() / math.sqrt(float(out_dim))
+        norms = torch.where(torch.isfinite(norms) & (norms >= 0.0), norms, torch.ones_like(norms))
+        per_layer.append(norms)
+        if num_kv_heads > max_kv:
+            max_kv = num_kv_heads
+    if not per_layer:
+        return None
+    device = per_layer[0].device
+    out = torch.ones((len(per_layer), max_kv), dtype=torch.float32, device=device)
+    for l_idx, row in enumerate(per_layer):
+        out[l_idx, :row.numel()] = row.to(device=device, dtype=torch.float32)
+    return out
+
+
 class OneVisionEngine:
     family = 'onevision'
     frame_tokens = 196
@@ -53,6 +100,10 @@ class OneVisionEngine:
         self.rate_policy = config.get('rate_policy', 'legacy')
         if self.rate_policy not in ('legacy', 'info_bottleneck'):
             raise ValueError('Invalid rate_policy')
+        if (self.compression_enabled and self.rate_policy == 'info_bottleneck'
+                and (config.get('compression_granularity', 'layer') != 'head'
+                     or config.get('offload_enabled', False))):
+            raise ValueError('rate_policy=info_bottleneck requires compression_granularity=head and offload_enabled=False')
         scope = config.get('scoring_scope', 'segment')
         if scope not in ('segment', 'frame'):
             raise ValueError('Invalid scoring_scope')
@@ -78,6 +129,7 @@ class OneVisionEngine:
         self.frame_tokens = self._frame_token_count()
         self._model_parameter_bytes = sum(p.numel()*p.element_size() for p in self.model.parameters())
         self.device = self.decoder.get_input_embeddings().weight.device
+        self._o_proj_head_norms = extract_o_proj_head_norms(self.decoder)
         self.tokenizer = self.processor.tokenizer
         self.prefix = self.tokenizer(INITIAL_PROMPTS[self.family], return_tensors='pt').input_ids.to(self.device)
         self.sink_tokens = self.prefix.shape[1]
@@ -174,7 +226,8 @@ class OneVisionEngine:
                                       distortion_exponent=self.config.get('distortion_exponent', 1.25),
                                       novelty_clamp=self.config.get('novelty_clamp', 4.0),
                                       novelty_power=self.config.get('novelty_power', 1.0),
-                                      rate_policy=self.rate_policy)
+                                      rate_policy=self.rate_policy,
+                                      o_proj_norms=self._o_proj_head_norms)
         self.segmenter = (None if self.framewise_scoring else
                           OnlineSegmenter(self.config['ema_alpha'], self.config['min_segment_frames'],
                                           self.config['max_segment_frames']))

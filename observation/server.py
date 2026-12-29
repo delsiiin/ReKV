@@ -109,7 +109,7 @@ def validate_params(raw, dataset, default_dtype='float16'):
         rate_policy = raw.get('rate_policy', 'legacy')
         if rate_policy not in ('legacy', 'info_bottleneck'):
             raise ValueError('Invalid rate_policy')
-        compression['rate_policy'] = rate_policy
+        compression['rate_policy'] = rate_policy if (granularity == 'head' and not offload) else 'legacy'
         scope = raw.get('scoring_scope', 'segment')
         if scope not in ('segment', 'frame'):
             raise ValueError('Invalid scoring_scope')

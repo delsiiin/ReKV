@@ -73,8 +73,8 @@ def _pack(DESC, K, V, KOUT, VOUT, M, D: tl.constexpr, BT: tl.constexpr):
     tl.store(VOUT + destination, tl.where(history, pv, cv), history | tail)
 
 
-@triton.jit(do_not_specialize=['M'])
-def _attend(Q, K, V, DESC, OUT, SURPRISE_OUT, M, sm_scale, G: tl.constexpr, D: tl.constexpr,
+@triton.jit(do_not_specialize=['M', 'SINK_LEN'])
+def _attend(Q, K, V, DESC, OUT, SURPRISE_OUT, M, SINK_LEN, sm_scale, G: tl.constexpr, D: tl.constexpr,
             BM: tl.constexpr, BN: tl.constexpr, HAS_SURPRISE: tl.constexpr):
     block, head = tl.program_id(0), tl.program_id(1)
     kv_head = head // G
@@ -100,8 +100,14 @@ def _attend(Q, K, V, DESC, OUT, SURPRISE_OUT, M, sm_scale, G: tl.constexpr, D: t
     else:
         q_tok = block * BM + tl.arange(0, BM)
         q_valid = q_tok < M
-        m_hist = tl.full((BM,), float('-inf'), tl.float32)
-        l_hist = tl.full((BM,), 0., tl.float32)
+        sink_eff = tl.minimum(tl.maximum(SINK_LEN, 0), past)
+        n_vid = past - sink_eff
+        m_sink = tl.full((BM,), float('-inf'), tl.float32)
+        l_sink = tl.full((BM,), 0., tl.float32)
+        m_vid = tl.full((BM,), float('-inf'), tl.float32)
+        l_vid = tl.full((BM,), 0., tl.float32)
+        m_self = tl.full((BM,), float('-inf'), tl.float32)
+        l_self = tl.full((BM,), 0., tl.float32)
         hi = (((block + 1) * BM - 1 + past + BN) // BN) * BN
         if hi > total:
             hi = total
@@ -116,19 +122,40 @@ def _attend(Q, K, V, DESC, OUT, SURPRISE_OUT, M, sm_scale, G: tl.constexpr, D: t
             dist = q_tok[:, None] - n_pos[None, :] + past
             mask = (dist >= 0) & (dist < total)
             in_bounds = (n_pos < total)[None, :]
-            qk_masked = tl.where(mask & in_bounds, qk, float('-inf'))
+            valid_ij = mask & in_bounds
+            qk_masked = tl.where(valid_ij, qk, float('-inf'))
+            if start_n < sink_eff:
+                s_mask = (n_pos < sink_eff)[None, :] & valid_ij
+                qk_s = tl.where(s_mask, qk_masked, float('-inf'))
+                ms_ij = tl.maximum(m_sink, tl.max(qk_s, 1))
+                ps = tl.where(s_mask & (ms_ij[:, None] > float('-inf')),
+                              tl.math.exp2(qk_s - ms_ij[:, None]), 0.0)
+                a_s = tl.where(m_sink == float('-inf'), 0.0, tl.math.exp2(m_sink - ms_ij))
+                l_sink = l_sink * a_s + tl.sum(ps, 1)
+                m_sink = ms_ij
             if start_n < past:
-                if start_n + BN > past:
-                    h_mask = (n_pos < past)[None, :]
-                    qk_h = tl.where(h_mask, qk_masked, float('-inf'))
-                    mh_ij = tl.maximum(m_hist, tl.max(qk_h, 1))
-                    ph = tl.where(h_mask & (mh_ij[:, None] > float('-inf')),
-                                  tl.math.exp2(qk_h - mh_ij[:, None]), 0.0)
-                    ah = tl.where(m_hist == float('-inf'), 0.0, tl.math.exp2(m_hist - mh_ij))
-                    l_hist = l_hist * ah + tl.sum(ph, 1)
-                    m_hist = mh_ij
+                if n_vid > 0:
+                    if start_n + BN > sink_eff:
+                        if (sink_eff > 0) | (start_n + BN > past):
+                            v_mask = ((n_pos >= sink_eff) & (n_pos < past))[None, :] & valid_ij
+                            qk_v = tl.where(v_mask, qk_masked, float('-inf'))
+                            mv_ij = tl.maximum(m_vid, tl.max(qk_v, 1))
+                            pv = tl.where(v_mask & (mv_ij[:, None] > float('-inf')),
+                                          tl.math.exp2(qk_v - mv_ij[:, None]), 0.0)
+                            a_v = tl.where(m_vid == float('-inf'), 0.0, tl.math.exp2(m_vid - mv_ij))
+                            l_vid = l_vid * a_v + tl.sum(pv, 1)
+                            m_vid = mv_ij
+            if start_n + BN > past:
+                c_mask = (n_pos >= past)[None, :] & valid_ij
+                qk_c = tl.where(c_mask, qk_masked, float('-inf'))
+                mc_ij = tl.maximum(m_self, tl.max(qk_c, 1))
+                pc = tl.where(c_mask & (mc_ij[:, None] > float('-inf')),
+                              tl.math.exp2(qk_c - mc_ij[:, None]), 0.0)
+                a_c = tl.where(m_self == float('-inf'), 0.0, tl.math.exp2(m_self - mc_ij))
+                l_self = l_self * a_c + tl.sum(pc, 1)
+                m_self = mc_ij
             m_ij = tl.maximum(maximum, tl.max(qk_masked, 1))
-            p = tl.where(mask & in_bounds, tl.math.exp2(qk_masked - m_ij[:, None]), 0.0)
+            p = tl.where(valid_ij, tl.math.exp2(qk_masked - m_ij[:, None]), 0.0)
             l_ij = tl.sum(p, 1)
             tmp = maximum - m_ij
             alpha = tl.where(tmp != tmp, 1., tl.math.exp2(tmp))
@@ -137,28 +164,44 @@ def _attend(Q, K, V, DESC, OUT, SURPRISE_OUT, M, sm_scale, G: tl.constexpr, D: t
             v = tl.load(vp, boundary_check=(0, 1), padding_option='zero')
             acc += tl.dot(p.to(v.dtype), v)
             maximum = m_ij
-            if start_n + BN <= past:
-                m_hist = maximum
-                l_hist = denominator
+            if sink_eff == 0:
+                if start_n + BN <= past:
+                    m_vid = maximum
+                    l_vid = denominator
             vp = tl.advance(vp, (BN, 0))
             kp = tl.advance(kp, (0, BN))
 
-        valid_h = (past > 0) & (l_hist > 0.0) & (m_hist > float('-inf')) & (denominator > 0.0) & (maximum > float('-inf'))
-        log2_tot = maximum + tl.math.log2(tl.maximum(denominator, 1e-30))
-        log2_hst = m_hist + tl.math.log2(tl.maximum(l_hist, 1e-30))
-        delta = tl.maximum(log2_tot - log2_hst, 0.0) * 0.6931471805599453
-        ratio = tl.maximum(past.to(tl.float32), 1.0) / tl.maximum((q_tok + 1).to(tl.float32), 1.0)
-        s_small = tl.math.log(1.0 + ratio * tl.maximum(tl.math.exp(tl.minimum(delta, 15.0)) - 1.0, 0.0))
-        s_large = tl.maximum(delta + tl.math.log(ratio), 0.0)
-        s_row = tl.where(valid_h, tl.where(delta > 15.0, s_large, s_small), 0.6931471805599453)
+        ln2 = 0.6931471805599453
+        has_sink = (sink_eff > 0) & (l_sink > 0.0) & (m_sink > float('-inf'))
+        has_vid = (n_vid > 0) & (l_vid > 0.0) & (m_vid > float('-inf'))
+        has_self = (l_self > 0.0) & (m_self > float('-inf'))
+        log2_sink = tl.where(has_sink, m_sink + tl.math.log2(tl.maximum(l_sink, 1e-30)), float('-inf'))
+        log2_vid = tl.where(has_vid, m_vid + tl.math.log2(tl.maximum(l_vid, 1e-30)), float('-inf'))
+        log2_self = tl.where(has_self, m_self + tl.math.log2(tl.maximum(l_self, 1e-30)), float('-inf'))
+        has_vis = has_vid | has_self
+        m_vis = tl.where(has_vis, tl.maximum(log2_vid, log2_self), 0.0)
+        vis_sum = (
+            tl.where(has_vid, tl.math.exp2(tl.where(has_vid, log2_vid - m_vis, -100.0)), 0.0)
+            + tl.where(has_self, tl.math.exp2(tl.where(has_self, log2_self - m_vis, -100.0)), 0.0)
+        )
+        log2_vis = tl.where(has_vis, m_vis + tl.math.log2(tl.maximum(vis_sum, 1e-30)), float('-inf'))
+        diff_sv = tl.where(has_sink & has_vis, (log2_sink - log2_vis) * ln2, 0.0)
+        e_abs = tl.math.exp(-tl.minimum(tl.abs(diff_sv), 80.0))
+        p_vis_raw = tl.where(diff_sv > 0.0, e_abs / (1.0 + e_abs), 1.0 / (1.0 + e_abs))
+        p_vis = tl.where(has_sink, tl.where(has_vis, p_vis_raw, 0.0), tl.where(has_vis, 1.0, 0.0))
+        ratio = tl.maximum(n_vid.to(tl.float32), 1.0) / tl.maximum((q_tok + 1).to(tl.float32), 1.0)
+        x_surp = tl.where(has_vid & has_self, (log2_self - log2_vid) * ln2 + tl.math.log(ratio), 0.0)
+        s_vid_val = tl.maximum(x_surp, 0.0) + tl.math.log(1.0 + tl.math.exp(-tl.abs(x_surp)))
+        s_vid = tl.where(has_vid & has_self, s_vid_val, ln2)
+        s_row = tl.where(has_vis, p_vis * s_vid, ln2)
         contrib = tl.sum(tl.where(q_valid, s_row, 0.0), 0) / tl.maximum((G * M).to(tl.float32), 1.0)
         tl.atomic_add(SURPRISE_OUT + kv_head, contrib)
     acc = acc / denominator[:, None]
     tl.store(op, acc.to(OUT.dtype.element_ty), boundary_check=(0, 1))
 
 
-@triton.jit(do_not_specialize=['M'])
-def _attend_gqa(Q, K, V, DESC, OUT, SURPRISE_OUT, M, sm_scale, G: tl.constexpr, D: tl.constexpr,
+@triton.jit(do_not_specialize=['M', 'SINK_LEN'])
+def _attend_gqa(Q, K, V, DESC, OUT, SURPRISE_OUT, M, SINK_LEN, sm_scale, G: tl.constexpr, D: tl.constexpr,
                 BM: tl.constexpr, BM_Q: tl.constexpr, BN: tl.constexpr, HAS_SURPRISE: tl.constexpr):
     """GQA-grouped full-prefix causal attention: shares every K/V tile across all G query heads.
 
@@ -188,8 +231,14 @@ def _attend_gqa(Q, K, V, DESC, OUT, SURPRISE_OUT, M, sm_scale, G: tl.constexpr, 
     m_i = tl.full((BM,), float('-inf'), tl.float32)
     l_i = tl.full((BM,), 1., tl.float32)
     if HAS_SURPRISE:
-        m_hist = tl.full((BM,), float('-inf'), tl.float32)
-        l_hist = tl.full((BM,), 0., tl.float32)
+        sink_eff = tl.minimum(tl.maximum(SINK_LEN, 0), past)
+        n_vid = past - sink_eff
+        m_sink = tl.full((BM,), float('-inf'), tl.float32)
+        l_sink = tl.full((BM,), 0., tl.float32)
+        m_vid = tl.full((BM,), float('-inf'), tl.float32)
+        l_vid = tl.full((BM,), 0., tl.float32)
+        m_self = tl.full((BM,), float('-inf'), tl.float32)
+        l_self = tl.full((BM,), 0., tl.float32)
     qk_scale = sm_scale * 1.4426950408889634
 
     # Causal upper bound for this block of query tokens.
@@ -208,19 +257,40 @@ def _attend_gqa(Q, K, V, DESC, OUT, SURPRISE_OUT, M, sm_scale, G: tl.constexpr, 
         dist = q_tok[:, None] - n_pos[None, :] + past
         mask = (dist >= 0) & (dist < total)
         in_bounds = (n_pos < total)[None, :]
+        valid_ij = mask & in_bounds
         qk = tl.where(mask, qk, float('-inf'))
         qk = tl.where(in_bounds, qk, float('-inf'))
         if HAS_SURPRISE:
+            if start_n < sink_eff:
+                s_mask = (n_pos < sink_eff)[None, :] & valid_ij
+                qk_s = tl.where(s_mask, qk, float('-inf'))
+                ms_ij = tl.maximum(m_sink, tl.max(qk_s, 1))
+                ps = tl.where(s_mask & (ms_ij[:, None] > float('-inf')),
+                              tl.math.exp2(qk_s - ms_ij[:, None]), 0.0)
+                a_s = tl.where(m_sink == float('-inf'), 0.0, tl.math.exp2(m_sink - ms_ij))
+                l_sink = l_sink * a_s + tl.sum(ps, 1)
+                m_sink = ms_ij
             if start_n < past:
-                if start_n + BN > past:
-                    h_mask = (n_pos < past)[None, :]
-                    qk_h = tl.where(h_mask, qk, float('-inf'))
-                    mh_ij = tl.maximum(m_hist, tl.max(qk_h, 1))
-                    ph = tl.where(h_mask & (mh_ij[:, None] > float('-inf')),
-                                  tl.math.exp2(qk_h - mh_ij[:, None]), 0.0)
-                    ah = tl.where(m_hist == float('-inf'), 0.0, tl.math.exp2(m_hist - mh_ij))
-                    l_hist = l_hist * ah + tl.sum(ph, 1)
-                    m_hist = mh_ij
+                if n_vid > 0:
+                    if start_n + BN > sink_eff:
+                        if (sink_eff > 0) | (start_n + BN > past):
+                            v_mask = ((n_pos >= sink_eff) & (n_pos < past))[None, :] & valid_ij
+                            qk_v = tl.where(v_mask, qk, float('-inf'))
+                            mv_ij = tl.maximum(m_vid, tl.max(qk_v, 1))
+                            pv = tl.where(v_mask & (mv_ij[:, None] > float('-inf')),
+                                          tl.math.exp2(qk_v - mv_ij[:, None]), 0.0)
+                            a_v = tl.where(m_vid == float('-inf'), 0.0, tl.math.exp2(m_vid - mv_ij))
+                            l_vid = l_vid * a_v + tl.sum(pv, 1)
+                            m_vid = mv_ij
+            if start_n + BN > past:
+                c_mask = (n_pos >= past)[None, :] & valid_ij
+                qk_c = tl.where(c_mask, qk, float('-inf'))
+                mc_ij = tl.maximum(m_self, tl.max(qk_c, 1))
+                pc = tl.where(c_mask & (mc_ij[:, None] > float('-inf')),
+                              tl.math.exp2(qk_c - mc_ij[:, None]), 0.0)
+                a_c = tl.where(m_self == float('-inf'), 0.0, tl.math.exp2(m_self - mc_ij))
+                l_self = l_self * a_c + tl.sum(pc, 1)
+                m_self = mc_ij
         m_ij = tl.maximum(m_i, tl.max(qk, 1))
         qk = qk - m_ij[:, None]
         p = tl.math.exp2(qk)
@@ -237,21 +307,37 @@ def _attend_gqa(Q, K, V, DESC, OUT, SURPRISE_OUT, M, sm_scale, G: tl.constexpr, 
         acc += tl.dot(p.to(v.dtype), v)
         m_i = m_ij
         if HAS_SURPRISE:
-            if start_n + BN <= past:
-                m_hist = m_i
-                l_hist = l_i
+            if sink_eff == 0:
+                if start_n + BN <= past:
+                    m_vid = m_i
+                    l_vid = l_i
         vp = tl.advance(vp, (BN, 0))
         kp = tl.advance(kp, (0, BN))
 
     if HAS_SURPRISE:
-        valid_h = (past > 0) & (l_hist > 0.0) & (m_hist > float('-inf')) & (l_i > 0.0) & (m_i > float('-inf'))
-        log2_tot = m_i + tl.math.log2(tl.maximum(l_i, 1e-30))
-        log2_hst = m_hist + tl.math.log2(tl.maximum(l_hist, 1e-30))
-        delta = tl.maximum(log2_tot - log2_hst, 0.0) * 0.6931471805599453
-        ratio = tl.maximum(past.to(tl.float32), 1.0) / tl.maximum((q_tok + 1).to(tl.float32), 1.0)
-        s_small = tl.math.log(1.0 + ratio * tl.maximum(tl.math.exp(tl.minimum(delta, 15.0)) - 1.0, 0.0))
-        s_large = tl.maximum(delta + tl.math.log(ratio), 0.0)
-        s_row = tl.where(valid_h, tl.where(delta > 15.0, s_large, s_small), 0.6931471805599453)
+        ln2 = 0.6931471805599453
+        has_sink = (sink_eff > 0) & (l_sink > 0.0) & (m_sink > float('-inf'))
+        has_vid = (n_vid > 0) & (l_vid > 0.0) & (m_vid > float('-inf'))
+        has_self = (l_self > 0.0) & (m_self > float('-inf'))
+        log2_sink = tl.where(has_sink, m_sink + tl.math.log2(tl.maximum(l_sink, 1e-30)), float('-inf'))
+        log2_vid = tl.where(has_vid, m_vid + tl.math.log2(tl.maximum(l_vid, 1e-30)), float('-inf'))
+        log2_self = tl.where(has_self, m_self + tl.math.log2(tl.maximum(l_self, 1e-30)), float('-inf'))
+        has_vis = has_vid | has_self
+        m_vis = tl.where(has_vis, tl.maximum(log2_vid, log2_self), 0.0)
+        vis_sum = (
+            tl.where(has_vid, tl.math.exp2(tl.where(has_vid, log2_vid - m_vis, -100.0)), 0.0)
+            + tl.where(has_self, tl.math.exp2(tl.where(has_self, log2_self - m_vis, -100.0)), 0.0)
+        )
+        log2_vis = tl.where(has_vis, m_vis + tl.math.log2(tl.maximum(vis_sum, 1e-30)), float('-inf'))
+        diff_sv = tl.where(has_sink & has_vis, (log2_sink - log2_vis) * ln2, 0.0)
+        e_abs = tl.math.exp(-tl.minimum(tl.abs(diff_sv), 80.0))
+        p_vis_raw = tl.where(diff_sv > 0.0, e_abs / (1.0 + e_abs), 1.0 / (1.0 + e_abs))
+        p_vis = tl.where(has_sink, tl.where(has_vis, p_vis_raw, 0.0), tl.where(has_vis, 1.0, 0.0))
+        ratio = tl.maximum(n_vid.to(tl.float32), 1.0) / tl.maximum((q_tok + 1).to(tl.float32), 1.0)
+        x_surp = tl.where(has_vid & has_self, (log2_self - log2_vid) * ln2 + tl.math.log(ratio), 0.0)
+        s_vid_val = tl.maximum(x_surp, 0.0) + tl.math.log(1.0 + tl.math.exp(-tl.abs(x_surp)))
+        s_vid = tl.where(has_vid & has_self, s_vid_val, ln2)
+        s_row = tl.where(has_vis, p_vis * s_vid, ln2)
         contrib = tl.sum(tl.where(q_valid, s_row, 0.0), 0) / tl.maximum((G * M).to(tl.float32), 1.0)
         tl.atomic_add(SURPRISE_OUT + kv_head, contrib)
 
@@ -260,7 +346,7 @@ def _attend_gqa(Q, K, V, DESC, OUT, SURPRISE_OUT, M, sm_scale, G: tl.constexpr, 
     tl.store(out_ptrs, acc.to(OUT.dtype.element_ty), mask=q_valid[:, None])
 
 
-def _launch_attend(query, packed_k, packed_v, desc, out, num_kv_heads, surprise_out=None):
+def _launch_attend(query, packed_k, packed_v, desc, out, num_kv_heads, surprise_out=None, *, sink_tokens=0):
     _, heads, count, dim = query.shape
     group = heads // num_kv_heads
     bm, bn = legacy._BLOCK_M, legacy._BLOCK_N
@@ -268,6 +354,7 @@ def _launch_attend(query, packed_k, packed_v, desc, out, num_kv_heads, surprise_
     scale = 1.0 / math.sqrt(dim)
     has_surprise = surprise_out is not None
     s_ptr = surprise_out if has_surprise else out
+    sink_len = max(0, int(sink_tokens))
 
     g_pad = triton.next_power_of_2(group)
     # Use GQA-grouped kernel when multiple Q heads share each KV head and fit inside BM.
@@ -279,13 +366,13 @@ def _launch_attend(query, packed_k, packed_v, desc, out, num_kv_heads, surprise_
         if use_gqa and block_m >= g_pad * 4:
             bm_q = block_m // g_pad
             _attend_gqa[(triton.cdiv(count, bm_q), num_kv_heads)](
-                query, packed_k, packed_v, desc, out, s_ptr, count, scale,
+                query, packed_k, packed_v, desc, out, s_ptr, count, sink_len, scale,
                 group, dim, block_m, bm_q, block_n, has_surprise,
                 num_warps=4, num_stages=num_stages,
             )
         else:
             _attend[(triton.cdiv(count, block_m), heads)](
-                query, packed_k, packed_v, desc, out, s_ptr, count, scale,
+                query, packed_k, packed_v, desc, out, s_ptr, count, sink_len, scale,
                 group, dim, block_m, block_n, has_surprise,
                 num_warps=4, num_stages=num_stages,
             )
@@ -303,7 +390,8 @@ def _launch_attend(query, packed_k, packed_v, desc, out, num_kv_heads, surprise_
             bn = bn // 2
 
 
-def pack_and_attend(query, key, value, descriptors, tokens, longest, copies=None, *, surprise_out=None):
+def pack_and_attend(query, key, value, descriptors, tokens, longest, copies=None,
+                    *, surprise_out=None, sink_tokens=0):
     _, heads, count, dim = query.shape
     desc = torch.tensor(descriptors, dtype=torch.int64, device=query.device)
     packed_k = torch.empty((tokens, dim), dtype=query.dtype, device=query.device)
@@ -315,12 +403,13 @@ def pack_and_attend(query, key, value, descriptors, tokens, longest, copies=None
         else:
             copy_desc = torch.tensor(copies, dtype=torch.int64, device=query.device)
             _copy_segments[(triton.cdiv(longest, 32), len(copies))](copy_desc, packed_k, packed_v, dim, 32)
-        _launch_attend(query, packed_k, packed_v, desc, out, len(descriptors), surprise_out=surprise_out)
+        _launch_attend(query, packed_k, packed_v, desc, out, len(descriptors),
+                       surprise_out=surprise_out, sink_tokens=sink_tokens)
     return out
 
 
 def pack_and_attend_cached(query, key, value, head_desc, hist_desc, num_hist, num_kv_heads, tokens, longest,
-                           *, surprise_out=None):
+                           *, surprise_out=None, sink_tokens=0):
     """Zero-H2D-copy path using per-layer GPU descriptors cached by EncodingPrefix."""
     _, _, count, dim = query.shape
     packed_k = torch.empty((tokens, dim), dtype=query.dtype, device=query.device)
@@ -332,5 +421,6 @@ def pack_and_attend_cached(query, key, value, head_desc, hist_desc, num_hist, nu
             count, key.stride(1), key.stride(2), key.stride(3),
             value.stride(1), value.stride(2), value.stride(3), dim, 32,
         )
-        _launch_attend(query, packed_k, packed_v, head_desc, out, num_kv_heads, surprise_out=surprise_out)
+        _launch_attend(query, packed_k, packed_v, head_desc, out, num_kv_heads,
+                       surprise_out=surprise_out, sink_tokens=sink_tokens)
     return out

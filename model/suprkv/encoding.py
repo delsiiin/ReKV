@@ -623,6 +623,8 @@ class EncodingPrefix:
             for layer_heads in cached
         )
         self._sink_cache = (id(sink), cached, meta)
+        for l_idx in range(len(self._layer_seg_dirty)):
+            self._layer_seg_dirty[l_idx] = True
         return cached, meta
 
     def _resort_lh_maps(self):
@@ -685,6 +687,7 @@ class EncodingPrefix:
             device=device,
             dtype=sink_k.dtype,
             dim=sink_k.shape[-1],
+            sink_tokens=int(sink_k.shape[1]),
         )
         past = HeadwiseRotaryCache(
             tuple(EncodingSegments((sink_h[h],) + tuple(layer_maps[h].values())) for h in range(num_heads)),
@@ -730,10 +733,25 @@ class EncodingPrefix:
         has_any_compact = bool(frames) and len(self._lh_noncompact) < len(frames)
         cur_frame_tokens = (int(positions.shape[-1]) if positions is not None else frame_tokens)
         for layer, (sink_k, sink_v) in enumerate(cache.sink):
-            use_segments = (has_any_compact and sink_k.is_cuda
-                            and sink_k.dtype in (torch.float16, torch.bfloat16)
-                            and layer < len(self._lh_maps))
-            if use_segments and any(f.layers[layer].high_offsets is not None for f in frames):
+            want_batched_surprise = (
+                capture_prefix_surprise
+                and sink_k.is_cuda
+                and sink_k.dtype in (torch.float16, torch.bfloat16)
+                and sink_k.shape[-1] in (16, 32, 64, 128)
+                and cur_frame_tokens is not None and cur_frame_tokens > 0
+            )
+            use_segments = (
+                sink_k.is_cuda
+                and sink_k.dtype in (torch.float16, torch.bfloat16)
+                and (
+                    (has_any_compact and layer < len(self._lh_maps)
+                     and any(f.layers[layer].high_offsets is not None for f in frames))
+                    or want_batched_surprise
+                )
+            )
+            if use_segments:
+                if want_batched_surprise:
+                    self._lh_ensure_shape(layer, sink_k.shape[0])
                 if cur_frame_tokens is not None and cur_frame_tokens > 0:
                     past = self._get_layer_segments_cache(
                         layer, sink_k, sink_heads_all[layer], sink_meta_all[layer], cur_frame_tokens)
@@ -775,6 +793,7 @@ class EncodingPrefix:
                     capture_query_stats=capture_query_stats,
                     capture_prefix_surprise=capture_prefix_surprise,
                     positions=positions,
+                    sink_tokens=sink_len,
                 ))
             else:
                 contexts.append(EncodeLayer(
@@ -784,5 +803,6 @@ class EncodingPrefix:
                     capture_prefix_surprise=capture_prefix_surprise,
                     next_position=base_next_pos,
                     store_position=store_pos,
+                    sink_tokens=sink_len,
                 ))
         return contexts

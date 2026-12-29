@@ -62,6 +62,9 @@ class StreamingConfig:
             raise ValueError('Unsupported SuPr-KV model_family')
         if self.compression_granularity not in ('layer', 'head'):
             raise ValueError('Invalid compression_granularity')
+        if self.rate_policy == 'info_bottleneck' and (
+                self.compression_granularity != 'head' or self.offload_enabled):
+            raise ValueError('rate_policy=info_bottleneck requires compression_granularity=head and offload_enabled=False')
         if self.scoring_strategy not in ('summary', 'frame_mean_query', 'frame_info_nucleus'):
             raise ValueError('Invalid scoring_strategy')
         if self.scoring_scope not in ('segment', 'frame'):

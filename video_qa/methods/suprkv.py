@@ -119,6 +119,15 @@ class SuPrKVMethod(Method):
         novelty_power = getattr(args, 'novelty_power', None)
         if novelty_power is not None and (not math.isfinite(novelty_power) or novelty_power < 0):
             raise ValueError('novelty_power must be a finite number >= 0')
+        scoring_strategy = getattr(args, 'scoring_strategy', None) or 'summary'
+        scoring_scope = getattr(args, 'scoring_scope', None) or 'segment'
+        if scoring_scope == 'frame' and scoring_strategy not in ('frame_mean_query', 'frame_info_nucleus'):
+            raise ValueError('scoring_scope=frame requires frame_mean_query or frame_info_nucleus')
+        rate_policy = getattr(args, 'rate_policy', None) or 'legacy'
+        granularity = getattr(args, 'compression_granularity', None) or 'layer'
+        offload = bool(getattr(args, 'offload_enabled', False))
+        if rate_policy == 'info_bottleneck' and (granularity != 'head' or offload):
+            raise ValueError('rate_policy=info_bottleneck requires compression_granularity=head and offload_enabled=False')
 
     def result_dir(self, args, dataset):
         budget = getattr(args, 'budget_tokens', None)
@@ -138,21 +147,25 @@ class SuPrKVMethod(Method):
         group_size = getattr(args, 'group_size', None)
         if group_size is not None and group_size != 128:
             directory += f'/group_{group_size}'
+        is_ib = getattr(args, 'rate_policy', None) == 'info_bottleneck'
+        is_frame_scope = getattr(args, 'scoring_scope', None) == 'frame'
         ema_alpha = getattr(args, 'ema_alpha', None)
-        if ema_alpha is not None and not math.isclose(ema_alpha, 0.2, rel_tol=0.0, abs_tol=1e-9):
+        if (ema_alpha is not None and not (is_ib and is_frame_scope)
+                and not math.isclose(ema_alpha, 0.2, rel_tol=0.0, abs_tol=1e-9)):
             directory += f'/ema_{ema_alpha:g}'
         qa_decay = getattr(args, 'qa_decay', None)
         if qa_decay is not None and not math.isclose(qa_decay, 0.9, rel_tol=0.0, abs_tol=1e-9):
             directory += f'/qa_decay_{qa_decay:g}'
-        distortion_exponent = getattr(args, 'distortion_exponent', None)
-        if distortion_exponent is not None and not math.isclose(distortion_exponent, 1.25, rel_tol=0.0, abs_tol=1e-9):
-            directory += f'/distortion_exponent_{distortion_exponent:g}'
-        novelty_clamp = getattr(args, 'novelty_clamp', None)
-        if novelty_clamp is not None and not math.isclose(novelty_clamp, 4.0, rel_tol=0.0, abs_tol=1e-9):
-            directory += f'/novelty_clamp_{novelty_clamp:g}'
-        novelty_power = getattr(args, 'novelty_power', None)
-        if novelty_power is not None and not math.isclose(novelty_power, 1.0, rel_tol=0.0, abs_tol=1e-9):
-            directory += f'/novelty_power_{novelty_power:g}'
+        if not is_ib:
+            distortion_exponent = getattr(args, 'distortion_exponent', None)
+            if distortion_exponent is not None and not math.isclose(distortion_exponent, 1.25, rel_tol=0.0, abs_tol=1e-9):
+                directory += f'/distortion_exponent_{distortion_exponent:g}'
+            novelty_clamp = getattr(args, 'novelty_clamp', None)
+            if novelty_clamp is not None and not math.isclose(novelty_clamp, 4.0, rel_tol=0.0, abs_tol=1e-9):
+                directory += f'/novelty_clamp_{novelty_clamp:g}'
+            novelty_power = getattr(args, 'novelty_power', None)
+            if novelty_power is not None and not math.isclose(novelty_power, 1.0, rel_tol=0.0, abs_tol=1e-9):
+                directory += f'/novelty_power_{novelty_power:g}'
         if getattr(args, 'packed_attention', False):
             directory += '/packed_attention'
         if getattr(args, 'rate_policy', None) == 'info_bottleneck':

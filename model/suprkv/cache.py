@@ -220,7 +220,7 @@ class _HeadRateTable:
     __slots__ = (
         'num_layers', 'kv_heads', 'max_heads', 'device', 'group_size',
         'ema_alpha', 'distortion_exponent', 'novelty_clamp', 'novelty_power',
-        'rate_policy', 'ib_ref_bytes', 'hull_skips', 'val_mu_ema', 'val_mu_count',
+        'rate_policy', 'ib_ref_bytes', 'hull_skips', 'o_proj_norms', 'val_mu_ema', 'val_mu_count',
         'val_layer_amp_ema', 'val_layer_amp_count',
         '_uniform_heads', 'last_rep_fid', 'last_full_rep',
         'cap', 'fid_to_row', 'row_to_fid', 'free_rows',
@@ -233,7 +233,8 @@ class _HeadRateTable:
 
     def __init__(self, num_layers, kv_heads, device, group_size, ema_alpha=0.2,
                  distortion_exponent=_DISTORTION_EXPONENT, novelty_clamp=_NOVELTY_CLAMP,
-                 novelty_power=_NOVELTY_POWER, rate_policy='legacy', ib_ref_bytes=50176.0):
+                 novelty_power=_NOVELTY_POWER, rate_policy='legacy', ib_ref_bytes=50176.0,
+                 o_proj_norms=None):
         self.num_layers = num_layers
         self.kv_heads = tuple(kv_heads)
         self.max_heads = max(self.kv_heads, default=1)
@@ -249,6 +250,10 @@ class _HeadRateTable:
         self.rate_policy = rate_policy
         self.ib_ref_bytes = float(max(ib_ref_bytes, 256.0))
         self.hull_skips = 0
+        self.o_proj_norms: torch.Tensor | None = (
+            None if o_proj_norms is None
+            else o_proj_norms.detach().to(device=self.device, dtype=torch.float32).contiguous()
+        )
         self.val_mu_ema: torch.Tensor | None = None
         self.val_mu_count: torch.Tensor | None = None
         self.val_layer_amp_ema: torch.Tensor | None = None
@@ -882,8 +887,12 @@ class _HeadRateTable:
                 (v_mean_t - prev_mu).square().mean(dim=-1),
                 torch.zeros_like(v_var_t),
             )
-            # First-order RMS Value innovation amplitude [V]^1, matching L1-MMSE kernel r / (1 + r).
+            # First-order RMS Value innovation amplitude, projected into residual-stream
+            # output space via per-KV-head o_proj RMS norm when available so arbitrary
+            # pre-o_proj per-head scales (v_h -> alpha_h v_h, W_O^(h) -> alpha_h^-1 W_O^(h)) cancel.
             raw_amp = torch.sqrt((v_var_t + cross_innov).clamp(min=0.0))
+            if self.o_proj_norms is not None:
+                raw_amp = raw_amp * self.o_proj_norms[ls_t, hs_t]
             new_cnt = cnt + 1.0
             self.val_mu_ema[ls_t, hs_t] = prev_mu + (v_mean_t - prev_mu) / new_cnt.unsqueeze(-1)
             self.val_mu_count[ls_t, hs_t] = new_cnt
@@ -1067,7 +1076,7 @@ class _HeadRateTable:
             p_surp = self.prefix_surprise.index_select(0, row_t)
             v_eng = self.val_energy.index_select(0, row_t)
             slot_bytes = self.slot_bytes.index_select(0, row_t)
-            qa_posterior = 1.0 + qa_prob.clamp(min=0.0)
+            qa_posterior = 1.0 + qa_prob.clamp(min=0.0) + hits.clamp(min=0.0)
             surp_norm = (p_surp / _LN2).clamp(min=1e-6)
             importance = (surp_norm * v_eng.clamp(min=1e-6) * qa_posterior * recency).clamp(min=1e-12)
             cost, target_bits, hull_saved = self._compute_ib_hull_step(bits, r8, importance, slot_bytes)
@@ -1109,52 +1118,20 @@ class _HeadRateTable:
             cost=cost,
         )
 
-    def refresh_event_r8(self, state, deleted_fids, refined_slots):
-        """Refresh r8 and cost in event_state after 16->8 quantization refines r8 or whole frames delete."""
-        if state is None:
+    def mark_event_deleted(self, state, deleted_fids):
+        """Zero out event_state entries for whole frames evicted during a budget step."""
+        if state is None or not deleted_fids:
             return
         fid_to_m = state['fid_to_m']
-        dev = self.device
-        if deleted_fids:
-            del_ms = [fid_to_m[fid] for fid in deleted_fids if fid in fid_to_m]
-            if del_ms:
-                dm = torch.tensor(del_ms, dtype=torch.long, device=dev)
-                state['bits'][dm] = 0
-                state['saved_b'][dm] = 0
-                state['eoe'][dm] = 0.0
-                state['cost'][dm] = 0.0
-                if 'target_bits' in state:
-                    state['target_bits'][dm] = 0
-        if not refined_slots:
-            return
-        ms, ls, hs, rows = [], [], [], []
-        for fid, row, l_idx, h_idx in refined_slots:
-            m = fid_to_m.get(fid)
-            if m is None or fid in deleted_fids:
-                continue
-            ms.append(m)
-            ls.append(l_idx)
-            hs.append(h_idx)
-            rows.append(row)
-        if not ms:
-            return
-        idx_m = torch.tensor(ms, dtype=torch.long, device=dev)
-        idx_l = torch.tensor(ls, dtype=torch.long, device=dev)
-        idx_h = torch.tensor(hs, dtype=torch.long, device=dev)
-        idx_r = torch.tensor(rows, dtype=torch.long, device=dev)
-        r8_sub = self.r8[idx_r, idx_l, idx_h]
-        state['r8'][idx_m, idx_l, idx_h] = r8_sub
-        b_sub = state['bits'][idx_m, idx_l, idx_h]
-        imp_sub = state['importance'][idx_m, idx_l, idx_h]
-        if self.rate_policy == 'info_bottleneck' and 'target_bits' in state:
-            sb_sub = self.slot_bytes[idx_r, idx_l, idx_h]
-            ncost, ntarg, nhull_sv = self._compute_ib_hull_step(b_sub, r8_sub, imp_sub, sb_sub)
-            state['cost'][idx_m, idx_l, idx_h] = ncost
-            state['target_bits'][idx_m, idx_l, idx_h] = ntarg
-            state['saved_b'][idx_m, idx_l, idx_h] = nhull_sv
-        else:
-            eoe_sub = state['eoe'][idx_m, idx_l, idx_h]
-            state['cost'][idx_m, idx_l, idx_h] = self._compute_cost(b_sub, r8_sub, eoe_sub, imp_sub)
+        del_ms = [fid_to_m[fid] for fid in deleted_fids if fid in fid_to_m]
+        if del_ms:
+            dm = torch.tensor(del_ms, dtype=torch.long, device=self.device)
+            state['bits'][dm] = 0
+            state['saved_b'][dm] = 0
+            state['eoe'][dm] = 0.0
+            state['cost'][dm] = 0.0
+            if 'target_bits' in state:
+                state['target_bits'][dm] = 0
 
     def plan_batch(self, event_state, deficit):
         """Exact single-sync multi-step lowering/eviction planner using top-W GPU prefilter + min-heap.
@@ -2710,7 +2687,7 @@ class StreamingKVCache:
                  dtype=torch.float16, compression_granularity='layer', scoring_scope='segment',
                  offload_enabled=False, position_bias=None, ema_alpha=0.2, qa_decay=_QA_DECAY,
                  distortion_exponent=_DISTORTION_EXPONENT, novelty_clamp=_NOVELTY_CLAMP,
-                 novelty_power=_NOVELTY_POWER, rate_policy='legacy'):
+                 novelty_power=_NOVELTY_POWER, rate_policy='legacy', o_proj_norms=None):
         self.profiler = profiler
         if rate_policy not in _ALL_RATE_POLICIES:
             raise ValueError('Invalid rate_policy')
@@ -2749,6 +2726,9 @@ class StreamingKVCache:
         if scoring_scope not in ('segment', 'frame'):
             raise ValueError('Invalid scoring_scope')
         self.scoring_scope = scoring_scope
+        if self.rate_policy == 'info_bottleneck' and (
+                self.compression_granularity != 'head' or self.offload_enabled):
+            raise ValueError('rate_policy=info_bottleneck requires compression_granularity=head and offload_enabled=False')
         if budget_tokens <= 0 or recent_frames < 1 or (frame_tokens is not None and frame_tokens < 1):
             raise ValueError('Budget, recent_frames and frame_tokens must be positive')
         if group_size < 1 or group_size % 8:
@@ -2773,6 +2753,7 @@ class StreamingKVCache:
         self.device = self.sink[0][0].device
         if any(k.device != self.device or v.device != self.device for k, v in self.sink):
             raise ValueError('All cache layers must use one device')
+        self._o_proj_norms = self._normalize_o_proj_norms(o_proj_norms)
         self.budget = budget_tokens * fp16_kv_bytes_per_token(self.sink)
         self.frame_tokens, self.recent_frames, self.group_size = frame_tokens, recent_frames, group_size
         self._frames = TrackedDict(changed=self._frame_changed)
@@ -2862,6 +2843,30 @@ class StreamingKVCache:
         if self.offload_enabled:
             self._cache_ledger.mapping_changed(mapping, key)
 
+    def _normalize_o_proj_norms(self, o_proj_norms):
+        if o_proj_norms is None:
+            return None
+        num_layers = len(self.sink)
+        kv_heads = tuple(k.shape[0] for k, _ in self.sink)
+        max_heads = max(kv_heads, default=1)
+        out = torch.ones((num_layers, max_heads), dtype=torch.float32, device=self.device)
+        if isinstance(o_proj_norms, torch.Tensor):
+            if o_proj_norms.ndim != 2 or o_proj_norms.shape[0] != num_layers or o_proj_norms.shape[1] < max_heads:
+                raise ValueError('o_proj_norms tensor must have shape [num_layers, >= max_kv_heads]')
+            src = o_proj_norms.detach().to(device=self.device, dtype=torch.float32)
+            for l_idx, h_cnt in enumerate(kv_heads):
+                row = src[l_idx, :h_cnt]
+                out[l_idx, :h_cnt] = torch.where(torch.isfinite(row) & (row >= 0.0), row, torch.ones_like(row))
+            return out
+        if len(o_proj_norms) != num_layers:
+            raise ValueError('o_proj_norms length must match num_layers')
+        for l_idx, (row, h_cnt) in enumerate(zip(o_proj_norms, kv_heads)):
+            row_t = torch.as_tensor(row, dtype=torch.float32, device=self.device).reshape(-1)
+            if row_t.numel() != h_cnt:
+                raise ValueError(f'o_proj_norms[{l_idx}] must have {h_cnt} entries')
+            out[l_idx, :h_cnt] = torch.where(torch.isfinite(row_t) & (row_t >= 0.0), row_t, torch.ones_like(row_t))
+        return out
+
     def _reset_accounting(self):
         self._recent_key = None
         recent = set(self.recent_ids)
@@ -2894,7 +2899,14 @@ class StreamingKVCache:
             if any(layer.low_indices.numel() for layer in frame.layers)
         }
         max_sink_dim = max((k.shape[-1] for k, _ in self.sink), default=128)
-        ib_ref_bytes = float(max(2 * max(self.frame_tokens, 1) * max(max_sink_dim, 1), 256))
+        ref_tokens = (
+            self.frame_tokens if self.frame_tokens is not None
+            else max((f.token_count for f in self.frames.values() if f.token_count > 0), default=196)
+        )
+        self._ib_ref_calibrated = self.frame_tokens is not None or any(
+            f.token_count > 0 for f in self.frames.values()
+        )
+        ib_ref_bytes = float(max(2 * max(ref_tokens, 1) * max(max_sink_dim, 1), 256))
         self._head_table = (
             _HeadRateTable(
                 len(self.sink),
@@ -2907,6 +2919,7 @@ class StreamingKVCache:
                 novelty_power=self.novelty_power,
                 rate_policy=self.rate_policy,
                 ib_ref_bytes=ib_ref_bytes,
+                o_proj_norms=self._o_proj_norms,
             )
             if self.compression_granularity == 'head' and not self.offload_enabled
             else None
@@ -3320,6 +3333,10 @@ class StreamingKVCache:
                       rope_start=rope_start, token_count=token_count, grid_hw=grid_hw)
         self.frames[frame.frame_id] = frame
         if self._head_table is not None:
+            if not self._ib_ref_calibrated and token_count > 0:
+                max_sink_dim = max((k.shape[-1] for k, _ in self.sink), default=128)
+                self._head_table.ib_ref_bytes = float(max(2 * token_count * max(max_sink_dim, 1), 256))
+                self._ib_ref_calibrated = True
             if reps_fp32 is not None and self._head_table._uniform_heads:
                 self._head_table.record_novelty_from_reps(frame.frame_id, reps_fp32)
             else:
@@ -3467,6 +3484,10 @@ class StreamingKVCache:
         )
         self.frames[fid] = frame
         if self._head_table is not None:
+            if not self._ib_ref_calibrated and token_count > 0:
+                max_sink_dim = max((k.shape[-1] for k, _ in self.sink), default=128)
+                self._head_table.ib_ref_bytes = float(max(2 * token_count * max(max_sink_dim, 1), 256))
+                self._ib_ref_calibrated = True
             if self._head_table._uniform_heads:
                 self._head_table.record_novelty_from_reps(fid, reps_fp32)
             else:
@@ -3862,20 +3883,20 @@ class StreamingKVCache:
             if has_lower and has_evict:
                 ran_quantization = True
                 with measure(self.profiler, 'head_budget_update'):
-                    deleted_fids, refined_slots = self._apply_head_updates_batch(planned)
+                    deleted_fids = self._apply_head_updates_batch(planned)
             elif has_lower:
                 ran_quantization = True
                 with measure(self.profiler, 'quantization'):
-                    deleted_fids, refined_slots = self._apply_head_lowering_batch(planned)
+                    deleted_fids = self._apply_head_lowering_batch(planned)
             else:
                 if not ran_quantization:
                     ran_quantization = True
                     with measure(self.profiler, 'quantization'):
                         pass
                 with measure(self.profiler, 'frame_eviction'):
-                    deleted_fids, refined_slots = self._apply_head_eviction_batch(planned)
+                    deleted_fids = self._apply_head_eviction_batch(planned)
             with measure(self.profiler, 'budget_planning'):
-                table.refresh_event_r8(event_state, deleted_fids, refined_slots)
+                table.mark_event_deleted(event_state, deleted_fids)
 
     def _apply_head_updates_batch(self, selected):
         from .batch_quantization import update_compact_layers
@@ -3938,7 +3959,7 @@ class StreamingKVCache:
             if key[0] not in deleted_fids and key[0] in self.frames
         ]
         if not touched_keys:
-            return deleted_fids, []
+            return deleted_fids
         layer_requests = [
             (self.frames[fid].layers[l_idx], lower_by_layer.get((fid, l_idx), {}), evict_by_layer.get((fid, l_idx), ()))
             for fid, l_idx in touched_keys
@@ -4010,7 +4031,7 @@ class StreamingKVCache:
 
         if meta_updates:
             table.update_slots_meta(meta_updates)
-        return deleted_fids, []
+        return deleted_fids
 
     def _apply_head_lowering_batch(self, selected):
         return self._apply_head_updates_batch(selected)

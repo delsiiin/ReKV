@@ -27,6 +27,7 @@ class CachedLayerEncodingPlan:
     device: torch.device
     dtype: torch.dtype
     dim: int
+    sink_tokens: int = 0
 
 
 def supported(query):
@@ -36,7 +37,8 @@ def supported(query):
             and not torch.is_grad_enabled())
 
 
-def attend(query, key, value, heads, *, plan: CachedLayerEncodingPlan | None = None, surprise_out=None):
+def attend(query, key, value, heads, *, plan: CachedLayerEncodingPlan | None = None,
+           surprise_out=None, sink_tokens: int = 0):
     """Each GQA group sees its own prefix and the causal current-frame tail.
 
     Inputs are post-RoPE. No positions are changed, and no persistent encoding
@@ -52,14 +54,15 @@ def attend(query, key, value, heads, *, plan: CachedLayerEncodingPlan | None = N
     if (plan is not None and plan.frame_tokens == count and plan.dim == dim
             and plan.num_kv_heads == len(heads) and plan.device == query.device and plan.dtype == query.dtype):
         from .encoding_kernels import pack_and_attend_cached
+        eff_sink = plan.sink_tokens if sink_tokens == 0 else sink_tokens
         return pack_and_attend_cached(
             query.contiguous(), key, value,
             plan.head_desc, plan.hist_desc, plan.num_hist,
             plan.num_kv_heads, plan.total_tokens, max(plan.longest, count),
-            surprise_out=surprise_out,
+            surprise_out=surprise_out, sink_tokens=eff_sink,
         )
     if any(isinstance(head, EncodingSegments) for head in heads):
-        return _attend_segments(query, key, value, heads, surprise_out=surprise_out)
+        return _attend_segments(query, key, value, heads, surprise_out=surprise_out, sink_tokens=sink_tokens)
     descriptors, offset, longest = [], 0, 0
     for head in heads:
         pk, pv = head.key, head.value
@@ -74,10 +77,11 @@ def attend(query, key, value, heads, *, plan: CachedLayerEncodingPlan | None = N
         longest = max(longest, length + count)
     from .encoding_kernels import pack_and_attend
     return pack_and_attend(query.contiguous(), key.contiguous(), value.contiguous(),
-                           descriptors, offset, longest, surprise_out=surprise_out)
+                           descriptors, offset, longest,
+                           surprise_out=surprise_out, sink_tokens=sink_tokens)
 
 
-def _attend_segments(query, key, value, heads, *, surprise_out=None):
+def _attend_segments(query, key, value, heads, *, surprise_out=None, sink_tokens: int = 0):
     descriptors, copies, offset, longest = [], [], 0, 0
     count = query.shape[-2]
     for h, head in enumerate(heads):
@@ -100,4 +104,4 @@ def _attend_segments(query, key, value, heads, *, surprise_out=None):
         offset += count
     from .encoding_kernels import pack_and_attend
     return pack_and_attend(query.contiguous(), key, value, descriptors, offset, max(longest, count), copies,
-                           surprise_out=surprise_out)
+                           surprise_out=surprise_out, sink_tokens=sink_tokens)
