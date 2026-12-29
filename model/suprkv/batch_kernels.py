@@ -537,8 +537,8 @@ def compute_r8_ib_unpacked_many(descriptors, q_norm_sq_flat, out_r8_flat, dim, d
 
 
 @triton.jit
-def _r8_packed_batch(DESC, OUT, FACTOR: tl.constexpr, LEVELS: tl.constexpr,
-                     DEFAULT_R8: tl.constexpr, BLOCK: tl.constexpr):
+def _r8_packed_batch(DESC, Q_NORM_SQ, OUT, FACTOR: tl.constexpr, LEVELS: tl.constexpr,
+                     DEFAULT_R8: tl.constexpr, BLOCK: tl.constexpr, USE_FISHER: tl.constexpr):
     slot = tl.program_id(0)
     row = DESC + slot * 10
     ks_p = tl.load(row).to(tl.pointer_type(tl.float32))
@@ -626,7 +626,8 @@ def _r8_packed_batch(DESC, OUT, FACTOR: tl.constexpr, LEVELS: tl.constexpr,
     ks_sq = ks_sum / denom
     vs_sq = vs_sum / denom
     lev_sq_12 = (LEVELS * LEVELS) / 12.0
-    sigma_k = tl.sqrt(tl.maximum(km_var_sum / denom + lev_sq_12 * ks_sq, 0.0))
+    sigma_k_sq = tl.maximum(km_var_sum / denom + lev_sq_12 * ks_sq, 0.0)
+    sigma_k = tl.sqrt(sigma_k_sq)
     sigma_v = tl.sqrt(tl.maximum(vm_var_sum / denom + lev_sq_12 * vs_sq, 0.0))
     d8_k = tl.sqrt(ks_sq) / FACTOR
     d8_v = tl.sqrt(vs_sq) / FACTOR
@@ -635,25 +636,37 @@ def _r8_packed_batch(DESC, OUT, FACTOR: tl.constexpr, LEVELS: tl.constexpr,
     v_deg = (sigma_v < 1e-6) & (d8_v <= 1e-7)
     r8_k = tl.where(k_deg, 0.0, d8_k / (sqrt12 * tl.maximum(sigma_k, 1e-12)))
     r8_v = tl.where(v_deg, 0.0, d8_v / (sqrt12 * tl.maximum(sigma_v, 1e-12)))
+    if USE_FISHER:
+        q_nsq = tl.load(Q_NORM_SQ + out_idx)
+        q_nsq_eff = tl.where((q_nsq > 0.0) & (q_nsq == q_nsq) & (tl.abs(q_nsq) != float('inf')), q_nsq, dim_f)
+        chi_sq = tl.maximum(q_nsq_eff * sigma_k_sq / dim_f, 0.0)
+        w_k = chi_sq / (1.0 + chi_sq)
+        w_v = 1.0 - w_k
+    else:
+        w_k = 0.5
+        w_v = 0.5
     r8 = tl.where(
         k_deg & v_deg, DEFAULT_R8,
-        tl.where(k_deg, r8_v, tl.where(v_deg, r8_k, tl.sqrt(0.5 * (r8_k * r8_k + r8_v * r8_v)))),
+        tl.where(k_deg, r8_v, tl.where(v_deg, r8_k, tl.sqrt(w_k * r8_k * r8_k + w_v * r8_v * r8_v))),
     )
     is_fin = (r8 == r8) & (tl.abs(r8) != float('inf'))
     r8 = tl.where(is_fin, tl.minimum(tl.maximum(r8, 1e-6), 10.0), DEFAULT_R8)
     tl.store(OUT + out_idx, r8)
 
 
-def compute_r8_packed_many(descriptors, out_flat, bits, default_r8):
+def compute_r8_packed_many(descriptors, out_flat, bits, default_r8, *, q_norm_sq_flat=None):
     if not descriptors:
         return
     device = out_flat.device
     factor = {8: 1.0, 4: 17.0, 2: 85.0}.get(bits, 1.0 / 257.0)
     levels = float((1 << bits) - 1)
     desc = torch.tensor(descriptors, dtype=torch.int64, device=device)
+    use_fisher = q_norm_sq_flat is not None
+    q_ptr = q_norm_sq_flat if use_fisher else out_flat
     with torch.cuda.device(device):
         _r8_packed_batch[(len(descriptors),)](
-            desc, out_flat, float(factor), levels, float(default_r8), 256, enable_fp_fusion=False,
+            desc, q_ptr, out_flat, float(factor), levels, float(default_r8), 256,
+            use_fisher, enable_fp_fusion=False,
         )
 
 

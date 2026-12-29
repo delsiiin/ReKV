@@ -19,16 +19,6 @@ def add_suprkv_arguments(parser):
                         default=None, help='KV token scoring Query/Information source (default: summary).')
     parser.add_argument('--rate_policy', '--rate-policy', choices=('legacy', 'info_bottleneck'),
                         default=None, help='Slot bit-lowering & eviction rate-distortion policy (default: legacy).')
-    parser.add_argument('--ib_beta_scale', '--ib-beta-scale', type=float, default=None,
-                        help='Task-SNR scale factor for Gaussian Information-Bottleneck rate policy (default: 1.0).')
-    parser.add_argument('--info_nucleus_mass', '--info-nucleus-mass', type=float, default=None,
-                        help='Target functional value-information mass in (0, 1] for frame_info_nucleus (default: 0.80).')
-    parser.add_argument('--info_dispersion_tau', '--info-dispersion-tau', type=float, default=None,
-                        help='Relative value dispersion gate constant >= 0 for frame_info_nucleus (default: 0.25).')
-    parser.add_argument('--info_min_keep_ratio', '--info-min-keep-ratio', type=float, default=None,
-                        help='Minimum token retention ratio per head for frame_info_nucleus (default: 0.08).')
-    parser.add_argument('--info_max_keep_ratio', '--info-max-keep-ratio', type=float, default=None,
-                        help='Maximum token retention ratio per head for frame_info_nucleus (default: 0.75).')
     parser.add_argument('--frame_score_batch_size', '--frame-score-batch-size', type=int, default=None,
                         help='Frames per scoring/compression batch with --scoring-scope frame (default: 1).')
     parser.add_argument('--scoring_scope', '--scoring-scope', choices=('segment', 'frame'), default=None,
@@ -83,11 +73,6 @@ def config_overrides(args):
                   novelty_clamp=getattr(args, 'novelty_clamp', None),
                   novelty_power=getattr(args, 'novelty_power', None),
                   rate_policy=getattr(args, 'rate_policy', None),
-                  ib_beta_scale=getattr(args, 'ib_beta_scale', None),
-                  info_nucleus_mass=getattr(args, 'info_nucleus_mass', None),
-                  info_dispersion_tau=getattr(args, 'info_dispersion_tau', None),
-                  info_min_keep_ratio=getattr(args, 'info_min_keep_ratio', None),
-                  info_max_keep_ratio=getattr(args, 'info_max_keep_ratio', None),
                   min_segment_frames=args.min_segment_frames,
                   max_segment_frames=args.max_segment_frames,
                   summary_max_new_tokens=args.summary_max_new_tokens,
@@ -110,8 +95,7 @@ class SuPrKVMethod(Method):
     defaults = dict(retrieve_size=64)
     options = ('retrieve_size', 'model_path', 'summarizer_model_path', 'scoring_strategy', 'compression_granularity', 'device', 'budget_tokens', 'qa_budget_tokens', 'recent_frames',
                'group_size', 'ema_alpha', 'qa_decay', 'distortion_exponent', 'novelty_clamp', 'novelty_power',
-               'rate_policy', 'ib_beta_scale', 'info_nucleus_mass', 'info_dispersion_tau',
-               'info_min_keep_ratio', 'info_max_keep_ratio',
+               'rate_policy',
                'min_segment_frames', 'max_segment_frames', 'frame_score_batch_size', 'scoring_scope',
                'summary_max_new_tokens', 'max_new_tokens', 'packed_attention', 'offload_enabled')
 
@@ -135,22 +119,6 @@ class SuPrKVMethod(Method):
         novelty_power = getattr(args, 'novelty_power', None)
         if novelty_power is not None and (not math.isfinite(novelty_power) or novelty_power < 0):
             raise ValueError('novelty_power must be a finite number >= 0')
-        ib_beta_scale = getattr(args, 'ib_beta_scale', None)
-        if ib_beta_scale is not None and (not math.isfinite(ib_beta_scale) or ib_beta_scale <= 0):
-            raise ValueError('ib_beta_scale must be a positive finite number')
-        info_nucleus_mass = getattr(args, 'info_nucleus_mass', None)
-        if info_nucleus_mass is not None and (not math.isfinite(info_nucleus_mass) or not (0 < info_nucleus_mass <= 1)):
-            raise ValueError('info_nucleus_mass must be in (0, 1]')
-        info_dispersion_tau = getattr(args, 'info_dispersion_tau', None)
-        if info_dispersion_tau is not None and (not math.isfinite(info_dispersion_tau) or info_dispersion_tau < 0):
-            raise ValueError('info_dispersion_tau must be a finite number >= 0')
-        min_kr = getattr(args, 'info_min_keep_ratio', None)
-        max_kr = getattr(args, 'info_max_keep_ratio', None)
-        eff_min_kr = 0.08 if min_kr is None else min_kr
-        eff_max_kr = 0.75 if max_kr is None else max_kr
-        if (not math.isfinite(eff_min_kr) or not math.isfinite(eff_max_kr)
-                or not (0.0 < eff_min_kr <= eff_max_kr <= 1.0)):
-            raise ValueError('info_min_keep_ratio and info_max_keep_ratio must satisfy 0 < min <= max <= 1')
 
     def result_dir(self, args, dataset):
         budget = getattr(args, 'budget_tokens', None)
@@ -189,9 +157,6 @@ class SuPrKVMethod(Method):
             directory += '/packed_attention'
         if getattr(args, 'rate_policy', None) == 'info_bottleneck':
             directory += '/rate_info_bottleneck'
-            ib_beta_scale = getattr(args, 'ib_beta_scale', None)
-            if ib_beta_scale is not None and not math.isclose(ib_beta_scale, 1.0, rel_tol=0.0, abs_tol=1e-9):
-                directory += f'/ib_beta_{ib_beta_scale:g}'
         if getattr(args, 'scoring_strategy', None) == 'frame_mean_query':
             directory += '/scoring_frame_mean_query'
             if getattr(args, 'scoring_scope', None) == 'frame':
@@ -200,18 +165,6 @@ class SuPrKVMethod(Method):
             return directory
         if getattr(args, 'scoring_strategy', None) == 'frame_info_nucleus':
             directory += '/scoring_frame_info_nucleus'
-            nm = getattr(args, 'info_nucleus_mass', None)
-            if nm is not None and not math.isclose(nm, 0.78, rel_tol=0.0, abs_tol=1e-9):
-                directory += f'/nucleus_{nm:g}'
-            dtau = getattr(args, 'info_dispersion_tau', None)
-            if dtau is not None and not math.isclose(dtau, 0.05, rel_tol=0.0, abs_tol=1e-9):
-                directory += f'/dtau_{dtau:g}'
-            min_kr = getattr(args, 'info_min_keep_ratio', None)
-            if min_kr is not None and not math.isclose(min_kr, 0.08, rel_tol=0.0, abs_tol=1e-9):
-                directory += f'/minkeep_{min_kr:g}'
-            max_kr = getattr(args, 'info_max_keep_ratio', None)
-            if max_kr is not None and not math.isclose(max_kr, 0.75, rel_tol=0.0, abs_tol=1e-9):
-                directory += f'/maxkeep_{max_kr:g}'
             if getattr(args, 'scoring_scope', None) == 'frame':
                 batch_size = getattr(args, 'frame_score_batch_size', None)
                 directory += f'/per_frame/batch_{1 if batch_size is None else batch_size}'

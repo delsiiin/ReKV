@@ -49,30 +49,43 @@ class InfoRateDistortionTests(unittest.TestCase):
         self.assertTrue(all(idx < bg_n for idx in legacy_kept_h0))
         self.assertEqual(len(legacy_kept_h0.intersection(range(bg_n, tokens))), 0)
 
-        # Stage 1 frame_info_nucleus: retains 100% of rare high-surprisal foreground tokens.
+        # Stage 1 zero-parameter frame_info_nucleus: retains 100% of rare foreground AND drops 100% redundant background.
         q_stats = frame_query_stats(q).unsqueeze(0)
-        psi, y_norms = frame_info_nucleus_scores(q_stats, [k], [v], headwise=True, frame_local=True)
-        info_part = entry.classify_info_scores(psi[0], y_norms[0])
+        psi = frame_info_nucleus_scores(q_stats, [k], [v], headwise=True, frame_local=True)
+        info_part = entry.classify_info_scores(psi[0])
         info_kept_h0 = set(info_part.high_indices[:info_part.high_offsets[1]].tolist())
-        self.assertTrue(set(range(bg_n, tokens)).issubset(info_kept_h0))
+        self.assertEqual(info_kept_h0, set(range(bg_n, tokens)))
 
-        # Verify Theorem 1 deterministic output-distortion bound on random dense Q/K/V.
+        # Verify Scheffe variational optimality + Value shift/scale invariance + Theorem 1 deterministic error bound.
         qr = torch.randn((q_heads, tokens, dim), dtype=torch.float32)
         kr = torch.randn((kv_heads, tokens, dim), dtype=torch.float32)
         vr = torch.randn((kv_heads, tokens, dim), dtype=torch.float32)
         qs_r = frame_query_stats(qr).unsqueeze(0)
-        psi_r, yn_r = frame_info_nucleus_scores(qs_r, [kr], [vr], headwise=True, frame_local=True)
-        mask_r = compute_info_nucleus_mask(psi_r[0], yn_r[0])
+        psi_r = frame_info_nucleus_scores(qs_r, [kr], [vr], headwise=True, frame_local=True)
+        mask_r = compute_info_nucleus_mask(psi_r[0])
+
+        # Value shift + scale invariance (e.g. Qwen2 v_proj.bias).
+        v_bias = torch.linspace(-50.0, 50.0, dim, dtype=torch.float32).view(1, 1, dim)
+        psi_shift = frame_info_nucleus_scores(qs_r, [kr], [3.7 * vr + v_bias], headwise=True, frame_local=True)
+        mask_shift = compute_info_nucleus_mask(psi_shift[0])
+        self.assertTrue(torch.equal(mask_r, mask_shift))
+
+        # Scheffe theorem: mask_r uniquely maximizes p(S) - |S|/N = D_TV(p, u).
+        p0 = psi_r[0, 0] / psi_r[0, 0].sum()
+        keep0 = mask_r[0]
+        net_gain = p0[keep0].sum().item() - keep0.float().mean().item()
+        tv_dist = 0.5 * (p0 - (1.0 / tokens)).abs().sum().item()
+        self.assertAlmostEqual(net_gain, tv_dist, places=5)
 
         qm_h0 = qs_r[0, 0, :2].mean(0)
         qv_h0 = qs_r[0, 1, :2].mean(0)
         dk0 = kr[0] - kr[0].mean(0, keepdim=True)
-        raw_l0 = (dk0 @ qm_h0) / math.sqrt(dim) + ((dk0 * dk0) @ qv_h0 * (0.5 / dim)).clamp(max=4.0)
-        l_std0 = ((raw_l0 - raw_l0.mean()).square().mean()).clamp(min=0.0).sqrt().clamp(min=1.0)
-        logits0 = raw_l0 / l_std0
+        m0 = (dk0 @ qm_h0) / math.sqrt(dim)
+        s_sq0 = ((dk0 * dk0) @ qv_h0 / float(dim)).clamp(min=0.0)
+        temp_sq0 = 1.0 + (m0.square() + s_sq0).mean()
+        logits0 = m0 * torch.rsqrt(temp_sq0) + 0.5 * torch.log1p(s_sq0 / temp_sq0)
         pi0 = torch.softmax(logits0, dim=-1)
         y_full = (pi0.unsqueeze(-1) * vr[0]).sum(0)
-        keep0 = mask_r[0]
         pi_keep_sum = pi0[keep0].sum().item()
         y_hat = (pi0[keep0].unsqueeze(-1) * vr[0][keep0]).sum(0) / pi_keep_sum
         actual_err = (y_full - y_hat).norm().item()
@@ -81,20 +94,18 @@ class InfoRateDistortionTests(unittest.TestCase):
         bound = dropped_psi / max(1.0 - dropped_pi, 1e-12)
         self.assertLessEqual(actual_err, bound + 1e-5)
 
-    def test_blank_frame_dispersion_gate_shrinks_retention(self):
-        """Verify blank/constant value frames shrink retention down to k_min instead of keeping ~50%."""
+    def test_blank_frame_shrinks_to_single_representative_token(self):
+        """Verify blank/constant value frames shrink to 1 canonical token with zero hyperparameters."""
         kv_heads, q_heads, tokens, dim = 2, 4, 196, 32
         q = torch.randn((q_heads, tokens, dim), dtype=torch.float32)
         k = torch.randn((kv_heads, tokens, dim), dtype=torch.float32)
         v = torch.ones((kv_heads, tokens, dim), dtype=torch.float32) * 2.5
         entry = LayerFrame.full(k, v, dtype=torch.float32)
         qs = frame_query_stats(q).unsqueeze(0)
-        psi, y_norms = frame_info_nucleus_scores(qs, [k], [v], headwise=True, frame_local=True)
-        part = entry.classify_info_scores(psi[0], y_norms[0], min_keep_ratio=0.08, max_keep_ratio=0.75)
-        k_min = int(tokens * 0.08)
+        psi = frame_info_nucleus_scores(qs, [k], [v], headwise=True, frame_local=True)
+        part_auto = entry.classify_info_scores(psi[0])
         for h in range(kv_heads):
-            kept = part.high_offsets[h + 1] - part.high_offsets[h]
-            self.assertEqual(kept, k_min)
+            self.assertEqual(part_auto.high_offsets[h + 1] - part_auto.high_offsets[h], 1)
 
     @unittest.skipUnless(torch.cuda.is_available(), 'CUDA Triton kernels required')
     def test_cuda_triton_stage1_and_stage2_parity(self):
@@ -125,8 +136,8 @@ class InfoRateDistortionTests(unittest.TestCase):
         v = torch.randn((kv_heads, tokens, dim), device=device, dtype=torch.float16)
         entry = LayerFrame.full(k, v, dtype=torch.float16)
         fused_out = score_and_partition_frame_info_local([st_triton], [k], [entry], num_frames=1)[0]
-        psi_ref, yn_ref = frame_info_nucleus_scores(st_triton.unsqueeze(0), [k], [v], headwise=True, frame_local=True)
-        py_part = entry.classify_info_scores(psi_ref[0], yn_ref[0])
+        psi_ref = frame_info_nucleus_scores(st_triton.unsqueeze(0), [k], [v], headwise=True, frame_local=True)
+        py_part = entry.classify_info_scores(psi_ref[0])
         self.assertEqual(fused_out['high_offsets'], py_part.high_offsets)
         self.assertTrue(torch.equal(fused_out['high_indices'], py_part.high_indices))
         self.assertTrue(torch.equal(fused_out['high_k'], py_part.high_k))
@@ -209,7 +220,7 @@ class InfoRateDistortionTests(unittest.TestCase):
         cache = StreamingKVCache(
             sink, budget_tokens=480, frame_tokens=tokens, recent_frames=2, group_size=128,
             dtype=torch.float16, compression_granularity='head', scoring_scope='frame',
-            rate_policy='info_bottleneck', ib_beta_scale=1.5,
+            rate_policy='info_bottleneck',
         )
 
         for fid in range(22):
@@ -223,12 +234,13 @@ class InfoRateDistortionTests(unittest.TestCase):
                 # Head 0: dead sink head (tiny surprise & low V energy -> degraded/evicted first).
                 v[0].mul_(0.05)
                 k[0].mul_(0.05)
-                # Head 1: extreme spiky-token outlier across channels (r8 ~ 0.017 -> r2 > 1 -> 4->0 convex-hull skip!).
-                k[1].mul_(0.01)
-                k[1, 0, :] = 25.0
-                v[1].mul_(0.15)
-                v[1, 0, ::2] = 15.0
-                v[1, 0, 1::2] = -15.0
+                # Head 1: massive-activation channel outlier across kept tokens (r8 ~ 0.017 -> r2 > 1 -> 4->0 convex-hull skip!).
+                k[1].mul_(0.05)
+                k[1, 0, :] = 20.0
+                k[1, 1, :] = -20.0
+                v[1].mul_(0.05)
+                v[1, :, 0] = 20.0
+                v[1, :, 1] = -20.0
                 # Head 3: rich semantic visual head (high surprise, high well-conditioned Gaussian V energy).
                 v[3].mul_(3.0)
                 q = torch.randn((q_heads, tokens, dim), device=device, dtype=torch.float16) * 2.0

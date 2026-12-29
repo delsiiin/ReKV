@@ -279,7 +279,7 @@ class Qwen2_5_VLEngine(OneVisionEngine):
                 self.cache,
                 capture_scores=self.compression_enabled,
                 capture_frame_query=self.compression_enabled and (self.scoring_strategy == 'frame_mean_query' or need_ib_signals),
-                capture_query_stats=self.compression_enabled and self.scoring_strategy == 'frame_info_nucleus',
+                capture_query_stats=self.compression_enabled and (self.scoring_strategy == 'frame_info_nucleus' or need_ib_signals),
                 capture_prefix_surprise=need_ib_signals,
                 positions=positions_3d,
             )

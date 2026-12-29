@@ -174,12 +174,7 @@ class OneVisionEngine:
                                       distortion_exponent=self.config.get('distortion_exponent', 1.25),
                                       novelty_clamp=self.config.get('novelty_clamp', 4.0),
                                       novelty_power=self.config.get('novelty_power', 1.0),
-                                      rate_policy=self.rate_policy,
-                                      ib_beta_scale=self.config.get('ib_beta_scale', 1.0),
-                                      info_nucleus_mass=self.config.get('info_nucleus_mass', 0.78),
-                                      info_dispersion_tau=self.config.get('info_dispersion_tau', 0.05),
-                                      info_min_keep_ratio=self.config.get('info_min_keep_ratio', 0.08),
-                                      info_max_keep_ratio=self.config.get('info_max_keep_ratio', 0.75))
+                                      rate_policy=self.rate_policy)
         self.segmenter = (None if self.framewise_scoring else
                           OnlineSegmenter(self.config['ema_alpha'], self.config['min_segment_frames'],
                                           self.config['max_segment_frames']))
@@ -285,7 +280,7 @@ class OneVisionEngine:
             contexts = self.encoding_prefix.contexts(self.cache,
                 capture_scores=self.compression_enabled,
                 capture_frame_query=self.compression_enabled and (self.scoring_strategy == 'frame_mean_query' or need_ib_signals),
-                capture_query_stats=self.compression_enabled and self.scoring_strategy == 'frame_info_nucleus',
+                capture_query_stats=self.compression_enabled and (self.scoring_strategy == 'frame_info_nucleus' or need_ib_signals),
                 capture_prefix_surprise=need_ib_signals,
                 max_position_embeddings=getattr(self.decoder.config, 'max_position_embeddings', None),
                 position_bias=getattr(self.decoder, 'position_bias', None))

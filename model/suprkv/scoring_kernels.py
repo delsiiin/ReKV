@@ -322,10 +322,9 @@ def score_and_partition_frame_local(queries, keys, entries, *, num_frames=0):
 
 
 @triton.jit(do_not_specialize=['N'])
-def _score_info_nucleus(Q_MEAN, Q_VAR, K, V_PTRS, LOGITS, PSI_OUT, Y_NORM_OUT, ERROR,
+def _score_info_nucleus(Q_MEAN, Q_VAR, K, V_PTRS, LOGITS, PSI_OUT, ERROR,
                         N, H: tl.constexpr, G: tl.constexpr, D: tl.constexpr,
-                        VDTYPE: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr,
-                        CUMULANT_CAP: tl.constexpr):
+                        VDTYPE: tl.constexpr, BN: tl.constexpr, BD: tl.constexpr):
     h, item = tl.program_id(0), tl.program_id(1)
     d = tl.arange(0, BD)
     d_mask = d < D
@@ -359,12 +358,11 @@ def _score_info_nucleus(Q_MEAN, Q_VAR, K, V_PTRS, LOGITS, PSI_OUT, Y_NORM_OUT, E
         dk_sum += tl.sum(tl.where(mask, k - k_ref[None, :], 0.0), 0)
     k_mean = k_ref + dk_sum / nf
 
-    # Pass 2: compute 2nd-order cumulant logits and their variance for Jaynes canonical temperature max(std, 1).
+    # Pass 2: Law of Total Variance canonical temperature T = sqrt(1 + mean(m_t^2 + s_t^2)).
     inv_sqrt_d = 1.0 / tl.sqrt(float(D))
-    inv_2d = 0.5 / float(D)
+    inv_d = 1.0 / float(D)
     row_tok_base = (item * H + h) * N
-    l_sum = 0.0
-    l_sq_sum = 0.0
+    tot_var_sum = 0.0
 
     for start in range(0, N, BN):
         t = start + tl.arange(0, BN)
@@ -372,18 +370,16 @@ def _score_info_nucleus(Q_MEAN, Q_VAR, K, V_PTRS, LOGITS, PSI_OUT, Y_NORM_OUT, E
         mask = t_mask[:, None] & d_mask[None, :]
         k = tl.load(k_base + t[:, None] * D + d[None, :], mask, 0.0).to(tl.float32)
         dk = tl.where(mask, k - k_mean[None, :], 0.0)
-        lin = tl.sum(dk * q_hat[None, :], 1) * inv_sqrt_d
-        quad = tl.minimum(tl.sum(dk * dk * q_var_hat[None, :], 1) * inv_2d, CUMULANT_CAP)
-        raw_l = tl.where(t_mask, lin + quad, 0.0)
-        l_sum += tl.sum(raw_l, 0)
-        l_sq_sum += tl.sum(raw_l * raw_l, 0)
-        tl.store(LOGITS + row_tok_base + t, tl.where(t_mask, raw_l, -float('inf')), t_mask)
+        m_t = tl.sum(dk * q_hat[None, :], 1) * inv_sqrt_d
+        s_sq = tl.maximum(tl.sum(dk * dk * q_var_hat[None, :], 1) * inv_d, 0.0)
+        tot_var_sum += tl.sum(tl.where(t_mask, m_t * m_t + s_sq, 0.0), 0)
 
-    l_mean = l_sum / nf
-    l_std = tl.sqrt(tl.maximum(l_sq_sum / nf - l_mean * l_mean, 0.0))
-    inv_temp = 1.0 / tl.maximum(l_std, 1.0)
+    temp_sq = 1.0 + tot_var_sum / nf
+    inv_temp = 1.0 / tl.sqrt(temp_sq)
+    inv_temp_sq = 1.0 / temp_sq
 
-    # Pass 2b: online softmax over canonical tempered logits + expected value y_f = sum_t pi_t v_t.
+    # Pass 2b: scale-consistent tempered log-MGF + shifted online softmax expected value y_f = v_ref + sum_t pi_t (v_t - v_ref).
+    v_ref = tl.load(v_base + d, d_mask & (N > 0), 0.0).to(tl.float32)
     m_i = -float('inf')
     l_i = 0.0
     y_acc = tl.zeros((BD,), tl.float32)
@@ -391,24 +387,27 @@ def _score_info_nucleus(Q_MEAN, Q_VAR, K, V_PTRS, LOGITS, PSI_OUT, Y_NORM_OUT, E
         t = start + tl.arange(0, BN)
         t_mask = t < N
         mask = t_mask[:, None] & d_mask[None, :]
-        raw_l = tl.load(LOGITS + row_tok_base + t, t_mask, -float('inf'))
-        logit = tl.where(t_mask, raw_l * inv_temp, -float('inf'))
+        k = tl.load(k_base + t[:, None] * D + d[None, :], mask, 0.0).to(tl.float32)
+        dk = tl.where(mask, k - k_mean[None, :], 0.0)
+        m_t = tl.sum(dk * q_hat[None, :], 1) * inv_sqrt_d
+        s_sq = tl.maximum(tl.sum(dk * dk * q_var_hat[None, :], 1) * inv_d, 0.0)
+        raw_logit = m_t * inv_temp + 0.5 * tl.math.log(1.0 + s_sq * inv_temp_sq)
+        logit = tl.where(t_mask, raw_logit, -float('inf'))
         tl.store(LOGITS + row_tok_base + t, logit, t_mask)
         v = tl.load(v_base + t[:, None] * D + d[None, :], mask, 0.0).to(tl.float32)
         invalid |= tl.sum(tl.sum(((tl.abs(v) == float('inf')) | (v != v)) & mask, 0), 0) > 0
+        dv_ref = tl.where(mask, v - v_ref[None, :], 0.0)
 
         blk_max = tl.max(logit, 0)
         m_new = tl.maximum(m_i, blk_max)
         alpha = tl.where(m_i == -float('inf'), 0.0, tl.exp(m_i - m_new))
         w = tl.where(t_mask & (m_new > -float('inf')), tl.exp(logit - m_new), 0.0)
         l_i = l_i * alpha + tl.sum(w, 0)
-        y_acc = y_acc * alpha + tl.sum(w[:, None] * v, 0)
+        y_acc = y_acc * alpha + tl.sum(w[:, None] * dv_ref, 0)
         m_i = m_new
 
     denom = tl.maximum(l_i, 1e-20)
-    y_mean = y_acc / denom
-    y_norm = tl.sqrt(tl.sum(tl.where(d_mask, y_mean * y_mean, 0.0), 0))
-    tl.store(Y_NORM_OUT + item * H + h, y_norm)
+    y_mean = tl.where(d_mask, v_ref + y_acc / denom, 0.0)
 
     # Pass 3: functional value-innovation mass psi_t = pi_t * ||v_t - y_f||_2.
     for start in range(0, N, BN):
@@ -427,42 +426,21 @@ def _score_info_nucleus(Q_MEAN, Q_VAR, K, V_PTRS, LOGITS, PSI_OUT, Y_NORM_OUT, E
         tl.atomic_or(ERROR, 1)
 
 
-@triton.jit(do_not_specialize=['N', 'K_MIN', 'K_MAX'])
-def _partition_info_nucleus(PSI, Y_NORMS, RANKS, COUNTS, N, K_MIN, K_MAX,
-                            NUCLEUS_MASS, DISPERSION_TAU, H: tl.constexpr, B: tl.constexpr):
+@triton.jit(do_not_specialize=['N'])
+def _partition_info_scheffe(PSI, RANKS, COUNTS, N, H: tl.constexpr, B: tl.constexpr):
+    """Single-pass zero-parameter Scheffe variational partition `psi > mean(psi)`."""
     item, h = tl.program_id(0), tl.program_id(1)
     t = tl.arange(0, B)
     t_mask = t < N
     row = item * H + h
     psi = tl.load(PSI + row * N + t, t_mask, 0.0)
-    y_norm = tl.load(Y_NORMS + row)
-    invalid = ((y_norm != y_norm) | (tl.abs(y_norm) == float('inf'))
-               | (tl.sum(((psi != psi) | (tl.abs(psi) == float('inf')) | (psi < 0.0)) & t_mask, 0) > 0))
+    invalid = tl.sum(((psi != psi) | (tl.abs(psi) == float('inf')) | (psi < 0.0)) & t_mask, 0) > 0
 
-    z_v = tl.sum(tl.where(t_mask, psi, 0.0), 0)
-    eta_v = z_v / (z_v + DISPERSION_TAU * tl.maximum(y_norm, 0.0) + 1e-12)
-    target_mass = NUCLEUS_MASS * eta_v * z_v
+    nf = tl.maximum(N.to(tl.float32), 1.0)
+    mean_psi = tl.sum(tl.where(t_mask, psi, 0.0), 0) / nf
     max_psi = tl.max(tl.where(t_mask, psi, 0.0), 0)
-
-    lo = 0.0
-    hi = max_psi
-    for _ in range(18):
-        mid = 0.5 * (lo + hi)
-        m_mask = t_mask & (psi >= mid)
-        mass = tl.sum(tl.where(m_mask, psi, 0.0), 0)
-        cnt = tl.sum(m_mask.to(tl.int32), 0)
-        can_raise = ((mass >= target_mass) & (cnt >= K_MIN)) | (cnt > K_MAX)
-        lo = tl.where(can_raise, mid, lo)
-        hi = tl.where(can_raise, hi, mid)
-
-    raw_high = t_mask & (psi >= lo)
-    raw_cnt = tl.sum(raw_high.to(tl.int32), 0)
-    strict_high = t_mask & (psi > hi)
-    strict_cnt = tl.sum(strict_high.to(tl.int32), 0)
-    tie_mask = raw_high & (~strict_high)
-    tie_rank = tl.cumsum(tie_mask.to(tl.int32), 0)
-    capped_high = strict_high | (tie_mask & (tie_rank <= tl.maximum(K_MAX - strict_cnt, 0)))
-    high = tl.where(max_psi <= 0.0, t < K_MIN, tl.where(raw_cnt > K_MAX, capped_high, raw_high))
+    is_flat = max_psi <= mean_psi * (1.0 + 1e-6)
+    high = t_mask & tl.where(is_flat, t == 0, psi > mean_psi)
 
     prefix = tl.cumsum(high.to(tl.int32), 0)
     rank = tl.where(high, prefix - 1, -(t - prefix + 1))
@@ -470,10 +448,8 @@ def _partition_info_nucleus(PSI, Y_NORMS, RANKS, COUNTS, N, K_MIN, K_MAX,
     tl.store(COUNTS + row, tl.where(invalid, -1, tl.sum(high.to(tl.int32), 0)))
 
 
-def score_and_partition_frame_info_local(queries, keys, entries, *, num_frames=0,
-                                         nucleus_mass=0.78, dispersion_tau=0.05,
-                                         min_keep_ratio=0.08, max_keep_ratio=0.75):
-    """Fused Stage 1 Cumulant + Value-Innovation Information-Nucleus scoring and partitioning."""
+def score_and_partition_frame_info_local(queries, keys, entries, *, num_frames=0):
+    """Fused zero-parameter Stage 1 Tempered Log-MGF + Value-Innovation Scheffe partitioning."""
     count = len(keys)
     heads, tokens, dim = keys[0].shape
     device = keys[0].device
@@ -498,30 +474,26 @@ def score_and_partition_frame_info_local(queries, keys, entries, *, num_frames=0
     )
     logits_buf = torch.empty((count, heads, tokens), device=device, dtype=torch.float32)
     psi_scores = torch.empty((count, heads, tokens), device=device, dtype=torch.float32)
-    y_norms = torch.empty((count, heads), device=device, dtype=torch.float32)
     ranks = torch.empty((count, heads, tokens), device=device, dtype=torch.int32)
     status = torch.zeros(count * heads + 1, device=device, dtype=torch.int32)
     counts = status[:count * heads].view(count, heads)
     error = status[count * heads:]
 
-    k_min = max(1, min(tokens, int(tokens * float(min_keep_ratio))))
-    k_max = max(k_min, min(tokens, int(tokens * float(max_keep_ratio))))
     v_scalar = {torch.float16: tl.float16, torch.bfloat16: tl.bfloat16, torch.float32: tl.float32}[dtype]
     context = torch.cuda.device(device) if k_batch.is_cuda else nullcontext()
     with context:
         _score_info_nucleus[(heads, count)](
-            q_mean, q_var, k_batch, v_ptrs, logits_buf, psi_scores, y_norms, error,
+            q_mean, q_var, k_batch, v_ptrs, logits_buf, psi_scores, error,
             tokens, heads, q_mean.shape[1] // heads, dim, v_scalar,
             min(64, max(16, triton.next_power_of_2(min(tokens, 64)))),
-            max(16, triton.next_power_of_2(dim)), 4.0,
+            max(16, triton.next_power_of_2(dim)),
             enable_fp_fusion=False, num_warps=4, num_stages=1,
         )
-        _partition_info_nucleus[(count, heads)](
-            psi_scores, y_norms, ranks, counts, tokens, k_min, k_max,
-            float(nucleus_mass), float(dispersion_tau), heads, triton.next_power_of_2(tokens),
+        _partition_info_scheffe[(count, heads)](
+            psi_scores, ranks, counts, tokens, heads, triton.next_power_of_2(tokens),
             enable_fp_fusion=False,
         )
-    del logits_buf, psi_scores, y_norms
+    del logits_buf, psi_scores
     host_status = status.tolist()
     if host_status[-1] or any(n < 0 for n in host_status[:-1]):
         raise ValueError('Nonfinite frame Q/K/V or information-nucleus scores')

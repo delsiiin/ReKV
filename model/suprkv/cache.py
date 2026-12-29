@@ -30,11 +30,6 @@ _NOVELTY_POWER = 1.0
 _QA_DECAY = 0.9
 _QA_LIFT_CAP = 16.0
 _LN2 = math.log(2.0)
-_INFO_NUCLEUS_MASS = 0.78
-_INFO_DISPERSION_TAU = 0.05
-_INFO_MIN_KEEP = 0.08
-_INFO_MAX_KEEP = 0.75
-_IB_BETA_SCALE = 1.0
 _FRAME_QUERY_STRATEGIES = ('frame_mean_query', 'frame_info_nucleus')
 _ALL_SCORING_STRATEGIES = ('summary', 'frame_mean_query', 'frame_info_nucleus')
 _ALL_RATE_POLICIES = ('legacy', 'info_bottleneck')
@@ -136,14 +131,16 @@ def _combine_decoupled_r8_tensor(d8_k, sigma_k, d8_v, sigma_v):
 
 
 def _combine_fisher_r8_tensor(d8_k, sigma_k, d8_v, sigma_v, q_nsq, dim):
-    """Combine K and V 8-bit noise ratios weighted by dimensionless logit variance chi^2 = ||q||^2 sigma_K^2 / d."""
+    """Combine K and V 8-bit noise ratios weighted by dimensionless logit variance chi^2 = E[||q||^2] sigma_K^2 / d."""
     sqrt12 = math.sqrt(12.0)
     k_deg = (sigma_k < 1e-6) & (d8_k <= 1e-7)
     v_deg = (sigma_v < 1e-6) & (d8_v <= 1e-7)
     r8_k = torch.where(k_deg, torch.zeros_like(d8_k), d8_k / (sqrt12 * sigma_k.clamp(min=1e-12)))
     r8_v = torch.where(v_deg, torch.zeros_like(d8_v), d8_v / (sqrt12 * sigma_v.clamp(min=1e-12)))
-    q_eff = torch.where(torch.isfinite(q_nsq) & (q_nsq > 0.0), q_nsq, torch.full_like(q_nsq, float(dim)))
-    chi_sq = (q_eff * sigma_k.square() / float(max(dim, 1))).clamp(min=0.0)
+    dim_f = dim.float().clamp(min=1.0) if isinstance(dim, torch.Tensor) else float(max(dim, 1))
+    fallback_q = dim_f.expand_as(q_nsq) if isinstance(dim_f, torch.Tensor) else torch.full_like(q_nsq, dim_f)
+    q_eff = torch.where(torch.isfinite(q_nsq) & (q_nsq > 0.0), q_nsq, fallback_q)
+    chi_sq = (q_eff * sigma_k.square() / dim_f).clamp(min=0.0)
     w_k = chi_sq / (1.0 + chi_sq)
     w_v = 1.0 - w_k
     r8_vec = torch.where(
@@ -210,7 +207,7 @@ class _HeadRateTable:
     __slots__ = (
         'num_layers', 'kv_heads', 'max_heads', 'device', 'group_size',
         'ema_alpha', 'distortion_exponent', 'novelty_clamp', 'novelty_power',
-        'rate_policy', 'ib_beta_scale', 'hull_skips', 'val_mu_ema',
+        'rate_policy', 'hull_skips', 'val_mu_ema', 'val_mu_count',
         '_uniform_heads', 'last_rep_fid', 'last_full_rep',
         'cap', 'fid_to_row', 'row_to_fid', 'free_rows',
         'novelty_ema', 'novelty_pending', 'r8_pending', 'meta_dirty',
@@ -222,7 +219,7 @@ class _HeadRateTable:
 
     def __init__(self, num_layers, kv_heads, device, group_size, ema_alpha=0.2,
                  distortion_exponent=_DISTORTION_EXPONENT, novelty_clamp=_NOVELTY_CLAMP,
-                 novelty_power=_NOVELTY_POWER, rate_policy='legacy', ib_beta_scale=_IB_BETA_SCALE):
+                 novelty_power=_NOVELTY_POWER, rate_policy='legacy'):
         self.num_layers = num_layers
         self.kv_heads = tuple(kv_heads)
         self.max_heads = max(self.kv_heads, default=1)
@@ -236,9 +233,9 @@ class _HeadRateTable:
         if rate_policy not in _ALL_RATE_POLICIES:
             raise ValueError('Invalid rate_policy')
         self.rate_policy = rate_policy
-        self.ib_beta_scale = float(ib_beta_scale)
         self.hull_skips = 0
         self.val_mu_ema: torch.Tensor | None = None
+        self.val_mu_count: torch.Tensor | None = None
         self.last_rep_fid: int | None = None
         self.last_full_rep: torch.Tensor | None = None
         self.cap = 0
@@ -375,11 +372,14 @@ class _HeadRateTable:
                 q is not None and (q.shape[0] == 2 if q.ndim == 3 else q.ndim == 2)
                 for q in frame_queries
             ):
-                qms = [q[0].float() if q.ndim == 3 else q.float() for q in frame_queries]
-                if all(qm.shape == qms[0].shape for qm in qms):
-                    q_all = torch.stack(qms)  # [L, H_q, D]
+                q_e2 = [
+                    (q[0].float().square() + q[1].float().clamp(min=0.0)) if q.ndim == 3 else q.float().square()
+                    for q in frame_queries
+                ]
+                if all(qe.shape == q_e2[0].shape for qe in q_e2):
+                    q_all = torch.stack(q_e2)  # [L, H_q, D]
                     grp = q_all.shape[1] // self.max_heads
-                    q_nsq = q_all.reshape(self.num_layers, self.max_heads, grp, -1).square().sum(-1).mean(-1)
+                    q_nsq = q_all.reshape(self.num_layers, self.max_heads, grp, -1).sum(-1).mean(-1)
                     q_nsq = torch.where(torch.isfinite(q_nsq) & (q_nsq > 0.0), q_nsq,
                                         torch.full_like(q_nsq, -1.0))
                     self.q_norm_sq[row].copy_(q_nsq)
@@ -387,11 +387,11 @@ class _HeadRateTable:
             for l_idx, q in enumerate(frame_queries):
                 if q is None:
                     continue
-                qm = q[0].float() if q.ndim == 3 else q.float()
+                qe = (q[0].float().square() + q[1].float().clamp(min=0.0)) if q.ndim == 3 else q.float().square()
                 h_kv = self.kv_heads[l_idx]
-                if qm.shape[0] >= h_kv and qm.shape[0] % h_kv == 0:
-                    grp = qm.shape[0] // h_kv
-                    nsq = qm.reshape(h_kv, grp, -1).square().sum(-1).mean(-1)
+                if qe.shape[0] >= h_kv and qe.shape[0] % h_kv == 0:
+                    grp = qe.shape[0] // h_kv
+                    nsq = qe.reshape(h_kv, grp, -1).sum(-1).mean(-1)
                     nsq = torch.where(torch.isfinite(nsq) & (nsq > 0.0), nsq, torch.full_like(nsq, -1.0))
                     self.q_norm_sq[row, l_idx, :h_kv] = nsq
 
@@ -522,9 +522,10 @@ class _HeadRateTable:
         """Fast Triton update of element-weighted r8 from raw packed descriptors."""
         from .batch_kernels import compute_r8_packed_many
         r8_flat = self.r8.view(-1)
+        q_nsq_flat = self.q_norm_sq.view(-1) if self.rate_policy == 'info_bottleneck' else None
         for bits, descs in raw_by_bits.items():
             if descs:
-                compute_r8_packed_many(descs, r8_flat, bits, _DEFAULT_R8)
+                compute_r8_packed_many(descs, r8_flat, bits, _DEFAULT_R8, q_norm_sq_flat=q_nsq_flat)
 
     def update_r8_from_packed(self, packed_slots):
         """Update element-weighted r8 on device for a list of (row, layer, head, k_packed, v_packed)."""
@@ -556,7 +557,7 @@ class _HeadRateTable:
             factor = {8: 1.0, 4: 17.0, 2: 85.0}.get(bits, 1.0 / 257.0)
             levels = float((1 << bits) - 1)
             ks_list, km_list, vs_list, vm_list = [], [], [], []
-            nk_list, nv_list, rows, ls, hs = [], [], [], [], []
+            nk_list, nv_list, dims_list, rows, ls, hs = [], [], [], [], [], []
             for row, l_idx, h, kp, vp in items:
                 ks = kp.scale if kp.scale.dtype == torch.float32 else kp.scale.float()
                 ko = kp.offset if kp.offset.dtype == torch.float32 else kp.offset.float()
@@ -570,6 +571,7 @@ class _HeadRateTable:
                 vm_list.append(vm_w)
                 nk_list.append(nk_denom)
                 nv_list.append(nv_denom)
+                dims_list.append(kp.shape[2])
                 rows.append(row)
                 ls.append(l_idx)
                 hs.append(h)
@@ -586,10 +588,16 @@ class _HeadRateTable:
             d8_v = torch.sqrt(vs_sq) / factor
             sigma_k = torch.sqrt((km_sq + lev_sq_12 * ks_sq).clamp(min=0.0))
             sigma_v = torch.sqrt((vm_sq + lev_sq_12 * vs_sq).clamp(min=0.0))
-            r8_vec = _combine_decoupled_r8_tensor(d8_k, sigma_k, d8_v, sigma_v)
             idx_r = torch.tensor(rows, dtype=torch.long, device=dev)
             idx_l = torch.tensor(ls, dtype=torch.long, device=dev)
             idx_h = torch.tensor(hs, dtype=torch.long, device=dev)
+            if self.rate_policy == 'info_bottleneck':
+                dims_t = torch.tensor(dims_list, dtype=torch.float32, device=dev)
+                r8_vec = _combine_fisher_r8_tensor(
+                    d8_k, sigma_k, d8_v, sigma_v, self.q_norm_sq[idx_r, idx_l, idx_h], dims_t,
+                )
+            else:
+                r8_vec = _combine_decoupled_r8_tensor(d8_k, sigma_k, d8_v, sigma_v)
             self.r8[idx_r, idx_l, idx_h] = r8_vec
 
     def sync_r8(self, frames, candidate_fids, group_size=None, *, candidate_set=None):
@@ -834,26 +842,30 @@ class _HeadRateTable:
             self._update_ib_val_energy(ib_val_records)
 
     def _update_ib_val_energy(self, records):
-        """Chronologically update running Value mean EMA and layer-normalized functional Value energy."""
+        """Chronologically update Welford cumulative historical Value mean and layer-normalized Value energy."""
         L, H, dev = self.num_layers, self.max_heads, self.device
-        alpha = self.ema_alpha
         for _, row, ls_t, hs_t, v_var_t, v_mean_t in sorted(records, key=lambda item: item[0]):
             dim = v_mean_t.shape[-1]
-            if self.val_mu_ema is None or self.val_mu_ema.shape != (L, H, dim):
+            if self.val_mu_ema is None or self.val_mu_ema.shape != (L, H, dim) or self.val_mu_count is None:
                 self.val_mu_ema = torch.zeros((L, H, dim), dtype=torch.float32, device=dev)
-                self.val_mu_ema[ls_t, hs_t] = v_mean_t
-                raw_e = v_var_t.clamp(min=0.0)
-            else:
-                prev_mu = self.val_mu_ema[ls_t, hs_t]
-                cross_innov = (v_mean_t - prev_mu).square().mean(dim=-1)
-                raw_e = (v_var_t + cross_innov).clamp(min=0.0)
-                self.val_mu_ema[ls_t, hs_t] = prev_mu * (1.0 - alpha) + v_mean_t * alpha
+                self.val_mu_count = torch.zeros((L, H), dtype=torch.float32, device=dev)
+            cnt = self.val_mu_count[ls_t, hs_t]
+            prev_mu = self.val_mu_ema[ls_t, hs_t]
+            cross_innov = torch.where(
+                cnt > 0.0,
+                (v_mean_t - prev_mu).square().mean(dim=-1),
+                torch.zeros_like(v_var_t),
+            )
+            raw_e = (v_var_t + cross_innov).clamp(min=0.0)
+            new_cnt = cnt + 1.0
+            self.val_mu_ema[ls_t, hs_t] = prev_mu + (v_mean_t - prev_mu) / new_cnt.unsqueeze(-1)
+            self.val_mu_count[ls_t, hs_t] = new_cnt
             grid_e = torch.zeros((L, H), dtype=torch.float32, device=dev)
             grid_m = torch.zeros((L, H), dtype=torch.float32, device=dev)
             grid_e[ls_t, hs_t] = raw_e
             grid_m[ls_t, hs_t] = 1.0
-            layer_denom = (grid_e.sum(dim=-1, keepdim=True) / grid_m.sum(dim=-1, keepdim=True).clamp(min=1.0)).clamp(min=1e-8)
-            norm_e = (grid_e / layer_denom).clamp(0.01, 16.0)
+            layer_denom = (grid_e.sum(dim=-1, keepdim=True) / grid_m.sum(dim=-1, keepdim=True).clamp(min=1.0)).clamp(min=1e-12)
+            norm_e = (grid_e / layer_denom).clamp(min=1e-6)
             norm_e = torch.where(torch.isfinite(norm_e) & (grid_m > 0.0), norm_e, torch.ones_like(norm_e))
             self.val_energy[row, ls_t, hs_t] = norm_e[ls_t, hs_t]
 
@@ -954,21 +966,17 @@ class _HeadRateTable:
         delta_err = (e_next - e_curr).clamp(min=1e-9)
         return eoe * importance * delta_err
 
-    def _compute_ib_hull_step(self, bits, r8, beta, step_eoe, step_saved):
-        """Vectorized 5-point Shoham-Gersho lower convex hull edge from current bit-width `bits`.
-
-        Returns `(min_slope_cost, target_bits, hull_saved_bytes)` of matching `[...,]` shapes.
-        """
+    def _compute_ib_hull_step(self, bits, r8, weight, step_eoe, step_saved):
+        """Vectorized 5-point Shoham-Gersho lower convex hull edge under parameter-free L1-MMSE `W_s * r / (1 + r)`."""
         dev = bits.device
         r8_c = r8.clamp(1e-6, 100.0)
-        r1_sq = r8_c.square()
-        r2_sq = (r8_c * 17.0).square()
-        r3_sq = (r8_c * 85.0).square()
-        y0 = torch.zeros_like(beta)
-        y1 = 0.5 * torch.log1p(beta * (r1_sq / (1.0 + r1_sq)))
-        y2 = 0.5 * torch.log1p(beta * (r2_sq / (1.0 + r2_sq)))
-        y3 = 0.5 * torch.log1p(beta * (r3_sq / (1.0 + r3_sq)))
-        y4 = 0.5 * torch.log1p(beta)
+        r4_c = r8_c * 17.0
+        r2_c = r8_c * 85.0
+        y0 = torch.zeros_like(weight)
+        y1 = weight * (r8_c / (1.0 + r8_c))
+        y2 = weight * (r4_c / (1.0 + r4_c))
+        y3 = weight * (r2_c / (1.0 + r2_c))
+        y4 = weight
         y_pts = torch.stack((y0, y1, y2, y3, y4), dim=-1)  # [..., 5]
 
         dx = torch.where(step_eoe > 0.0, 1.0 / step_eoe.clamp(min=1e-12), torch.ones_like(step_eoe))
@@ -986,7 +994,7 @@ class _HeadRateTable:
 
         j_targets = torch.arange(1, 5, dtype=torch.long, device=dev).view(*((1,) * bits.ndim), 4)
         valid = (bits.unsqueeze(-1) > 0) & (j_targets > c_idx)
-        dy = (y_pts[..., 1:] - y_c).clamp(min=1e-9)
+        dy = (y_pts[..., 1:] - y_c).clamp(min=1e-30)
         dx_step = (x_pts[..., 1:] - x_c).clamp(min=1e-12)
         slopes = torch.where(valid, dy / dx_step, torch.full_like(dy, float('inf')))
         min_cost, arg_j = slopes.min(dim=-1)  # arg_j in {0, 1, 2, 3} -> j in {1, 2, 3, 4}
@@ -1016,12 +1024,9 @@ class _HeadRateTable:
             v_eng = self.val_energy.index_select(0, row_t)
             step_eoe = self.step_eoe.index_select(0, row_t)
             step_saved = self.step_saved.index_select(0, row_t)
-            surp_norm = (p_surp / _LN2).clamp(0.01, 16.0)
-            if self.novelty_power != 1.0:
-                surp_norm = torch.ones_like(surp_norm) if self.novelty_power == 0.0 else surp_norm.pow(self.novelty_power)
-            beta_prior = surp_norm * v_eng.clamp(0.01, 16.0)
             qa_posterior = 1.0 + qa_prob.clamp(min=0.0)
-            importance = (self.ib_beta_scale * beta_prior * qa_posterior * recency).clamp(1e-4, 1e4)
+            surp_norm = (p_surp / _LN2).clamp(min=1e-6)
+            importance = (surp_norm * v_eng.clamp(min=1e-6) * qa_posterior * recency).clamp(min=1e-12)
             cost, target_bits, hull_saved = self._compute_ib_hull_step(bits, r8, importance, step_eoe, step_saved)
             eoe = self.elem_over_eff.index_select(0, row_t)
             return dict(
@@ -1167,19 +1172,18 @@ class _HeadRateTable:
                 delta_err = 1e-9
             return eoe_v * imp_v * delta_err
 
-        def _ib_hull_next(cur_b, r8_v, beta_v, fr_row, ir_row):
+        def _ib_hull_next(cur_b, r8_v, w_v, fr_row, ir_row):
             """Scalar 5-point lower convex hull step from `cur_b` in {16, 8, 4, 2}."""
             c_l = bits_to_lvl_map[cur_b]
             r8_c = min(max(r8_v, 1e-6), 100.0)
-            r1 = r8_c * r8_c
-            r2 = (r8_c * 17.0) ** 2
-            r3 = (r8_c * 85.0) ** 2
+            r4_c = r8_c * 17.0
+            r2_c = r8_c * 85.0
             ys = (
                 0.0,
-                0.5 * math.log1p(beta_v * (r1 / (1.0 + r1))),
-                0.5 * math.log1p(beta_v * (r2 / (1.0 + r2))),
-                0.5 * math.log1p(beta_v * (r3 / (1.0 + r3))),
-                0.5 * math.log1p(beta_v),
+                w_v * (r8_c / (1.0 + r8_c)),
+                w_v * (r4_c / (1.0 + r4_c)),
+                w_v * (r2_c / (1.0 + r2_c)),
+                w_v,
             )
             best_slope = inf
             best_j = c_l + 1
@@ -1191,7 +1195,7 @@ class _HeadRateTable:
                 eoe_u = fr_row[3 + (j - 1)]
                 dx_acc += (1.0 / max(eoe_u, 1e-12)) if eoe_u > 0.0 else 1.0
                 sv_acc += ir_row[3 + (j - 1)]
-                dy = max(ys[j] - y_c, 1e-9)
+                dy = max(ys[j] - y_c, 1e-30)
                 slope = dy / max(dx_acc, 1e-12)
                 if slope < best_slope:
                     best_slope = slope
@@ -1501,9 +1505,11 @@ def _fused_frame_local_batch_supported(pending, frame_keys, frame_queries, num_l
         return False
     first_e = pending[0].layers[0]
     first_k = frame_keys[0][0]
-    first_q = frame_queries[0][0]
-    if first_e.high_offsets is not None or first_k.ndim != 3 or first_q.ndim != 2:
+    raw_q0 = frame_queries[0][0]
+    q0_is_stats = raw_q0.ndim == 3 and raw_q0.shape[0] == 2
+    if first_e.high_offsets is not None or first_k.ndim != 3 or not (raw_q0.ndim == 2 or q0_is_stats):
         return False
+    first_q = raw_q0[0] if q0_is_stats else raw_q0
     heads, tokens, dim = first_k.shape
     if not (0 < tokens <= 4096 and 0 < dim <= 256 and first_q.shape[0] % heads == 0 and first_q.shape[-1] == dim):
         return False
@@ -1516,7 +1522,7 @@ def _fused_frame_local_batch_supported(pending, frame_keys, frame_queries, num_l
                     or e.high_k.dtype != first_e.high_k.dtype or e.high_v.dtype != first_e.high_k.dtype
                     or e.high_indices.shape != (tokens,) or e.high_indices.dtype != torch.int32
                     or k.shape != first_k.shape or k.dtype != first_k.dtype or k.device != device
-                    or q.shape != first_q.shape or q.dtype != first_q.dtype or q.device != device
+                    or q.shape != raw_q0.shape or q.dtype != raw_q0.dtype or q.device != device
                     or any(x.device != device or not x.is_contiguous() or x.requires_grad
                            for x in (e.high_k, e.high_v, e.high_indices))
                     or k.requires_grad or q.requires_grad):
@@ -1677,14 +1683,9 @@ class LayerFrame:
             return [replace(entry, **parts) for entry, parts in zip(entries, partition_frames(entries, scores))]
         return [entry.classify_scores(row) for entry, row in zip(entries, scores)]
 
-    def classify_info_scores(self, psi, y_norms, *, nucleus_mass=_INFO_NUCLEUS_MASS,
-                             dispersion_tau=_INFO_DISPERSION_TAU,
-                             min_keep_ratio=_INFO_MIN_KEEP, max_keep_ratio=_INFO_MAX_KEEP):
-        """Partition each head (or shared layer) using Value-Innovation Information-Nucleus mask."""
-        high = compute_info_nucleus_mask(
-            psi, y_norms, nucleus_mass=nucleus_mass, dispersion_tau=dispersion_tau,
-            min_keep_ratio=min_keep_ratio, max_keep_ratio=max_keep_ratio,
-        )
+    def classify_info_scores(self, psi):
+        """Partition each head (or shared layer) using parameter-free Scheffe Value-Innovation mask."""
+        high = compute_info_nucleus_mask(psi)
         if psi.ndim == 2:
             if psi.shape != self.high_k.shape[:2]:
                 raise ValueError('Expected one psi score per KV head and token')
@@ -2664,31 +2665,11 @@ class StreamingKVCache:
                  dtype=torch.float16, compression_granularity='layer', scoring_scope='segment',
                  offload_enabled=False, position_bias=None, ema_alpha=0.2, qa_decay=_QA_DECAY,
                  distortion_exponent=_DISTORTION_EXPONENT, novelty_clamp=_NOVELTY_CLAMP,
-                 novelty_power=_NOVELTY_POWER, rate_policy='legacy', ib_beta_scale=_IB_BETA_SCALE,
-                 info_nucleus_mass=_INFO_NUCLEUS_MASS, info_dispersion_tau=_INFO_DISPERSION_TAU,
-                 info_min_keep_ratio=_INFO_MIN_KEEP, info_max_keep_ratio=_INFO_MAX_KEEP):
+                 novelty_power=_NOVELTY_POWER, rate_policy='legacy'):
         self.profiler = profiler
         if rate_policy not in _ALL_RATE_POLICIES:
             raise ValueError('Invalid rate_policy')
         self.rate_policy = rate_policy
-        if (isinstance(ib_beta_scale, bool) or not isinstance(ib_beta_scale, (int, float))
-                or not math.isfinite(ib_beta_scale) or ib_beta_scale <= 0):
-            raise ValueError('Invalid ib_beta_scale')
-        self.ib_beta_scale = float(ib_beta_scale)
-        if (isinstance(info_nucleus_mass, bool) or not isinstance(info_nucleus_mass, (int, float))
-                or not math.isfinite(info_nucleus_mass) or not (0.0 < info_nucleus_mass <= 1.0)):
-            raise ValueError('Invalid info_nucleus_mass')
-        self.info_nucleus_mass = float(info_nucleus_mass)
-        if (isinstance(info_dispersion_tau, bool) or not isinstance(info_dispersion_tau, (int, float))
-                or not math.isfinite(info_dispersion_tau) or info_dispersion_tau < 0.0):
-            raise ValueError('Invalid info_dispersion_tau')
-        self.info_dispersion_tau = float(info_dispersion_tau)
-        if (isinstance(info_min_keep_ratio, bool) or not isinstance(info_min_keep_ratio, (int, float))
-                or isinstance(info_max_keep_ratio, bool) or not isinstance(info_max_keep_ratio, (int, float))
-                or not (0.0 < info_min_keep_ratio <= info_max_keep_ratio <= 1.0)):
-            raise ValueError('Invalid info_min_keep_ratio / info_max_keep_ratio')
-        self.info_min_keep_ratio = float(info_min_keep_ratio)
-        self.info_max_keep_ratio = float(info_max_keep_ratio)
         if isinstance(ema_alpha, bool) or not isinstance(ema_alpha, (int, float)) or not (0 < ema_alpha <= 1):
             raise ValueError('Invalid ema_alpha')
         self.ema_alpha = float(ema_alpha)
@@ -2878,7 +2859,6 @@ class StreamingKVCache:
                 novelty_clamp=self.novelty_clamp,
                 novelty_power=self.novelty_power,
                 rate_policy=self.rate_policy,
-                ib_beta_scale=self.ib_beta_scale,
             )
             if self.compression_granularity == 'head' and not self.offload_enabled
             else None
@@ -3338,8 +3318,7 @@ class StreamingKVCache:
         if can_fused:
             k0, v0 = layers[0]
             sk0, q0 = score_keys[0], frame_queries[0]
-            q0_ok = ((q0.ndim == 2 and not is_info_nucleus)
-                     or (is_info_nucleus and ((q0.ndim == 3 and q0.shape[0] == 2) or q0.ndim == 2)))
+            q0_ok = (q0.ndim == 2) or (q0.ndim == 3 and q0.shape[0] == 2)
             q0_heads = q0.shape[-2] if q0_ok else 0
             if (k0.ndim != 3 or v0.ndim != 3 or sk0.ndim != 3 or not q0_ok
                     or k0.shape != v0.shape or sk0.shape != k0.shape
@@ -3392,15 +3371,12 @@ class StreamingKVCache:
                     from .scoring_kernels import score_and_partition_frame_info_local
                     parts = score_and_partition_frame_info_local(
                         list(frame_queries), list(score_keys), raw_pairs, num_frames=1,
-                        nucleus_mass=self.info_nucleus_mass,
-                        dispersion_tau=self.info_dispersion_tau,
-                        min_keep_ratio=self.info_min_keep_ratio,
-                        max_keep_ratio=self.info_max_keep_ratio,
                     )
                 else:
                     from .scoring_kernels import score_and_partition_frame_local
+                    mean_qs = [q[0] if q.ndim == 3 else q for q in frame_queries]
                     parts = score_and_partition_frame_local(
-                        list(frame_queries), list(score_keys), raw_pairs, num_frames=1,
+                        mean_qs, list(score_keys), raw_pairs, num_frames=1,
                     )
                 records = tuple(
                     LayerFrame(
@@ -3499,10 +3475,6 @@ class StreamingKVCache:
                 batch_len = len(pending)
                 parts = score_and_partition_frame_info_local(
                     flat_queries, flat_keys, flat_entries, num_frames=batch_len,
-                    nucleus_mass=self.info_nucleus_mass,
-                    dispersion_tau=self.info_dispersion_tau,
-                    min_keep_ratio=self.info_min_keep_ratio,
-                    max_keep_ratio=self.info_max_keep_ratio,
                 )
                 return {
                     frame.frame_id: tuple(
@@ -3521,17 +3493,11 @@ class StreamingKVCache:
                 if any(key.shape != entry.high_k.shape for entry, key in zip(entries, keys)):
                     raise ValueError('Scoring key must match the unpartitioned frame')
                 values = [entry.high_v for entry in entries]
-                psi, y_norms = frame_info_nucleus_scores(
+                psi = frame_info_nucleus_scores(
                     q_layer, keys, values, headwise=headwise, frame_local=frame_local,
                 )
-                for row_out, entry, psi_row, yn_row in zip(classified, entries, psi, y_norms):
-                    row_out.append(entry.classify_info_scores(
-                        psi_row, yn_row,
-                        nucleus_mass=self.info_nucleus_mass,
-                        dispersion_tau=self.info_dispersion_tau,
-                        min_keep_ratio=self.info_min_keep_ratio,
-                        max_keep_ratio=self.info_max_keep_ratio,
-                    ))
+                for row_out, entry, psi_row in zip(classified, entries, psi):
+                    row_out.append(entry.classify_info_scores(psi_row))
             return {frame.frame_id: tuple(row) for frame, row in zip(pending, classified)}
         if scoring_strategy == 'frame_mean_query':
             frame_queries = [self._score_queries.get(frame.frame_id) for frame in pending]
@@ -3543,7 +3509,10 @@ class StreamingKVCache:
                 from .scoring_kernels import score_and_partition_frame_local
                 flat_entries = [frame.layers[layer] for layer in range(num_layers) for frame in pending]
                 flat_keys = [row[layer] for layer in range(num_layers) for row in frame_keys]
-                flat_queries = [row[layer] for layer in range(num_layers) for row in frame_queries]
+                flat_queries = [
+                    row[layer][0] if row[layer].ndim == 3 else row[layer]
+                    for layer in range(num_layers) for row in frame_queries
+                ]
                 batch_len = len(pending)
                 parts = score_and_partition_frame_local(
                     flat_queries, flat_keys, flat_entries, num_frames=batch_len,
@@ -5038,7 +5007,6 @@ class StreamingKVCache:
             frames_truncated=truncated,
             config=dict(
                 rate_policy=table.rate_policy,
-                ib_beta_scale=table.ib_beta_scale,
                 ema_alpha=table.ema_alpha,
                 qa_decay=self.qa_decay,
                 distortion_exponent=table.distortion_exponent,

@@ -186,13 +186,12 @@ def _frame_query_scores(query, keys, *, headwise, frame_local=False):
                 if headwise else scores.reshape(len(keys), tokens))
 
 
-def frame_info_nucleus_scores(query_stats, keys, values, *, headwise=True, frame_local=True, cumulant_cap=4.0):
-    """Compute Stage 1 Cumulant + Value-Innovation functional information scores `(psi, y_norms)`.
+def frame_info_nucleus_scores(query_stats, keys, values, *, headwise=True, frame_local=True):
+    """Compute zero-parameter Stage 1 Tempered Log-MGF + Value-Innovation scores `psi`.
 
     `query_stats` is `[frames, 2, Q_heads, D]` (mean & var) or `[frames, Q_heads, D]` (mean only).
     `keys` and `values` are lists of `[kv_heads, tokens, D]` tensors.
-    Returns `(psi[frames, kv_heads, tokens], y_norms[frames, kv_heads])` when `headwise=True`,
-    or `(psi[frames, tokens], y_norms[frames])` when `headwise=False`.
+    Returns `psi[frames, kv_heads, tokens]` when `headwise=True`, or `psi[frames, tokens]` when `headwise=False`.
     """
     if not keys or len(values) != len(keys) or len(query_stats) != len(keys):
         raise ValueError('Expected matching per-frame query stats, keys, and values')
@@ -234,53 +233,27 @@ def frame_info_nucleus_scores(query_stats, keys, values, *, headwise=True, frame
         k_ref = k_t[:, :, :1, :]
         k_mean = k_ref + (k_t - k_ref).mean(dim=2, keepdim=True)
         dk = k_t - k_mean
-        lin = (dk * q_hat.unsqueeze(2)).sum(dim=-1) / math.sqrt(dim)
-        quad = ((dk * dk * q_var_hat.unsqueeze(2)).sum(dim=-1) * (0.5 / float(dim))).clamp(max=float(cumulant_cap))
-        raw_logits = lin + quad
-        l_mean = raw_logits.mean(dim=-1, keepdim=True)
-        l_std = ((raw_logits - l_mean).square().mean(dim=-1, keepdim=True)).clamp(min=0.0).sqrt()
-        logits = raw_logits / l_std.clamp(min=1.0)
+        m_t = (dk * q_hat.unsqueeze(2)).sum(dim=-1) / math.sqrt(dim)
+        s_sq = ((dk * dk * q_var_hat.unsqueeze(2)).sum(dim=-1) / float(dim)).clamp(min=0.0)
+        # Law of Total Variance canonical temperature T = sqrt(1 + mean(m_t^2 + s_t^2)) >= 1:
+        # dimensionally homogeneous (m_t / T and s_t^2 / T^2) with natural heavy-tail log1p bound.
+        temp_sq = 1.0 + (m_t.square() + s_sq).mean(dim=-1, keepdim=True)
+        inv_temp = torch.rsqrt(temp_sq)
+        logits = m_t * inv_temp + 0.5 * torch.log1p(s_sq / temp_sq)
         pi = torch.softmax(logits, dim=-1)
-        y_mean = torch.einsum('fhn,fhnd->fhd', pi, v_t)
-        y_norms = y_mean.norm(dim=-1)
+        v_ref = v_t[:, :, :1, :]
+        y_mean = v_ref.squeeze(2) + torch.einsum('fhn,fhnd->fhd', pi, v_t - v_ref)
         psi = pi * (v_t - y_mean.unsqueeze(2)).norm(dim=-1)
-        if not (torch.isfinite(psi).all() & torch.isfinite(y_norms).all()):
+        if not torch.isfinite(psi).all():
             raise ValueError('Nonfinite frame information-nucleus scores')
-        if not headwise:
-            return psi.mean(dim=1), y_norms.mean(dim=1)
-        return psi, y_norms
+        return psi.mean(dim=1) if not headwise else psi
 
 
-def compute_info_nucleus_mask(psi, y_norms, *, nucleus_mass=0.78, dispersion_tau=0.05,
-                              min_keep_ratio=0.08, max_keep_ratio=0.75):
-    """Exact 18-step monotonic threshold bisection matching `_partition_info_nucleus`."""
+def compute_info_nucleus_mask(psi):
+    """Parameter-free Scheffe variational support `psi > mean(psi)` (with 1-token flat-frame fallback)."""
     tokens = psi.shape[-1]
-    k_min = max(1, min(tokens, int(tokens * float(min_keep_ratio))))
-    k_max = max(k_min, min(tokens, int(tokens * float(max_keep_ratio))))
-    z_v = psi.sum(dim=-1, keepdim=True)
-    y_n = y_norms.unsqueeze(-1).clamp(min=0.0)
-    eta_v = z_v / (z_v + float(dispersion_tau) * y_n + 1e-12)
-    target_mass = float(nucleus_mass) * eta_v * z_v
-    max_psi = psi.amax(dim=-1, keepdim=True)
-
-    lo = torch.zeros_like(max_psi)
-    hi = max_psi.clone()
-    for _ in range(18):
-        mid = 0.5 * (lo + hi)
-        m_mask = psi >= mid
-        mass = torch.where(m_mask, psi, torch.zeros_like(psi)).sum(dim=-1, keepdim=True)
-        cnt = m_mask.sum(dim=-1, keepdim=True)
-        can_raise = ((mass >= target_mass) & (cnt >= k_min)) | (cnt > k_max)
-        lo = torch.where(can_raise, mid, lo)
-        hi = torch.where(can_raise, hi, mid)
-
-    raw_high = psi >= lo
-    raw_cnt = raw_high.sum(dim=-1, keepdim=True)
-    strict_high = psi > hi
-    strict_cnt = strict_high.sum(dim=-1, keepdim=True)
-    tie_mask = raw_high & (~strict_high)
-    tie_rank = tie_mask.to(torch.int32).cumsum(dim=-1)
-    capped_high = strict_high | (tie_mask & (tie_rank <= (k_max - strict_cnt).clamp(min=0)))
     idx = torch.arange(tokens, device=psi.device).view(*((1,) * (psi.ndim - 1)), tokens)
-    zero_fallback = idx < k_min
-    return torch.where(max_psi <= 0.0, zero_fallback, torch.where(raw_cnt > k_max, capped_high, raw_high))
+    mean_psi = psi.mean(dim=-1, keepdim=True)
+    max_psi = psi.amax(dim=-1, keepdim=True)
+    is_flat = max_psi <= mean_psi * (1.0 + 1e-6)
+    return torch.where(is_flat, idx == 0, psi > mean_psi)
