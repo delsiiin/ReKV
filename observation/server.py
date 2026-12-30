@@ -98,19 +98,19 @@ def validate_params(raw, dataset, default_dtype='float16'):
         if type(offload) is not bool:
             raise ValueError('offload_enabled must be a boolean')
         compression['offload_enabled'] = offload
-        granularity = raw.get('compression_granularity', 'layer')
+        granularity = raw.get('compression_granularity', 'head')
         if granularity not in ('layer', 'head'):
             raise ValueError('Invalid compression_granularity')
         compression['compression_granularity'] = granularity
-        strategy = raw.get('scoring_strategy', 'summary')
+        strategy = raw.get('scoring_strategy', 'frame_info_nucleus')
         if strategy not in ('summary', 'frame_mean_query', 'frame_info_nucleus'):
             raise ValueError('Invalid scoring_strategy')
         compression['scoring_strategy'] = strategy
-        rate_policy = raw.get('rate_policy', 'legacy')
+        rate_policy = raw.get('rate_policy', 'info_bottleneck')
         if rate_policy not in ('legacy', 'info_bottleneck'):
             raise ValueError('Invalid rate_policy')
         compression['rate_policy'] = rate_policy if (granularity == 'head' and not offload) else 'legacy'
-        scope = raw.get('scoring_scope', 'segment')
+        scope = raw.get('scoring_scope', 'frame')
         if scope not in ('segment', 'frame'):
             raise ValueError('Invalid scoring_scope')
         compression['scoring_scope'] = scope if strategy in ('frame_mean_query', 'frame_info_nucleus') else 'segment'

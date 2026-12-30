@@ -91,7 +91,8 @@ class VideoLlavaSuPrKVTests(unittest.TestCase):
                     config = StreamingConfig(model_family='video_llava', device='cpu',
                         budget_tokens=1000, recent_frames=1, topk=2, group_size=8,
                         min_segment_frames=2, max_segment_frames=2, summary_max_new_tokens=2,
-                        max_new_tokens=2, scoring_strategy=strategy, compression_granularity=granularity)
+                        max_new_tokens=2, scoring_strategy=strategy, scoring_scope='segment',
+                        compression_granularity=granularity, rate_policy='legacy')
                     engine = VideoLlavaEngine(asdict(config), model=model, processor=processor)
                     self.assertEqual(engine.frame_tokens, 17)
                     with StreamingRuntime(config, lambda _: engine) as runtime:

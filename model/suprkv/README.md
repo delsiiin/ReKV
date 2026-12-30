@@ -136,19 +136,19 @@ python tests/benchmark_suprkv_prefix_optimization.py \
 
 压缩粒度通过 `--compression-granularity {layer,head}`（或 `--compression_granularity`）选择，与评分 Query 来源独立：
 
-- `layer`（默认）：原流程，跨 KV head 平均分数，每层每帧共用高低分 token 索引与矩形 KV；均分阈值、预算触发、量化和检索行为沿用原实现。
-- `head`：每个 KV head 按自己的帧内均分分类，使用连续 payload 和 offsets 存储各自保留的 token；预算、recent 保护和层×帧位宽策略不变。
+- `head`（默认）：每个 KV head 按自己的帧内准则独立分类，使用连续 payload 和 offsets 存储各自保留的 token；配合默认 `rate_policy=info_bottleneck` 按逐 head 信息瓶颈下凸包调度降位与淘汰。
+- `layer`：原流程，跨 KV head 平均分数，每层每帧共用高低分 token 索引与矩形 KV；未显式指定 `--rate-policy` 时 CLI 自动回退 `legacy`。
 
 ```bash
-# 原流程（也可省略该参数）
-bash run_suprkv.sh --compression-granularity layer
-# 逐 KV head 的独立分区和紧凑存储
-bash run_suprkv.sh --compression-granularity head
+# 默认模式（frame_info_nucleus + frame + info_bottleneck + qa_decay=0.9 + head）
+bash run_suprkv.sh
+# 切换回原层级共享流程
+bash run_suprkv.sh --compression-granularity layer --scoring-strategy summary --scoring-scope segment --rate-policy legacy
 ```
 
-Python 使用 `StreamingConfig(compression_granularity='head')`；默认值为 `'layer'`。观察页“Token 删除粒度”提供相同开关。`head` 模式在原预算结果目录下增加 `compression_head/`，其后继续追加评分策略或摘要模型子目录；`layer` 保持原目录。两种模式均写入运行配置和缓存统计。
+Python `StreamingConfig()` 默认使用 `scoring_strategy='frame_info_nucleus'`、`scoring_scope='frame'`、`rate_policy='info_bottleneck'`、`qa_decay=0.9`、`compression_granularity='head'`。观察页“Token 删除粒度”提供相同开关。`head` 模式在原预算结果目录下增加 `compression_head/`，其后继续追加 `rate_info_bottleneck/`、评分策略或摘要模型子目录；`layer` 保持原目录。两种模式均写入运行配置和缓存统计。
 
-默认 `StreamingConfig(scoring_strategy="summary")` 保留摘要评分流程。通过
+默认 `StreamingConfig(scoring_strategy='frame_info_nucleus')` 使用无参数 Value-Innovation 信息核评分（跳过摘要）；可通过 `--scoring-strategy summary` 切换回摘要评分流程，或通过
 `--scoring-strategy frame_mean_query`（也支持 `--scoring_strategy`）切换到帧均值 Query：
 
 ```bash
@@ -156,7 +156,7 @@ python -m video_qa.run_eval --method suprkv --dataset rvs_ego --scoring-strategy
 ```
 
 流式编码时，每层将每帧图片 token 的 RoPE 前 Q 沿 token 维以 FP32 求均值，保留 heads。
-`--scoring-scope {segment,frame}`（别名 `--scoring_scope`）选择评分范围，默认 `segment`。
+`--scoring-scope {segment,frame}`（别名 `--scoring_scope`）选择评分范围，在 `frame_info_nucleus` / `frame_mean_query` 下默认 `frame`（`summary` 下默认 `segment`）。
 `segment` 保留原流程：视觉 EMA 和最少/最大帧数确定边界，段内每个帧 Query 对整段 Key 评分，
 再沿 Query 帧维平均；`head` 仅聚合同一 KV head 对应的 GQA Query heads，`layer` 聚合全部 heads。
 设置 `--scoring-scope frame` 启用逐帧实现，支持 `frame_mean_query` 的 `layer` 和 `head` 两种粒度。

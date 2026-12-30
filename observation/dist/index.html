@@ -35,15 +35,15 @@
     <div id="compressionControls" hidden>
       <div class="section-label">04 / KV 压缩对照</div>
       <label for="compressionGranularity">Token 删除粒度</label>
-      <select id="compressionGranularity"><option value="layer">层级共享（原流程，默认）</option><option value="head">逐 KV head（独立均分、紧凑存储）</option></select>
+      <select id="compressionGranularity"><option value="head" selected>逐 KV head（独立均分、紧凑存储，默认）</option><option value="layer">层级共享（原流程）</option></select>
       <label class="check-label"><input id="compressionOffload" type="checkbox"> 将淘汰帧卸载到 CPU</label>
       <p class="field-note">保留淘汰时剩余的压缩 KV，检索命中后加载；已删除的低分 token 不恢复。CPU 缓存单独统计，不占压缩预算。</p>
       <p class="field-note">压缩前固定保留原精度 KV；此选项只作用于压缩后。两侧使用相同帧和问题，对比内存、耗时与回答。</p>
       <label for="compressionScoring">Token 评分策略</label>
-      <select id="compressionScoring"><option value="summary">Summary Query（默认）</option><option value="frame_mean_query">帧均值 Query（跳过摘要）</option><option value="frame_info_nucleus">信息核 Value-Innovation（跳过摘要，无参数 Scheffé 剪枝）</option></select>
+      <select id="compressionScoring"><option value="frame_info_nucleus" selected>信息核 Value-Innovation（跳过摘要，无参数 Scheffé 剪枝，默认）</option><option value="frame_mean_query">帧均值 Query（跳过摘要）</option><option value="summary">Summary Query</option></select>
       <div id="compressionScoringScopeControls" hidden>
         <label for="compressionScoringScope">评分范围</label>
-        <select id="compressionScoringScope"><option value="segment">Segment 分段评分（原流程，默认）</option><option value="frame">逐帧独立评分（支持 N 帧批处理）</option></select>
+        <select id="compressionScoringScope"><option value="frame" selected>逐帧独立评分（支持 N 帧批处理，默认）</option><option value="segment">Segment 分段评分（原流程）</option></select>
         <p class="field-note">Segment 按视觉变化和帧数分段，段内共享或交叉 Query 评分；逐帧模式不分段，每帧仅用本帧 Query 统计量评分本帧。</p>
       </div>
       <div id="compressionFrameBatchControls" hidden>
@@ -51,7 +51,7 @@
         <p class="field-note">每帧独立评分本帧 token。累积 N 帧后统一评分和检查压缩预算，尾部不足 N 帧也会处理。N 越大，临时内存和预算检查间隔越大；此模式不使用 EMA 或分段帧数。</p>
       </div>
       <label for="compressionRatePolicy">率失真降位与淘汰策略</label>
-      <select id="compressionRatePolicy"><option value="legacy">原金字塔边际失真（legacy，默认）</option><option value="info_bottleneck">信息瓶颈下凸包（info_bottleneck，逐 KV head）</option></select>
+      <select id="compressionRatePolicy"><option value="info_bottleneck" selected>信息瓶颈下凸包（info_bottleneck，逐 KV head，默认）</option><option value="legacy">原金字塔边际失真（legacy）</option></select>
       <p class="field-note">信息瓶颈策略使用在线前缀惊奇度、层归一化 Value 能量、Fisher 加权 r8 与 5 点下凸包跳档调度（仅在逐 KV head 且未开启 CPU 卸载时生效）。</p>
       <label for="compressionSummarizer">摘要模型</label>
       <select id="compressionSummarizer"><option value="main">主模型（默认）</option><option value="llava-hf/llava-onevision-qwen2-0.5b-ov-hf">LLaVA-OneVision 0.5B</option><option value="custom">自定义 OneVision</option></select>

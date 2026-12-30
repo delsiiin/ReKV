@@ -38,6 +38,7 @@ class OfflineQAParityTests(unittest.TestCase):
                                       group_size=8, max_new_tokens=7)
         engine = object.__new__(OneVisionEngine)
         engine.config = asdict(self.config)
+        engine.close_segment = lambda *a, **kw: None
         engine.device, engine.frame_tokens = torch.device('cpu'), 4
         engine.decoder = Qwen2Model(Qwen2Config(
             vocab_size=32, hidden_size=32, intermediate_size=48,

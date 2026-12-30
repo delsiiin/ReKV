@@ -94,21 +94,30 @@ class OneVisionEngine:
         self.profiler = profiler
         self.check_cancel = check_cancel
         self.compression_enabled = config.get('compression_enabled', True)
-        self.scoring_strategy = config.get('scoring_strategy', 'summary')
+        self.scoring_strategy = config.get('scoring_strategy', 'frame_info_nucleus')
         if self.scoring_strategy not in ('summary', 'frame_mean_query', 'frame_info_nucleus'):
             raise ValueError('Invalid scoring_strategy')
-        self.rate_policy = config.get('rate_policy', 'legacy')
+        granularity = config.get('compression_granularity', 'head')
+        offload = config.get('offload_enabled', False)
+        self.rate_policy = config.get(
+            'rate_policy',
+            'info_bottleneck' if (granularity == 'head' and not offload) else 'legacy',
+        )
         if self.rate_policy not in ('legacy', 'info_bottleneck'):
             raise ValueError('Invalid rate_policy')
         if (self.compression_enabled and self.rate_policy == 'info_bottleneck'
-                and (config.get('compression_granularity', 'layer') != 'head'
-                     or config.get('offload_enabled', False))):
+                and (granularity != 'head' or offload)):
             raise ValueError('rate_policy=info_bottleneck requires compression_granularity=head and offload_enabled=False')
-        scope = config.get('scoring_scope', 'segment')
+        scope = config.get(
+            'scoring_scope',
+            'frame' if self.scoring_strategy in ('frame_mean_query', 'frame_info_nucleus') else 'segment',
+        )
         if scope not in ('segment', 'frame'):
             raise ValueError('Invalid scoring_scope')
         if scope == 'frame' and self.scoring_strategy not in ('frame_mean_query', 'frame_info_nucleus'):
             raise ValueError('scoring_scope=frame requires frame_mean_query or frame_info_nucleus')
+        self.compression_granularity = granularity
+        self.scoring_scope = scope
         self.framewise_scoring = scope == 'frame'
         self.frame_score_batch_size = config.get('frame_score_batch_size', 1)
         if type(self.frame_score_batch_size) is not int or self.frame_score_batch_size < 1:
@@ -217,8 +226,8 @@ class OneVisionEngine:
         sink = tuple((k[0], v[0]) for k, v in output.past_key_values)
         self.cache = StreamingKVCache(sink, self.config['budget_tokens'], self.frame_tokens,
                                       self.config['recent_frames'], self.config['group_size'], profiler=self.profiler,
-                                      dtype=self.dtype, compression_granularity=self.config.get('compression_granularity', 'layer'),
-                                      scoring_scope=self.config.get('scoring_scope', 'segment'),
+                                      dtype=self.dtype, compression_granularity=self.compression_granularity,
+                                      scoring_scope=self.scoring_scope,
                                       offload_enabled=self.config.get('offload_enabled', False),
                                       position_bias=getattr(self.decoder, 'position_bias', None),
                                       ema_alpha=self.config.get('ema_alpha', 0.2),

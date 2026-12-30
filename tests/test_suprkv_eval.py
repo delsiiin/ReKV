@@ -414,30 +414,37 @@ class SuPrKVEvalTests(unittest.TestCase):
         args = self.launcher_args('--budget_tokens', '8192')
         _, directory = run_eval.get_eval_settings(args, 'rvs_ego', self.annotation)
         self.assertTrue(directory.startswith('results/suprkv/'))
-        self.assertTrue(directory.endswith('/budget_8192'))
+        self.assertTrue(directory.endswith(
+            '/budget_8192/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1'
+        ))
         args = self.worker_args('--scoring-strategy', 'frame_mean_query', '--summarizer-model-path', '/unused')
         config = make_config(args)
         self.assertEqual(config.scoring_strategy, 'frame_mean_query')
         self.assertIsNone(config.summarizer_model_path)
         launcher = self.launcher_args('--scoring-strategy', 'frame_mean_query', '--summarizer-model-path', '/unused')
         _, alternate = run_eval.get_eval_settings(launcher, 'rvs_ego', self.annotation)
-        self.assertEqual(alternate, directory+'/scoring_frame_mean_query')
+        self.assertEqual(
+            alternate,
+            directory.replace('/scoring_frame_info_nucleus/', '/scoring_frame_mean_query/'),
+        )
 
     def test_compression_granularity_switch_and_result_isolation(self):
         from video_qa.methods.suprkv import SuPrKVMethod
         method = SuPrKVMethod()
         for extra in ((), ('--scoring-strategy', 'frame_mean_query'),
-                      ('--summarizer-model-path', 'org/small-model')):
-            original = self.launcher_args(*extra)
-            explicit = self.launcher_args(*extra, '--compression-granularity', 'layer')
-            headwise = self.launcher_args(*extra, '--compression_granularity', 'head')
-            original_dir = method.result_dir(original, 'rvs_ego')
-            self.assertEqual(method.result_dir(explicit, 'rvs_ego'), original_dir)
-            expected_dir = original_dir.replace('/budget_8192', '/budget_8192/compression_head')
-            self.assertEqual(method.result_dir(headwise, 'rvs_ego'), expected_dir)
-            self.assertEqual(make_config(self.worker_args(*extra)).compression_granularity, 'layer')
-            self.assertEqual(make_config(self.worker_args(*extra, '--compression-granularity', 'head'))
-                             .compression_granularity, 'head')
+                      ('--scoring-strategy', 'summary', '--summarizer-model-path', 'org/small-model')):
+            default_args = self.launcher_args(*extra)
+            explicit_head = self.launcher_args(*extra, '--compression_granularity', 'head')
+            layered = self.launcher_args(*extra, '--compression-granularity', 'layer')
+            default_dir = method.result_dir(default_args, 'rvs_ego')
+            self.assertEqual(method.result_dir(explicit_head, 'rvs_ego'), default_dir)
+            expected_layer_dir = default_dir.replace('/budget_8192/compression_head/rate_info_bottleneck', '/budget_8192')
+            self.assertEqual(method.result_dir(layered, 'rvs_ego'), expected_layer_dir)
+            self.assertEqual(make_config(self.worker_args(*extra)).compression_granularity, 'head')
+            self.assertEqual(make_config(self.worker_args(*extra, '--compression-granularity', 'layer'))
+                             .compression_granularity, 'layer')
+            self.assertEqual(make_config(self.worker_args(*extra, '--compression-granularity', 'layer'))
+                             .rate_policy, 'legacy')
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.worker_args('--compression-granularity', 'invalid')
 
@@ -451,9 +458,16 @@ class SuPrKVEvalTests(unittest.TestCase):
         from model.suprkv.runtime import StreamingConfig
         config = make_config(self.worker_args('--device', 'cpu'))
         self.assertEqual(config, StreamingConfig(device='cpu'))
-        self.assertEqual(config.compression_granularity, 'layer')
+        self.assertEqual(config.scoring_strategy, 'frame_info_nucleus')
+        self.assertEqual(config.scoring_scope, 'frame')
+        self.assertEqual(config.rate_policy, 'info_bottleneck')
+        self.assertEqual(config.qa_decay, 0.9)
+        self.assertEqual(config.compression_granularity, 'head')
         _, directory = run_eval.get_eval_settings(self.launcher_args(), 'rvs_ego', self.annotation)
-        self.assertTrue(directory.endswith(f'/budget_{config.budget_tokens}'))
+        self.assertTrue(directory.endswith(
+            f'/budget_{config.budget_tokens}/compression_head/rate_info_bottleneck'
+            '/scoring_frame_info_nucleus/per_frame/batch_1'
+        ))
         config = make_config(self.worker_args('--device', 'cpu', '--model', 'llava_ov_0.5b',
                                              '--retrieve_size', '32', '--budget-tokens', '8192'))
         self.assertIn('0.5b', config.model_path)
@@ -469,10 +483,22 @@ class SuPrKVEvalTests(unittest.TestCase):
         method = SuPrKVMethod()
         default_dir = method.result_dir(self.launcher_args(), 'rvs_ego')
         explicit_defaults = self.launcher_args(
+            '--scoring-strategy', 'frame_info_nucleus', '--scoring-scope', 'frame',
+            '--rate-policy', 'info_bottleneck', '--compression-granularity', 'head',
             '--recent-frames', '2', '--group-size', '128', '--ema-alpha', '0.2', '--qa-decay', '0.9',
             '--distortion-exponent', '1.25', '--novelty-clamp', '4.0', '--novelty-power', '1.0',
         )
         self.assertEqual(method.result_dir(explicit_defaults, 'rvs_ego'), default_dir)
+        # Unused legacy hyperparameters do not split the default IB result_dir.
+        unused_legacy_on_ib = self.launcher_args(
+            '--ema-alpha', '0.5', '--distortion-exponent', '1.5', '--novelty-clamp', '2.0', '--novelty-power', '0',
+        )
+        self.assertEqual(method.result_dir(unused_legacy_on_ib, 'rvs_ego'), default_dir)
+        # Legacy mode isolates all legacy ablation flags cleanly.
+        legacy_base = ('--scoring-strategy', 'summary', '--scoring-scope', 'segment',
+                       '--compression-granularity', 'layer', '--rate-policy', 'legacy')
+        legacy_dir = method.result_dir(self.launcher_args(*legacy_base), 'rvs_ego')
+        self.assertTrue(legacy_dir.endswith('/budget_8192'))
         ablation_cases = [
             (('--recent-frames', '4'), '/recent_4'),
             (('--group-size', '64'), '/group_64'),
@@ -483,10 +509,10 @@ class SuPrKVEvalTests(unittest.TestCase):
             (('--novelty-power', '0'), '/novelty_power_0'),
             (('--packed-attention',), '/packed_attention'),
         ]
-        seen = {default_dir}
+        seen = {legacy_dir}
         for flags, suffix in ablation_cases:
-            path = method.result_dir(self.launcher_args(*flags), 'rvs_ego')
-            self.assertEqual(path, default_dir + suffix)
+            path = method.result_dir(self.launcher_args(*legacy_base, *flags), 'rvs_ego')
+            self.assertEqual(path, legacy_dir + suffix)
             self.assertNotIn(path, seen)
             seen.add(path)
         self.assertEqual(make_config(self.worker_args('--qa-decay', '0.75')).qa_decay, 0.75)
@@ -526,7 +552,7 @@ class SuPrKVEvalTests(unittest.TestCase):
             self.launcher_args('--compression-granularity', 'head', '--recent-frames', '4',
                                '--group-size', '64', '--ema-alpha', '0.3', '--qa-decay', '0.5',
                                '--distortion-exponent', '1.5', '--novelty-clamp', '2.5', '--novelty-power', '0.5',
-                               '--packed-attention',
+                               '--packed-attention', '--rate-policy', 'legacy',
                                '--scoring-strategy', 'frame_mean_query', '--scoring-scope', 'frame'),
             'rvs_ego',
         )

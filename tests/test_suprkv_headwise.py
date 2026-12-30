@@ -505,8 +505,8 @@ class HeadwiseTests(unittest.TestCase):
                 cache.audit_accounting()
 
     def test_switch_defaults_and_validation(self):
-        self.assertEqual(StreamingConfig().compression_granularity, 'layer')
-        self.assertEqual(StreamingConfig(compression_granularity='head').compression_granularity, 'head')
+        self.assertEqual(StreamingConfig().compression_granularity, 'head')
+        self.assertEqual(StreamingConfig(compression_granularity='layer', rate_policy='legacy').compression_granularity, 'layer')
         sink = torch.zeros(1, 2, 8)
         for invalid in ('heads', '', True, None):
             with self.assertRaisesRegex(ValueError, 'compression_granularity'):

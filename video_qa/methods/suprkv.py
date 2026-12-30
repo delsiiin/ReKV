@@ -7,22 +7,53 @@ from model.video_backbone import model_family
 from .common import Method, add_option, add_retrieval_arguments, retrieval_size
 
 
+DEFAULT_SCORING_STRATEGY = 'frame_info_nucleus'
+DEFAULT_SCORING_SCOPE = 'frame'
+DEFAULT_RATE_POLICY = 'info_bottleneck'
+DEFAULT_COMPRESSION_GRANULARITY = 'head'
+
+
+def _resolve_mode(args):
+    granularity = getattr(args, 'compression_granularity', None)
+    if granularity is None:
+        granularity = DEFAULT_COMPRESSION_GRANULARITY
+    offload = bool(getattr(args, 'offload_enabled', False))
+    scoring_strategy = getattr(args, 'scoring_strategy', None)
+    if scoring_strategy is None:
+        scoring_strategy = DEFAULT_SCORING_STRATEGY
+    scoring_scope = getattr(args, 'scoring_scope', None)
+    if scoring_scope is None:
+        scoring_scope = (
+            DEFAULT_SCORING_SCOPE
+            if scoring_strategy in ('frame_mean_query', 'frame_info_nucleus')
+            else 'segment'
+        )
+    rate_policy = getattr(args, 'rate_policy', None)
+    if rate_policy is None:
+        rate_policy = (
+            DEFAULT_RATE_POLICY
+            if (granularity == 'head' and not offload)
+            else 'legacy'
+        )
+    return granularity, scoring_strategy, scoring_scope, rate_policy, offload
+
+
 def add_suprkv_arguments(parser):
     parser.add_argument('--offload', '--offload-enabled', '--offload_enabled', dest='offload_enabled',
                         action='store_true', default=None,
                         help='Keep evicted SuPrKV frames on CPU and reload selected KV for retrieval (default: disabled).')
     parser.add_argument('--no-offload', dest='offload_enabled', action='store_false')
     parser.add_argument('--compression_granularity', '--compression-granularity', choices=('layer', 'head'),
-                        default=None, help='layer: original shared-head masks (default); head: per-KV-head masks and compact storage.')
+                        default=None, help='head: per-KV-head masks and compact storage (default); layer: original shared-head masks.')
     parser.add_argument('--scoring_strategy', '--scoring-strategy',
                         choices=('summary', 'frame_mean_query', 'frame_info_nucleus'),
-                        default=None, help='KV token scoring Query/Information source (default: summary).')
+                        default=None, help='KV token scoring Query/Information source (default: frame_info_nucleus).')
     parser.add_argument('--rate_policy', '--rate-policy', choices=('legacy', 'info_bottleneck'),
-                        default=None, help='Slot bit-lowering & eviction rate-distortion policy (default: legacy).')
+                        default=None, help='Slot bit-lowering & eviction rate-distortion policy (default: info_bottleneck when head without offload, else legacy).')
     parser.add_argument('--frame_score_batch_size', '--frame-score-batch-size', type=int, default=None,
                         help='Frames per scoring/compression batch with --scoring-scope frame (default: 1).')
     parser.add_argument('--scoring_scope', '--scoring-scope', choices=('segment', 'frame'), default=None,
-                        help='segment: original segmentation and segment-wide scoring (default); frame: independent frame scoring, requires frame_mean_query or frame_info_nucleus.')
+                        help='frame: independent frame scoring (default for frame_info_nucleus/frame_mean_query); segment: original segmentation and segment-wide scoring (default for summary).')
     # None preserves StreamingConfig defaults; forward only explicitly specified arguments.
     add_option(parser, '--model_path', '--model-path', type=str, default=None,
                         help='Model path or Hugging Face ID, overriding the preset path for --model.')
@@ -83,9 +114,15 @@ def config_overrides(args):
 def make_config(args):
     from model.suprkv.runtime import StreamingConfig
 
+    granularity, scoring_strategy, scoring_scope, rate_policy, offload = _resolve_mode(args)
     values = dict(model_path=MODEL_PATHS[args.model], device=args.device or 'cuda:0',
                   model_family=model_family(args.model),
-                  topk=retrieval_size(args), packed_attention=args.packed_attention)
+                  topk=retrieval_size(args), packed_attention=args.packed_attention,
+                  compression_granularity=granularity,
+                  scoring_strategy=scoring_strategy,
+                  scoring_scope=scoring_scope,
+                  rate_policy=rate_policy,
+                  offload_enabled=offload)
     values.update(config_overrides(args))
     return StreamingConfig(**values)
 
@@ -119,27 +156,24 @@ class SuPrKVMethod(Method):
         novelty_power = getattr(args, 'novelty_power', None)
         if novelty_power is not None and (not math.isfinite(novelty_power) or novelty_power < 0):
             raise ValueError('novelty_power must be a finite number >= 0')
-        scoring_strategy = getattr(args, 'scoring_strategy', None) or 'summary'
-        scoring_scope = getattr(args, 'scoring_scope', None) or 'segment'
+        granularity, scoring_strategy, scoring_scope, rate_policy, offload = _resolve_mode(args)
         if scoring_scope == 'frame' and scoring_strategy not in ('frame_mean_query', 'frame_info_nucleus'):
             raise ValueError('scoring_scope=frame requires frame_mean_query or frame_info_nucleus')
-        rate_policy = getattr(args, 'rate_policy', None) or 'legacy'
-        granularity = getattr(args, 'compression_granularity', None) or 'layer'
-        offload = bool(getattr(args, 'offload_enabled', False))
         if rate_policy == 'info_bottleneck' and (granularity != 'head' or offload):
             raise ValueError('rate_policy=info_bottleneck requires compression_granularity=head and offload_enabled=False')
 
     def result_dir(self, args, dataset):
+        granularity, scoring_strategy, scoring_scope, rate_policy, offload = _resolve_mode(args)
         budget = getattr(args, 'budget_tokens', None)
         budget = 8192 if budget is None else budget
         directory = (f'results/suprkv/{args.model}/{dataset}/'
                      f'{retrieval_size(args)}-{args.sample_fps}/budget_{budget}')
-        if getattr(args, 'offload_enabled', False):
+        if offload:
             directory += '/offload_cpu'
         qa_budget = getattr(args, 'qa_budget_tokens', None)
         if qa_budget is not None:
             directory += f'/qa_budget_{qa_budget}'
-        if getattr(args, 'compression_granularity', None) == 'head':
+        if granularity == 'head':
             directory += '/compression_head'
         recent_frames = getattr(args, 'recent_frames', None)
         if recent_frames is not None and recent_frames != 2:
@@ -147,8 +181,8 @@ class SuPrKVMethod(Method):
         group_size = getattr(args, 'group_size', None)
         if group_size is not None and group_size != 128:
             directory += f'/group_{group_size}'
-        is_ib = getattr(args, 'rate_policy', None) == 'info_bottleneck'
-        is_frame_scope = getattr(args, 'scoring_scope', None) == 'frame'
+        is_ib = rate_policy == 'info_bottleneck'
+        is_frame_scope = scoring_scope == 'frame'
         ema_alpha = getattr(args, 'ema_alpha', None)
         if (ema_alpha is not None and not (is_ib and is_frame_scope)
                 and not math.isclose(ema_alpha, 0.2, rel_tol=0.0, abs_tol=1e-9)):
@@ -168,17 +202,17 @@ class SuPrKVMethod(Method):
                 directory += f'/novelty_power_{novelty_power:g}'
         if getattr(args, 'packed_attention', False):
             directory += '/packed_attention'
-        if getattr(args, 'rate_policy', None) == 'info_bottleneck':
+        if is_ib:
             directory += '/rate_info_bottleneck'
-        if getattr(args, 'scoring_strategy', None) == 'frame_mean_query':
+        if scoring_strategy == 'frame_mean_query':
             directory += '/scoring_frame_mean_query'
-            if getattr(args, 'scoring_scope', None) == 'frame':
+            if is_frame_scope:
                 batch_size = getattr(args, 'frame_score_batch_size', None)
                 directory += f'/per_frame/batch_{1 if batch_size is None else batch_size}'
             return directory
-        if getattr(args, 'scoring_strategy', None) == 'frame_info_nucleus':
+        if scoring_strategy == 'frame_info_nucleus':
             directory += '/scoring_frame_info_nucleus'
-            if getattr(args, 'scoring_scope', None) == 'frame':
+            if is_frame_scope:
                 batch_size = getattr(args, 'frame_score_batch_size', None)
                 directory += f'/per_frame/batch_{1 if batch_size is None else batch_size}'
             return directory

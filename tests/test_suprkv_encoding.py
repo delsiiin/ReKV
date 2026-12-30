@@ -112,7 +112,8 @@ class EncodingTests(unittest.TestCase):
                 model, processor = tiny_model(size=8)
                 config = StreamingConfig(device='cpu', budget_tokens=400, group_size=8, recent_frames=1,
                     topk=2, scoring_strategy='frame_mean_query', scoring_scope='frame',
-                    frame_score_batch_size=100, compression_granularity=granularity)
+                    frame_score_batch_size=100, compression_granularity=granularity,
+                    rate_policy='legacy')
                 engine = TinyEngine(asdict(config), model=model, processor=processor)
                 engine._frame_features = lambda _: (torch.randn(1, 4, 32), None)
                 seen_pressure, seen_context = [], []

@@ -273,24 +273,26 @@ class InfoRateDistortionTests(unittest.TestCase):
         self.assertGreater(sum(h3_bits), sum(h0_bits))
 
     def test_config_and_method_result_dir_isolation(self):
-        cfg = StreamingConfig(
-            scoring_strategy='frame_info_nucleus',
-            scoring_scope='frame',
-            compression_granularity='head',
-            rate_policy='info_bottleneck',
-        )
+        cfg = StreamingConfig()
         self.assertEqual(cfg.scoring_strategy, 'frame_info_nucleus')
+        self.assertEqual(cfg.scoring_scope, 'frame')
+        self.assertEqual(cfg.compression_granularity, 'head')
         self.assertEqual(cfg.rate_policy, 'info_bottleneck')
+        self.assertEqual(cfg.qa_decay, 0.9)
 
         method = SuPrKVMethod()
         base_args = Namespace(
             model='llava_ov_7b', sample_fps=0.5, retrieve_size=64, budget_tokens=4096,
             qa_budget_tokens=4096, compression_granularity='head', scoring_strategy='frame_mean_query',
-            scoring_scope='frame', frame_score_batch_size=1, rate_policy=None,
+            scoring_scope='frame', frame_score_batch_size=1, rate_policy='legacy',
         )
         s1_args = Namespace(**{**vars(base_args), 'scoring_strategy': 'frame_info_nucleus'})
         s2_args = Namespace(**{**vars(base_args), 'rate_policy': 'info_bottleneck'})
         full_args = Namespace(**{**vars(base_args), 'scoring_strategy': 'frame_info_nucleus', 'rate_policy': 'info_bottleneck'})
+        default_args = Namespace(
+            model='llava_ov_7b', sample_fps=0.5, retrieve_size=64, budget_tokens=4096,
+            qa_budget_tokens=4096,
+        )
 
         dirs = {
             method.result_dir(base_args, 'egoschema'),
@@ -299,6 +301,7 @@ class InfoRateDistortionTests(unittest.TestCase):
             method.result_dir(full_args, 'egoschema'),
         }
         self.assertEqual(len(dirs), 4)
+        self.assertEqual(method.result_dir(default_args, 'egoschema'), method.result_dir(full_args, 'egoschema'))
         self.assertTrue(method.result_dir(base_args, 'egoschema').endswith(
             'budget_4096/qa_budget_4096/compression_head/scoring_frame_mean_query/per_frame/batch_1'
         ))

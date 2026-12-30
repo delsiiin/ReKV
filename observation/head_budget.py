@@ -420,9 +420,9 @@ def main():
     parser.add_argument('--recent', type=int, default=2)
     parser.add_argument('--budget-tokens', type=int, default=8192)
     parser.add_argument('--scoring-strategy', choices=('summary', 'frame_mean_query', 'frame_info_nucleus'),
-                        default='frame_mean_query')
+                        default='frame_info_nucleus')
     parser.add_argument('--scoring-scope', choices=('segment', 'frame'), default='frame')
-    parser.add_argument('--rate-policy', choices=('legacy', 'info_bottleneck'), default='legacy')
+    parser.add_argument('--rate-policy', choices=('legacy', 'info_bottleneck'), default='info_bottleneck')
     parser.add_argument('--swap', type=int, default=4)
     parser.add_argument('--layers', type=int, nargs='+', default=[6, 13, 20])
     args = parser.parse_args()

@@ -160,7 +160,7 @@ class OffloadTests(unittest.TestCase):
                 model, processor = tiny_model()
                 config = StreamingConfig(device='cpu', budget_tokens=10000, recent_frames=1, topk=4,
                     group_size=8, scoring_strategy='frame_mean_query', scoring_scope='frame',
-                    compression_granularity=granularity, offload_enabled=True, max_new_tokens=2)
+                    compression_granularity=granularity, rate_policy='legacy', offload_enabled=True, max_new_tokens=2)
                 factory = lambda cfg: OneVisionEngine(cfg, model=model, processor=processor)
                 with StreamingRuntime(config, factory) as runtime:
                     image = np.full((56, 56, 3), 128, dtype=np.uint8)

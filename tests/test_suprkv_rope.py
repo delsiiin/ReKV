@@ -276,7 +276,9 @@ class PostRoPETests(unittest.TestCase):
                 video_processor=lambda **kwargs: SimpleNamespace(pixel_values_videos=torch.zeros(1)))
             config = dict(device='cpu', recent_frames=2, group_size=8, budget_tokens=100000,
                           ema_alpha=.2, min_segment_frames=1, max_segment_frames=100,
-                          summary_max_new_tokens=2, compression_enabled=compressed)
+                          summary_max_new_tokens=2, compression_enabled=compressed,
+                          scoring_strategy='summary', scoring_scope='segment',
+                          compression_granularity='layer', rate_policy='legacy')
             engine = OneVisionEngine(config, model=model, processor=processor)
             engine.segmenter = SimpleNamespace(push=lambda _: False, count=1, max_frames=100)
             observed = []

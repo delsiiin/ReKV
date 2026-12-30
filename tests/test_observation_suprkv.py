@@ -65,7 +65,11 @@ class CompressionParameterTests(unittest.TestCase):
         segment = validate_params(dict(raw, scoring_scope='segment', frame_score_batch_size=3), dataset)
         self.assertEqual(segment['scoring_scope'], 'segment')
         self.assertEqual(segment['frame_score_batch_size'], 1)
-        self.assertEqual(validate_params(dict(sample_id='sample', mode='compression'), dataset)['scoring_scope'], 'segment')
+        self.assertEqual(validate_params(dict(sample_id='sample', mode='compression'), dataset)['scoring_scope'], 'frame')
+        self.assertEqual(
+            validate_params(dict(sample_id='sample', mode='compression', scoring_strategy='summary'), dataset)['scoring_scope'],
+            'segment',
+        )
         for invalid in ('batch', None, True):
             with self.assertRaisesRegex(ValueError, 'scoring_scope'):
                 validate_params(dict(raw, scoring_scope=invalid), dataset)
@@ -83,7 +87,12 @@ class CompressionParameterTests(unittest.TestCase):
     def test_info_nucleus_and_rate_policy_validation(self):
         dataset = SimpleNamespace(get=lambda _: dict(conversations=[dict(question='q')]))
         base = dict(sample_id='sample', mode='compression')
-        self.assertEqual(validate_params(base, dataset)['rate_policy'], 'legacy')
+        defaults = validate_params(base, dataset)
+        self.assertEqual(defaults['scoring_strategy'], 'frame_info_nucleus')
+        self.assertEqual(defaults['scoring_scope'], 'frame')
+        self.assertEqual(defaults['rate_policy'], 'info_bottleneck')
+        self.assertEqual(defaults['compression_granularity'], 'head')
+        self.assertEqual(defaults['qa_decay'], 0.9)
         ib = validate_params(dict(base, scoring_strategy='frame_info_nucleus', scoring_scope='frame',
                                   frame_score_batch_size=4, compression_granularity='head',
                                   rate_policy='info_bottleneck', summarizer_model_path=' /unused '), dataset)
@@ -104,7 +113,7 @@ class CompressionParameterTests(unittest.TestCase):
     def test_compression_granularity_validation_and_default(self):
         dataset = SimpleNamespace(get=lambda _: dict(conversations=[dict(question='q')]))
         base = dict(sample_id='sample', mode='compression')
-        self.assertEqual(validate_params(base, dataset)['compression_granularity'], 'layer')
+        self.assertEqual(validate_params(base, dataset)['compression_granularity'], 'head')
         for mode in ('layer', 'head'):
             self.assertEqual(validate_params(dict(base, compression_granularity=mode), dataset)['compression_granularity'], mode)
         for invalid in ('heads', None, True, {}):
@@ -241,11 +250,12 @@ class CompressionParameterTests(unittest.TestCase):
                 self.assertNotEqual(key, service.cache_key(dict(params, dtype='float32')))
                 self.assertNotEqual(key, service.cache_key(dict(params, max_frames=1)))
                 self.assertNotEqual(key, service.cache_key(dict(params, compression_budget_tokens=700)))
-                self.assertNotEqual(key, service.cache_key(dict(params, compression_granularity='head')))
-                frame_params = dict(params, scoring_strategy='frame_mean_query', compression_granularity='head')
+                self.assertNotEqual(key, service.cache_key(dict(params, compression_granularity='layer')))
+                frame_params = dict(params, scoring_strategy='frame_mean_query', compression_granularity='head', scoring_scope='segment')
                 self.assertNotEqual(service.cache_key(frame_params), service.cache_key(dict(frame_params, scoring_scope='frame')))
                 self.assertNotEqual(service.cache_key(frame_params), service.cache_key(dict(frame_params, frame_score_batch_size=3)))
-                info_params = dict(params, scoring_strategy='frame_info_nucleus', compression_granularity='head')
+                info_params = dict(params, scoring_strategy='frame_info_nucleus', compression_granularity='head',
+                                   scoring_scope='segment', rate_policy='legacy')
                 self.assertNotEqual(service.cache_key(frame_params), service.cache_key(info_params))
                 self.assertNotEqual(service.cache_key(info_params), service.cache_key(dict(info_params, scoring_scope='frame')))
                 self.assertNotEqual(service.cache_key(info_params), service.cache_key(dict(info_params, rate_policy='info_bottleneck')))
@@ -592,7 +602,10 @@ class CompressionModelTests(unittest.TestCase):
     @torch.inference_mode()
     def test_default_original_flow_keeps_shared_indices_and_equal_payload(self):
         result = compare(self.observer, list(range(4)), self.frames, self.record,
-                         dict(self.params, compression_budget_tokens=10000), lambda *_: None, lambda: None)['compression_experiment']
+                         dict(self.params, compression_budget_tokens=10000,
+                              compression_granularity='layer', scoring_strategy='summary',
+                              scoring_scope='segment', rate_policy='legacy'),
+                         lambda *_: None, lambda: None)['compression_experiment']
         self.assertEqual(result['status'], 'complete')
         self.assertEqual(result['config']['compression_granularity'], 'layer')
         self.assertEqual(result['runs']['after']['cache']['compression_granularity'], 'layer')

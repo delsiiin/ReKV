@@ -353,16 +353,15 @@ python -m observation.plot_head_retrieval "results/rvs_observation/<任务ID>/re
 
 「Token 删除粒度」选择压缩后使用的流程：
 
-- **层级共享（原流程，默认）**：`compression_granularity="layer"`，跨 head 平均分数，每层每帧共享 token 索引。
-- **逐 KV head**：`compression_granularity="head"`，每个 KV head 以自己的帧内均分划分高低分区，以连续 KV、索引和 head offsets 紧凑存储，支持各 head 保留不同数量的 token。
+- **逐 KV head（默认）**：`compression_granularity="head"`，每个 KV head 独立划分高低分区，以连续 KV、索引和 head offsets 紧凑存储，支持各 head 保留不同数量的 token。
+- **层级共享（原流程）**：`compression_granularity="layer"`，跨 head 平均分数，每层每帧共享 token 索引。
 
 压缩前固定使用未压缩的矩形 KV 基线，所选粒度只作用于压缩后。预算触发、recent 保护、渐进降位和整帧淘汰规则共用原流程。结果缓存按粒度区分；实时进度及最终结果标题显示所选模式。`runs.before/after` 和每个 `timeline` 状态点记录 `compression_enabled`、`compression_granularity`，完整 JSON 可核对实际执行配置。
 
-「Token 评分策略」支持 `summary`（默认）、`frame_mean_query` 和 `frame_info_nucleus`。其中 `frame_mean_query` 使用每帧 RoPE 前 Q 均值计算 softmax 前分数并以均分为高低分区阈值；`frame_info_nucleus` 进一步结合帧内 Q 均值与方差（Tempered Log-MGF $\pi_t$）及 RoPE 前 Value 残差范数计算 Value-Innovation $\psi_t = \pi_t \|v_t - \bar{y}\|_2$，按无超参 Scheffé $L_1$ 均值准则划分高低分区（`method.compression_score="value_innovation_scheffe"`）。
-选择「帧均值 Query」或「信息核 Value-Innovation」后，层级共享和逐 KV head 两种粒度均显示「评分范围」开关，默认 **Segment 分段评分（原流程）**：
-使用视觉 EMA 和分段帧数确定边界，段内帧 Query 统计对整段 token 评分；
-层级共享聚合全部 heads，逐 KV head 仅聚合同一 GQA 组的 Q heads。
-切换为 **逐帧独立评分** 后，每帧只对本帧 token 评分，不运行分段器；head 聚合方式仍由所选粒度决定。
+「Token 评分策略」支持 `frame_info_nucleus`（默认）、`frame_mean_query` 和 `summary`。其中 `frame_mean_query` 使用每帧 RoPE 前 Q 均值计算 softmax 前分数并以均分为高低分区阈值；`frame_info_nucleus` 进一步结合帧内 Q 均值与方差（Tempered Log-MGF $\pi_t$）及 RoPE 前 Value 残差范数计算 Value-Innovation $\psi_t = \pi_t \|v_t - \bar{y}\|_2$，按无超参 Scheffé $L_1$ 均值准则划分高低分区（`method.compression_score="value_innovation_scheffe"`）。
+选择「信息核 Value-Innovation」或「帧均值 Query」后，层级共享和逐 KV head 两种粒度均显示「评分范围」开关，默认 **逐帧独立评分**（`scoring_scope="frame"`）：
+每帧只对本帧 token 评分，不运行分段器；head 聚合方式仍由所选粒度决定。
+切换为 **Segment 分段评分（原流程）**（`scoring_scope="segment"`）后，使用视觉 EMA 和分段帧数确定边界，段内帧 Query 统计对整段 token 评分；层级共享聚合全部 heads，逐 KV head 仅聚合同一 GQA 组的 Q heads。
 此时显示「评分批处理帧数 N」，默认 1，可设为任意正整数：累积 N 帧后统一评分、分区和检查预算，
 帧间评分仍独立；末尾不足 N 帧会在问答前提交。N 越大，常规评分提交间隔和临时 Q/K/V 工作内存可能增大；预算逐帧检查，达到阈值会提前提交。
 实时进度和结果标题显示批处理帧数，结果 JSON 的 `config.frame_score_batch_size` 记录配置，
@@ -374,13 +373,13 @@ Segment 模式及 `summary` 评分隐藏 N 设置，服务端按默认 1 归一�
 不计入持久 KV 预算。API `POST /api/jobs` 支持 `scoring_strategy`，配置、提交记录和结果 JSON 记录策略。
 评分异常按当前待处理帧全高分保留，OOM 和取消继续传播。两种免摘要策略的空间热图均位于普通观察页。
 
-「码率-失真策略」（API：`rate_policy`）支持 `legacy`（原启发式，默认）和 `info_bottleneck`（信息瓶颈下凸包）。当 `compression_granularity="head"` 且未开启 CPU 卸载时，`info_bottleneck` 利用对角 Fisher 敏感度、层历史 Welford 校准的一阶 Value 创新幅度与前缀惊奇度，在真实槽位释放字节空间构建率失真下凸包（Lower Convex Hull），在全局拉格朗日斜率下联合执行多档跳变降位（如 `16→4`、`8→0`，自动排除极少 token 槽位元数据体积倒增的无效打包），页面自动禁用仅作用于 `legacy` 策略的失真幂次与新颖度截断/幂次输入；当处于 `layer` 粒度或开启 CPU 卸载时自动回退原帧级预算控制，互不干扰。基线侧固定为未压缩且 `rate_policy="legacy"`。
+「码率-失真策略」（API：`rate_policy`）支持 `info_bottleneck`（信息瓶颈下凸包，默认）和 `legacy`（原启发式）。当 `compression_granularity="head"` 且未开启 CPU 卸载时，`info_bottleneck` 利用对角 Fisher 敏感度、层历史 Welford 校准的一阶 Value 创新幅度与前缀惊奇度，在真实槽位释放字节空间构建率失真下凸包（Lower Convex Hull），在全局拉格朗日斜率下联合执行多档跳变降位（如 `16→4`、`8→0`，自动排除极少 token 槽位元数据体积倒增的无效打包），页面自动禁用仅作用于 `legacy` 策略的失真幂次与新颖度截断/幂次输入；当处于 `layer` 粒度或开启 CPU 卸载时自动回退原帧级预算控制，互不干扰。基线侧固定为未压缩且 `rate_policy="legacy"`。
 
 结果包含：
 
 - **显存**：持久 KV 张量字节、编码前缀反量化工作内存（`encoding_prefix_working_bytes`）、编码结束时 `torch.cuda.memory_allocated`、全程 `max_memory_allocated` 分别比较；显示节省量、比例及可拖动的逐帧曲线。负的节省量表示增加。顶部卡片同时报告整帧淘汰数与逐 head 淘汰数（`evicted_head_frames`）以及 `head_bits`（`16/8/4/2/0`）分布。
 - **开销**：共 18 个互斥阶段，除原有阶段外新增 `encoding_prefix`（编码前缀反量化与整理）、`budget_planning`（金字塔预算规划）和 `head_budget_update`（逐 head 降位与淘汰融合更新），且 `frame_score_batch_size=1` 单次快速路径同样归入 `segment_commit` 子阶段。CUDA 在边界同步，父阶段扣除子阶段。
-- **金字塔参数与调度诊断**：`mode="compression"` 支持透传 `rate_policy`（默认 `"legacy"`，可选 `"info_bottleneck"`）、`qa_budget_tokens`、`qa_decay`（默认 0.9）、`distortion_exponent`（默认 1.25）、`novelty_clamp`（默认 4.0）和 `novelty_power`（默认 1.0），全部进入缓存指纹；`head` 粒度压缩结束后导出 `runs.after.head_rate_diagnostics`，展示各 `(Layer, KV Head)` 的位宽分布、均值新颖度、`r8`、`qa_prob`、`hits`，并在 `info_bottleneck` 策略下额外展示下凸包跳档次数（`hull_skips`）、均值前缀惊奇度（`mean_prefix_surprise`）、均值 Value 能量（`mean_val_energy`）及逐帧 `prefix_surprise` / `val_energy` / `target_bits`，支持下载完整 JSON。
+- **金字塔参数与调度诊断**：`mode="compression"` 支持透传 `rate_policy`（默认 `"info_bottleneck"`，可选 `"legacy"`）、`qa_budget_tokens`、`qa_decay`（默认 0.9）、`distortion_exponent`（默认 1.25）、`novelty_clamp`（默认 4.0）和 `novelty_power`（默认 1.0），全部进入缓存指纹；`head` 粒度压缩结束后导出 `runs.after.head_rate_diagnostics`，展示各 `(Layer, KV Head)` 的位宽分布、均值新颖度、`r8`、`qa_prob`、`hits`，并在 `info_bottleneck` 策略下额外展示下凸包跳档次数（`hull_skips`）、均值前缀惊奇度（`mean_prefix_surprise`）、均值 Value 能量（`mean_val_energy`）及逐帧 `prefix_surprise` / `val_energy` / `target_bits`，支持下载完整 JSON。
 - **每帧缓存状态与长视频增量快照**：支持按层和单个 **KV Head** 查看，区分「低分 token 剪枝」与「单 head 0-bit 淘汰」，并提供当前快照的 **`Layer × KV Head` 金字塔位宽分布矩阵**。当视频超过 64 帧时，后端对 `timeline` 自动启用增量帧状态（`frame_states_delta`，每 32 帧及末尾写入关键帧），避免 $O(T^2 \cdot L \cdot H)$ 的序列化与 JSON 体积膨胀；前端自动透明还原。
 - **问答激活同步**：多问题问答将各 `(layer, KV head)` 真实检索激活 `head_activations` 回写至 `record_activation`，与 `StreamingRuntime.ask()` 保持一致。
 - **回答**：支持勾选多个标注问题，或输入自定义问题（每行一个），合计 1–32 题。每侧只编码一次视频，在最后一帧后按列表顺序独立回答，共用视频缓存，不带入上一题的回答。通过问题下拉框切换压缩前后回答、命中帧及生成终止原因；参考答案只用于展示，不作为输入。
@@ -395,8 +394,8 @@ Segment 模式及 `summary` 评分隐藏 N 设置，服务端按默认 1 归一�
 计时不含模型加载和视频解码，属于单次、基线先执行的配对测量；首次 kernel 初始化会影响耗时。两侧测量前各自清理 allocator 缓存并重置峰值，避免把第一侧的显存峰值带到第二侧。预算过小会在对应侧显示错误；CUDA OOM 直接终止任务，不触发摘要重试，也不伪造节省值。取消任务不发布完整结果。
 
 API 沿用 `POST /api/jobs`，设置 `mode="compression"` 及 `compression_budget_tokens`、`compression_recent_frames`、`compression_topk`、`compression_max_segment_frames`。结果 `compression_experiment` 包含 `runs.before/after`、`memory`、`stages`、逐帧 `timeline` 和提交记录。JSON 导出包含全部口径和配置。缓存指纹包含压缩算法源码及参数，修改量化或策略代码后自动重新计算。
-`scoring_strategy` 为 `"frame_mean_query"` 或 `"frame_info_nucleus"` 时，`compression_granularity="layer"` 或 `"head"` 均可传
-`scoring_scope="segment"`（默认，原流程）或 `"frame"`（逐帧模式）。逐帧模式可传
+`scoring_strategy` 为 `"frame_info_nucleus"`（默认）或 `"frame_mean_query"` 时，`compression_granularity="layer"` 或 `"head"`（默认）均可传
+`scoring_scope="frame"`（默认，逐帧模式）或 `"segment"`（原流程）。逐帧模式可传
 `frame_score_batch_size`（正整数，默认 1）；两种模式、不同 `rate_policy` 以及逐帧模式的不同 N 使用不同结果缓存。
 
 压缩参数区的「摘要模型」提供主模型（默认）、LLaVA-OneVision 0.5B、自定义 OneVision 三种选择。

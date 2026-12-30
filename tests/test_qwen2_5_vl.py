@@ -289,7 +289,8 @@ class QwenSupportTests(unittest.TestCase):
                         budget_tokens=1200, recent_frames=1, topk=2, group_size=8,
                         min_segment_frames=2, max_segment_frames=2,
                         summary_max_new_tokens=2, max_new_tokens=2,
-                        scoring_strategy=strategy, compression_granularity=granularity)
+                        scoring_strategy=strategy, scoring_scope='segment',
+                        compression_granularity=granularity, rate_policy='legacy')
                     model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
                     proc = processor()
                     engine = Qwen2_5_VLEngine(asdict(config), model=model, processor=proc)

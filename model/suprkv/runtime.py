@@ -25,18 +25,18 @@ class StreamingConfig:
     summary_max_new_tokens: int = 256
     max_new_tokens: int = 256
     summarizer_model_path: str | None = None
-    scoring_strategy: str = 'summary'
-    compression_granularity: str = 'layer'
+    scoring_strategy: str = 'frame_info_nucleus'
+    compression_granularity: str = 'head'
     model_family: str = 'onevision'
     frame_score_batch_size: int = 1
-    scoring_scope: str = 'segment'
+    scoring_scope: str = 'frame'
     offload_enabled: bool = False
     qa_budget_tokens: int | None = None
     qa_decay: float = 0.9
     distortion_exponent: float = 1.25
     novelty_clamp: float = 4.0
     novelty_power: float = 1.0
-    rate_policy: str = 'legacy'
+    rate_policy: str = 'info_bottleneck'
 
     def __post_init__(self):
         if type(self.offload_enabled) is not bool:

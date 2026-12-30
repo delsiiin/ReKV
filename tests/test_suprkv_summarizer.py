@@ -60,7 +60,9 @@ class SummarizerTests(unittest.TestCase):
         self.small = OneVisionSummarizer(small, processor, DEFAULT_SUMMARIZER)
         self.config = StreamingConfig(device='cpu', group_size=8, budget_tokens=10000,
             recent_frames=1, topk=2, min_segment_frames=4, max_segment_frames=4,
-            summary_max_new_tokens=2, max_new_tokens=2, summarizer_model_path=DEFAULT_SUMMARIZER)
+            summary_max_new_tokens=2, max_new_tokens=2, summarizer_model_path=DEFAULT_SUMMARIZER,
+            scoring_strategy='summary', scoring_scope='segment',
+            compression_granularity='layer', rate_policy='legacy')
         self.image = np.full((56, 56, 3), 128, dtype=np.uint8)
 
     def engine(self, **updates):
@@ -161,6 +163,7 @@ class SummarizerTests(unittest.TestCase):
                 config = StreamingConfig(device='cpu', group_size=8, budget_tokens=10000,
                     recent_frames=1, topk=2, min_segment_frames=1, max_segment_frames=1,
                     scoring_strategy='frame_mean_query', compression_granularity=granularity,
+                    rate_policy='legacy',
                     frame_score_batch_size=3, max_new_tokens=2, scoring_scope='frame')
                 factory = lambda cfg: OneVisionEngine(cfg, model=self.model, processor=self.processor)
                 with StreamingRuntime(config, factory) as runtime:
@@ -372,7 +375,7 @@ class SummarizerTests(unittest.TestCase):
         params = dict(compression_budget_tokens=10000, compression_topk=2, compression_recent_frames=1,
             compression_max_segment_frames=2, segment_min_frames=2, segment_ema_alpha=.2,
             summary_max_new_tokens=2, max_new_tokens=2, question_index=0,
-            summarizer_model_path=DEFAULT_SUMMARIZER)
+            scoring_strategy='summary', summarizer_model_path=DEFAULT_SUMMARIZER)
         frames = [dict(index=i, timestamp=float(i)) for i in range(3)]
         with patch.object(OneVisionSummarizer, 'load', return_value=self.small) as load:
             result = compare(observer, [self.image]*3, frames,
@@ -416,21 +419,23 @@ class SummarizerTests(unittest.TestCase):
 
 class SummarizerConfigTests(unittest.TestCase):
     def test_scoring_scope_default_validation_forwarding_and_directories(self):
-        self.assertEqual(StreamingConfig().scoring_scope, 'segment')
+        self.assertEqual(StreamingConfig().scoring_scope, 'frame')
         for value in (None, True, '', 'batch'):
             with self.assertRaisesRegex(ValueError, 'scoring_scope'):
                 StreamingConfig(scoring_scope=value)
         for strategy, granularity in (('summary', 'head'), ('summary', 'layer')):
             with self.assertRaisesRegex(ValueError, 'requires'):
-                StreamingConfig(scoring_scope='frame', scoring_strategy=strategy, compression_granularity=granularity)
+                StreamingConfig(scoring_scope='frame', scoring_strategy=strategy, compression_granularity=granularity,
+                                rate_policy='legacy')
         parser = base.build_parser('suprkv')
         method = SuPrKVMethod()
         for granularity in ('layer', 'head'):
             base_args = ['--anno_path', 'unused.json', '--save_dir', 'unused',
                          '--scoring-strategy', 'frame_mean_query', '--compression-granularity', granularity]
             default_dir = method.result_dir(parser.parse_args(base_args), 'rvs_ego')
-            self.assertTrue(default_dir.endswith('/scoring_frame_mean_query'))
+            self.assertTrue(default_dir.endswith('/scoring_frame_mean_query/per_frame/batch_1'))
             self.assertEqual('/compression_head/' in default_dir, granularity == 'head')
+            seg_dir = default_dir.removesuffix('/per_frame/batch_1')
             for flag in ('--scoring_scope', '--scoring-scope'):
                 for scope in ('segment', 'frame'):
                     args = parser.parse_args([*base_args, flag, scope, '--frame-score-batch-size', '3'])
@@ -438,7 +443,7 @@ class SummarizerConfigTests(unittest.TestCase):
                                                    *method.worker_arguments(args)])
                     self.assertEqual(make_config(forwarded).scoring_scope, scope)
                     self.assertEqual(method.result_dir(args, 'rvs_ego'),
-                                     default_dir + ('/per_frame/batch_3' if scope == 'frame' else ''))
+                                     seg_dir + ('/per_frame/batch_3' if scope == 'frame' else ''))
 
     def test_frame_batch_configuration_and_result_isolation(self):
         method = SuPrKVMethod()
@@ -463,8 +468,9 @@ class SummarizerConfigTests(unittest.TestCase):
     def test_cli_forwarding_and_results(self):
         method = SuPrKVMethod()
         parser = base.build_parser('suprkv')
+        summary_flags = ['--scoring-strategy', 'summary', '--compression-granularity', 'layer']
         for flag in ('--summarizer-model-path', '--summarizer_model_path'):
-            args = parser.parse_args(['--anno_path', 'unused.json', '--save_dir', 'unused', flag, DEFAULT_SUMMARIZER])
+            args = parser.parse_args(['--anno_path', 'unused.json', '--save_dir', 'unused', *summary_flags, flag, DEFAULT_SUMMARIZER])
             config = make_config(args)
             self.assertEqual(config.summarizer_model_path, DEFAULT_SUMMARIZER)
             forwarded = parser.parse_args(['--anno_path', 'unused.json', '--save_dir', 'unused', *method.worker_arguments(args)])
@@ -483,16 +489,23 @@ class SummarizerConfigTests(unittest.TestCase):
         self.assertIsNone(positional.summarizer_model_path)
         dataset = SimpleNamespace(get=lambda _: dict(conversations=[dict(question='q')]))
         for path in (None, DEFAULT_SUMMARIZER, ' /local/model '):
-            params = validate_params(dict(sample_id='s', mode='compression', summarizer_model_path=path), dataset)
+            params = validate_params(dict(sample_id='s', mode='compression', scoring_strategy='summary',
+                                          summarizer_model_path=path), dataset)
             expected = path.strip() if path else None
             self.assertEqual(params['summarizer_model_path'], expected)
-            self.assertEqual(StreamingConfig(summarizer_model_path=path).summarizer_model_path, expected)
+            self.assertEqual(
+                StreamingConfig(scoring_strategy='summary', scoring_scope='segment',
+                                summarizer_model_path=path).summarizer_model_path,
+                expected,
+            )
         for path in ('', '  ', True, 5, [], {}):
             with self.subTest(path=path):
                 with self.assertRaises(ValueError):
-                    validate_params(dict(sample_id='s', mode='compression', summarizer_model_path=path), dataset)
+                    validate_params(dict(sample_id='s', mode='compression', scoring_strategy='summary',
+                                         summarizer_model_path=path), dataset)
                 with self.assertRaises(ValueError):
-                    StreamingConfig(summarizer_model_path=path)
+                    StreamingConfig(scoring_strategy='summary', scoring_scope='segment',
+                                    summarizer_model_path=path)
         normal = validate_params(dict(sample_id='s', summarizer_model_path=DEFAULT_SUMMARIZER), dataset)
         self.assertNotIn('summarizer_model_path', normal)
 

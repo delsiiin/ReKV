@@ -110,7 +110,7 @@ def run_pass(model, processor, images, frames, questions, config, compressed, pr
     summarizer = None
     load_seconds = 0.
     try:
-        if compressed and config.get('scoring_strategy', 'summary') == 'summary' and config.get('summarizer_model_path'):
+        if compressed and config.get('scoring_strategy', 'frame_info_nucleus') == 'summary' and config.get('summarizer_model_path'):
             check_cancel()
             began = time.perf_counter()
             device = model.model.language_model.get_input_embeddings().weight.device
@@ -176,9 +176,9 @@ def _run_pass(model, processor, images, frames, questions, config, compressed, p
     # baseline's cache layout and protected-capacity check independent of it.
     pass_config = dict(config, compression_enabled=compressed,
                        offload_enabled=config.get('offload_enabled', False) if compressed else False,
-                       scoring_scope=config.get('scoring_scope', 'segment') if compressed else 'segment',
-                       compression_granularity=config.get('compression_granularity', 'layer') if compressed else 'layer',
-                       rate_policy=config.get('rate_policy', 'legacy') if compressed else 'legacy')
+                       scoring_scope=config.get('scoring_scope', 'frame') if compressed else 'segment',
+                       compression_granularity=config.get('compression_granularity', 'head') if compressed else 'layer',
+                       rate_policy=config.get('rate_policy', 'info_bottleneck') if compressed else 'legacy')
     use_delta = bool(config.get('timeline_delta', len(frames) > TIMELINE_DELTA_THRESHOLD))
     with borrowed_engine(model, processor, pass_config, profiler, check_cancel, summarizer) as engine:
         timeline, commits = [], []
@@ -373,12 +373,23 @@ def compare(observation, images, frames, record, params, progress, check_cancel,
     trace_dir = artifact_dir if params.get('observe_head_retrieval') else None
     if params.get('observe_head_retrieval') and trace_dir is None:
         raise ValueError('Head retrieval observation requires an artifact directory')
+    granularity = params.get('compression_granularity', 'head')
+    offload_enabled = params.get('offload_enabled', False)
+    scoring_strategy = params.get('scoring_strategy', 'frame_info_nucleus')
+    scoring_scope = params.get(
+        'scoring_scope',
+        'frame' if scoring_strategy in ('frame_mean_query', 'frame_info_nucleus') else 'segment',
+    )
+    rate_policy = params.get(
+        'rate_policy',
+        'info_bottleneck' if (granularity == 'head' and not offload_enabled) else 'legacy',
+    )
     config = asdict(StreamingConfig(model_path=observation.model_path, device=observation.device,
-        scoring_strategy=params.get('scoring_strategy', 'summary'),
-        compression_granularity=params.get('compression_granularity', 'layer'),
+        scoring_strategy=scoring_strategy,
+        compression_granularity=granularity,
         frame_score_batch_size=params.get('frame_score_batch_size', 1),
-        scoring_scope=params.get('scoring_scope', 'segment'),
-        offload_enabled=params.get('offload_enabled', False),
+        scoring_scope=scoring_scope,
+        offload_enabled=offload_enabled,
         summarizer_model_path=params.get('summarizer_model_path'),
         budget_tokens=params['compression_budget_tokens'],
         qa_budget_tokens=params.get('qa_budget_tokens'),
@@ -389,7 +400,7 @@ def compare(observation, images, frames, record, params, progress, check_cancel,
         distortion_exponent=params.get('distortion_exponent', 1.25),
         novelty_clamp=params.get('novelty_clamp', 4.0),
         novelty_power=params.get('novelty_power', 1.0),
-        rate_policy=params.get('rate_policy', 'legacy'),
+        rate_policy=rate_policy,
         summary_max_new_tokens=params['summary_max_new_tokens'], max_new_tokens=params['max_new_tokens']))
     if 'timeline_delta' in params:
         config['timeline_delta'] = bool(params['timeline_delta'])
