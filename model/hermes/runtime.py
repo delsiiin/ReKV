@@ -499,8 +499,7 @@ class HermesOneVisionRuntime(HermesBaseRuntime):
         processor = LlavaOnevisionProcessor.from_pretrained(model_path)
         if hasattr(processor, 'tokenizer'):
             processor.tokenizer.padding_side = 'left'
-        dtype = torch.float32 if device == 'cpu' else torch.float16
-        model = load_pretrained(LlavaOnevisionForConditionalGeneration, model_path, device=device, dtype=dtype)
+        model = load_pretrained(LlavaOnevisionForConditionalGeneration, model_path, device=device)
         return cls(model, processor, config, max_new_tokens, streaming=streaming)
 
     def _system_prompt(self) -> str:
@@ -765,8 +764,7 @@ class HermesQwenVLRuntime(HermesBaseRuntime):
         from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2_5_VLProcessor
 
         processor = Qwen2_5_VLProcessor.from_pretrained(model_path)
-        dtype = torch.float32 if device == 'cpu' else torch.float16
-        model = load_pretrained(Qwen2_5_VLForConditionalGeneration, model_path, device=device, dtype=dtype)
+        model = load_pretrained(Qwen2_5_VLForConditionalGeneration, model_path, device=device)
         return cls(model, processor, config, max_new_tokens, sample_fps=sample_fps, streaming=streaming)
 
     def _system_prompt(self) -> str:

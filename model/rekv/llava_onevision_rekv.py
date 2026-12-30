@@ -118,7 +118,7 @@ def load_model(model_path='llava-hf/llava-onevision-qwen2-7b-ov-hf',
         'exc_block_size': n_frame_tokens,
         'pin_memory': True,
     }
-    model = load_pretrained(LlavaOneVision_ReKV, model_path, dtype=torch.float16)
+    model = load_pretrained(LlavaOneVision_ReKV, model_path)
     Abstract_ReKV.__init__(
         model,
         processor=processor,

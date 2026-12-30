@@ -129,7 +129,7 @@ def load_model(model_path='LanguageBind/Video-LLaVA-7B-hf', n_init=None, n_local
         'exc_block_size': n_frame_tokens,
         'pin_memory': True,
     }
-    model = load_pretrained(VideoLlava_ReKV, model_path, dtype=torch.float16)
+    model = load_pretrained(VideoLlava_ReKV, model_path)
     Abstract_ReKV.__init__(
         model,
         processor=processor,

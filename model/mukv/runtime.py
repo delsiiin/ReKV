@@ -53,8 +53,7 @@ class MuKVRuntime:
         from transformers import LlavaOnevisionForConditionalGeneration, LlavaOnevisionProcessor
 
         processor = LlavaOnevisionProcessor.from_pretrained(model_path)
-        dtype = torch.float32 if device == 'cpu' else torch.float16
-        model = load_pretrained(LlavaOnevisionForConditionalGeneration, model_path, device=device, dtype=dtype)
+        model = load_pretrained(LlavaOnevisionForConditionalGeneration, model_path, device=device)
         return cls(model, processor, config, max_new_tokens)
 
     @property

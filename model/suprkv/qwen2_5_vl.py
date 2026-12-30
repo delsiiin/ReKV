@@ -5,7 +5,6 @@ import time
 import torch
 from transformers import Qwen2_5_VLForConditionalGeneration, Qwen2_5_VLProcessor
 
-from model.loading import load_pretrained
 from observation.segments import SUMMARY_SYSTEM, summary_prompt
 from .onevision import OneVisionEngine
 from .profiling import measure, stage
@@ -129,20 +128,6 @@ class Qwen2_5_VLEngine(OneVisionEngine):
     model_class = Qwen2_5_VLForConditionalGeneration
     processor_class = Qwen2_5_VLProcessor
     summarizer_class = Qwen2_5_VLSummarizer
-
-    def _load_model(self, config):
-        processor = self.processor_class.from_pretrained(config['model_path'])
-        device = config['device']
-        if str(device) == 'cpu':
-            dtype = torch.float32
-        elif torch.cuda.is_bf16_supported():
-            dtype = torch.bfloat16
-        else:
-            dtype = torch.float16
-        model = load_pretrained(
-            self.model_class, config['model_path'], device=device,
-            dtype=dtype, attn_implementation='sdpa').eval()
-        return model, processor
 
     def _configure_position_bias(self):
         self.mrope_section = resolve_mrope_section(self.decoder, self.model.config)

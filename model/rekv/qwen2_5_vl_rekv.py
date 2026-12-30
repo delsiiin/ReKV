@@ -58,7 +58,7 @@ def load_model(model_path='Qwen/Qwen2.5-VL-7B-Instruct', n_init=None,
         raise ValueError('Require 1 <= chunk_size <= topk')
     processor = Qwen2_5_VLProcessor.from_pretrained(model_path)
     ids = processor.tokenizer(INITIAL_PROMPTS['qwen2_5_vl'], return_tensors='pt').input_ids
-    model = load_pretrained(Qwen2_5_VL_ReKV, model_path, dtype=torch.float16)
+    model = load_pretrained(Qwen2_5_VL_ReKV, model_path)
     Abstract_ReKV.__init__(
         model, processor=processor, n_frame_tokens=FRAME_TOKENS,
         init_prompt_ids=ids.to(model.get_input_embeddings().weight.device),

@@ -82,7 +82,7 @@ class StreamKVRuntime(StreamKVGeneration, Abstract_StreamKV):
     def load(cls, model_path, config=None):
         from transformers import LlavaOnevisionForConditionalGeneration, LlavaOnevisionProcessor
         processor = LlavaOnevisionProcessor.from_pretrained(model_path)
-        model = load_pretrained(LlavaOnevisionForConditionalGeneration, model_path, dtype=torch.float16)
+        model = load_pretrained(LlavaOnevisionForConditionalGeneration, model_path)
         return cls(model, processor, config)
 
     @property

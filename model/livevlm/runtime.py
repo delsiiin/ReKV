@@ -88,7 +88,7 @@ class LiveVLMRuntime:
     def load(cls, model_path, config, max_new_tokens=None):
         from transformers import LlavaOnevisionForConditionalGeneration, LlavaOnevisionProcessor
         processor = LlavaOnevisionProcessor.from_pretrained(model_path)
-        model = load_pretrained(LlavaOnevisionForConditionalGeneration, model_path, dtype=torch.float16,
+        model = load_pretrained(LlavaOnevisionForConditionalGeneration, model_path,
                                 attn_implementation={'vision_config': 'eager', 'text_config': 'sdpa'})
         return cls(model, processor, config, max_new_tokens)
 

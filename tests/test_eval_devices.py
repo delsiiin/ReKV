@@ -87,10 +87,15 @@ class EvalDeviceTests(unittest.TestCase):
 class SingleDeviceLoadingTests(unittest.TestCase):
     def test_shared_loader_preserves_explicit_single_device_and_rejects_auto(self):
         model_class = Mock()
-        for device, expected in ((None, 'cuda:0'), ('cuda', 'cuda:0'),
-                                 ('cuda:2', 'cuda:2'), ('cpu', 'cpu')):
-            load_pretrained(model_class, 'local', device=device, dtype=torch.float16)
-            self.assertEqual(model_class.from_pretrained.call_args.kwargs['device_map'], expected)
+        for device, expected_device, expected_dtype in (
+            (None, 'cuda:0', 'auto'), ('cuda', 'cuda:0', 'auto'),
+            ('cuda:2', 'cuda:2', 'auto'), ('cpu', 'cpu', torch.float32),
+        ):
+            load_pretrained(model_class, 'local', device=device)
+            self.assertEqual(model_class.from_pretrained.call_args.kwargs['device_map'], expected_device)
+            self.assertEqual(model_class.from_pretrained.call_args.kwargs['dtype'], expected_dtype)
+        load_pretrained(model_class, 'local', device='cpu', dtype=torch.bfloat16)
+        self.assertEqual(model_class.from_pretrained.call_args.kwargs['dtype'], torch.bfloat16)
         with self.assertRaises((ValueError, RuntimeError)):
             load_pretrained(model_class, 'local', device='auto')
 
@@ -130,7 +135,7 @@ class SingleDeviceLoadingTests(unittest.TestCase):
                     options = loader.call_args.kwargs
                     self.assertEqual(options['device_map'], 'cuda:0')
                     self.assertTrue(options['low_cpu_mem_usage'])
-                    self.assertEqual(options['dtype'], 'auto' if method_name == 'infinipot' else torch.float16)
+                    self.assertEqual(options['dtype'], 'auto')
                     if method_name == 'infinipot':
                         self.assertEqual(options['attn_implementation'], 'flash_attention_2')
                     elif method_name == 'suprkv':

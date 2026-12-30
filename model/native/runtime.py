@@ -21,8 +21,7 @@ class NativeRuntime:
     @classmethod
     def load(cls, model_name, model_path, *, device=None, max_new_tokens=None, sample_fps=None):
         # Import only the selected original backbone. Never import a ReKV loader or patch.
-        options = dict(device=device,
-                       dtype=torch.float32 if device == 'cpu' else torch.float16)
+        options = dict(device=device)
         family = model_family(model_name)
         if family == 'onevision':
             from transformers import LlavaOnevisionForConditionalGeneration, LlavaOnevisionProcessor

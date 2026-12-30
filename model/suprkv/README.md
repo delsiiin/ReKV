@@ -631,4 +631,4 @@ python -m unittest discover -s tests -v
 
 新增后端同样在调用方进程中加载一次模型，按 `append_frame → ask（完成回答）→ append_frame` 顺序执行。与原 ReKV 的主要区别是新增后端将压缩缓存保留在 GPU，按预算执行量化和淘汰。旧版新增后端的 `ask_async()`、延迟取结果的 `answer()`、队列和超时配置已移除；改用同步 `ask()`。
 
-模型直接加载时默认使用 FP16；observation 网页注入的模型可使用 FP16、BF16 或 FP32。sink、recent、评分暂存与未压缩帧保留模型 dtype，反量化恢复同一 dtype。FP32 使用 PyTorch attention，CUDA 上的 FP16/BF16 使用现有 Triton attention。预算仍以 FP16-token 等价字节定义，FP32 张量按实际 4 字节计入账本。`bits`/`bit_order` 中的兼容键 `16` 表示未量化状态，真实浮点精度由 `cache_dtype` 或 `full_precision_dtype` 指明。
+模型直接加载时默认按 checkpoint `config.json` 中定义的精度（`dtype='auto'`；CPU 上回退为 FP32）加载；observation 网页注入的模型可使用 FP16、BF16 或 FP32。sink、recent、评分暂存与未压缩帧保留模型 dtype，反量化恢复同一 dtype。FP32 使用 PyTorch attention，CUDA 上的 FP16/BF16 使用现有 Triton attention。预算仍以 FP16-token 等价字节定义，FP32 张量按实际 4 字节计入账本。`bits`/`bit_order` 中的兼容键 `16` 表示未量化状态，真实浮点精度由 `cache_dtype` 或 `full_precision_dtype` 指明。

@@ -50,7 +50,7 @@ class OneVisionSummarizer:
         self.decoder_context = decoder_context
 
     @classmethod
-    def load(cls, model_path, device, dtype):
+    def load(cls, model_path, device, dtype='auto'):
         try:
             processor = LlavaOnevisionProcessor.from_pretrained(model_path)
             model = load_pretrained(LlavaOnevisionForConditionalGeneration,

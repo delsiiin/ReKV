@@ -165,10 +165,8 @@ class OneVisionEngine:
 
     def _load_model(self, config):
         processor = self.processor_class.from_pretrained(config['model_path'])
-        device = config['device']
         model = load_pretrained(
-            self.model_class, config['model_path'], device=device,
-            dtype=torch.float32 if str(device) == 'cpu' else torch.float16,
+            self.model_class, config['model_path'], device=config['device'],
             attn_implementation='sdpa').eval()
         return model, processor
 
