@@ -1,4 +1,5 @@
 """Reusable materializations of the resident, compressed video prefix."""
+import numpy as np
 import torch
 import weakref
 
@@ -6,6 +7,118 @@ from .attention import EncodeLayer, EncodingKV
 from .packed_attention import HeadwiseRotaryCache
 from .encoding_attention import EncodingSegments, CachedLayerEncodingPlan
 from .rotary import mrope_section_of, rotate_at
+
+
+class _HeadSegBuffer:
+    """Incremental C-contiguous int64 segment descriptor buffer for one (layer, head).
+
+    Each active row holds `[kp, vp, n, local_offset, kt, kd, vt, vd]`, where `local_offset`
+    is the cumulative token offset relative to the end of the text sink for this head.
+    """
+    __slots__ = ('arr', 'count', 'total_tokens', 'max_n', 'fids', 'fid_to_slot', 'dirty_full')
+
+    def __init__(self, cap=32):
+        self.arr = np.empty((cap, 8), dtype=np.int64)
+        self.count = 0
+        self.total_tokens = 0
+        self.max_n = 0
+        self.fids: list[int] = []
+        self.fid_to_slot: dict[int, int] = {}
+        self.dirty_full = False
+
+    def _ensure_cap(self, need):
+        cap = self.arr.shape[0]
+        if need <= cap:
+            return
+        new_cap = cap
+        while new_cap < need:
+            new_cap *= 2
+        new_arr = np.empty((new_cap, 8), dtype=np.int64)
+        if self.count:
+            new_arr[:self.count] = self.arr[:self.count]
+        self.arr = new_arr
+
+    def set_segment(self, fid, row7):
+        """Insert or update a segment with `n > 0`. Returns True if out-of-order insert requires sort."""
+        if self.dirty_full:
+            return False
+        kp, vp, n, kt, kd, vt, vd = row7
+        slot = self.fid_to_slot.get(fid)
+        if slot is not None:
+            old_n = int(self.arr[slot, 2])
+            loc_off = int(self.arr[slot, 3])
+            self.arr[slot] = (kp, vp, n, loc_off, kt, kd, vt, vd)
+            if n != old_n:
+                delta = n - old_n
+                self.total_tokens += delta
+                if slot + 1 < self.count:
+                    self.arr[slot + 1:self.count, 3] += delta
+                if n >= self.max_n:
+                    self.max_n = n
+                elif old_n == self.max_n:
+                    self.max_n = int(self.arr[:self.count, 2].max()) if self.count else 0
+            return False
+        if self.count == 0 or fid > self.fids[-1]:
+            slot = self.count
+            self._ensure_cap(slot + 1)
+            self.arr[slot] = (kp, vp, n, self.total_tokens, kt, kd, vt, vd)
+            self.fids.append(fid)
+            self.fid_to_slot[fid] = slot
+            self.count = slot + 1
+            self.total_tokens += n
+            if n > self.max_n:
+                self.max_n = n
+            return False
+        self.dirty_full = True
+        return True
+
+    def remove_segment(self, fid):
+        if self.dirty_full:
+            return
+        slot = self.fid_to_slot.pop(fid, None)
+        if slot is None:
+            return
+        old_n = int(self.arr[slot, 2])
+        last = self.count - 1
+        if slot < last:
+            self.arr[slot:last] = self.arr[slot + 1:self.count]
+            self.arr[slot:last, 3] -= old_n
+            del self.fids[slot]
+            fids = self.fids
+            f2s = self.fid_to_slot
+            for i in range(slot, last):
+                f2s[fids[i]] = i
+        else:
+            self.fids.pop()
+        self.count = last
+        self.total_tokens -= old_n
+        if last == 0:
+            self.max_n = 0
+        elif old_n == self.max_n:
+            self.max_n = int(self.arr[:last, 2].max())
+
+    def rebuild_from(self, meta_map):
+        n_items = len(meta_map)
+        self._ensure_cap(max(1, n_items))
+        self.fids.clear()
+        self.fid_to_slot.clear()
+        arr = self.arr
+        slot = 0
+        off = 0
+        max_n = 0
+        for fid, (kp, vp, n, kt, kd, vt, vd) in meta_map.items():
+            if n:
+                arr[slot] = (kp, vp, n, off, kt, kd, vt, vd)
+                self.fids.append(fid)
+                self.fid_to_slot[fid] = slot
+                slot += 1
+                off += n
+                if n > max_n:
+                    max_n = n
+        self.count = slot
+        self.total_tokens = off
+        self.max_n = max_n
+        self.dirty_full = False
 
 
 def _part_nbytes(part):
@@ -29,12 +142,16 @@ class EncodingPrefix:
         self._stashed_by_frame = {}
         self._sink_cache = None  # (id(sink), tuple[tuple[(sk_h, sv_h), ...], ...])
         self._cache_ref = None
-        # Incremental per-(layer, head) ordered maps: dict[fid, (k, v)] and cached raw copy metadata
-        # (kp, vp, n, kt, kd, vt, vd) for O(1) CachedLayerEncodingPlan assembly.
+        # Incremental per-(layer, head) ordered maps: dict[fid, (k, v)], raw metadata,
+        # and C-contiguous numpy descriptor buffers for O(1) batched GPU plan assembly.
         self._lh_maps: list[list[dict]] = []
         self._lh_meta: list[list[dict]] = []
+        self._lh_bufs: list[list[_HeadSegBuffer]] = []
         self._layer_seg_dirty: list[bool] = []
         self._layer_seg_cache: list[object] = []
+        self._seg_hist_stage: torch.Tensor | None = None
+        self._seg_head_stage: torch.Tensor | None = None
+        self._seg_stage_event: object = None
         self._lh_noncompact: set[int] = set()  # frame_ids whose entries are non-compact
         self._lh_last_fid = -1
         self._lh_needs_sort = False
@@ -55,6 +172,7 @@ class EncodingPrefix:
         self._stashed_by_frame.clear()
         self._lh_maps.clear()
         self._lh_meta.clear()
+        self._lh_bufs.clear()
         self._layer_seg_dirty.clear()
         self._layer_seg_cache.clear()
         self._lh_noncompact.clear()
@@ -77,6 +195,11 @@ class EncodingPrefix:
         self._frames = None
         self._cache_ref = None
         self._sink_cache = None
+        if self._seg_stage_event is not None:
+            self._seg_stage_event.synchronize()
+            self._seg_stage_event = None
+        self._seg_hist_stage = None
+        self._seg_head_stage = None
         self._reset_materialized()
         self._reset_encoding_epoch()
 
@@ -84,10 +207,12 @@ class EncodingPrefix:
         self._lh_noncompact.discard(frame_id)
         for l_idx, layer_maps in enumerate(self._lh_maps):
             meta_maps = self._lh_meta[l_idx]
+            bufs = self._lh_bufs[l_idx]
             changed = False
             for h, hmap in enumerate(layer_maps):
                 if hmap.pop(frame_id, None) is not None:
                     meta_maps[h].pop(frame_id, None)
+                    bufs[h].remove_segment(frame_id)
                     changed = True
             if changed:
                 self._layer_seg_dirty[l_idx] = True
@@ -96,12 +221,14 @@ class EncodingPrefix:
         while len(self._lh_maps) <= layer:
             self._lh_maps.append([{} for _ in range(num_heads)])
             self._lh_meta.append([{} for _ in range(num_heads)])
+            self._lh_bufs.append([_HeadSegBuffer() for _ in range(num_heads)])
             self._layer_seg_dirty.append(True)
             self._layer_seg_cache.append(None)
         if len(self._lh_maps[layer]) < num_heads:
             extra = num_heads - len(self._lh_maps[layer])
             self._lh_maps[layer].extend({} for _ in range(extra))
             self._lh_meta[layer].extend({} for _ in range(extra))
+            self._lh_bufs[layer].extend(_HeadSegBuffer() for _ in range(extra))
             self._layer_seg_dirty[layer] = True
 
     def _lh_update(self, frame_id, layer, entry, parts):
@@ -109,6 +236,7 @@ class EncodingPrefix:
         self._lh_ensure_shape(layer, num_heads)
         layer_maps = self._lh_maps[layer]
         meta_maps = self._lh_meta[layer]
+        bufs = self._lh_bufs[layer]
         is_new_fid = frame_id not in layer_maps[0] and all(frame_id not in m for m in layer_maps)
         if is_new_fid:
             if frame_id < self._lh_last_fid:
@@ -123,16 +251,20 @@ class EncodingPrefix:
             if n > 0:
                 for h in range(num_heads):
                     kh, vh = k[h:h+1], v[h:h+1]
-                    layer_maps[h][frame_id] = (kh, vh)
-                    meta_maps[h][frame_id] = (
+                    row7 = (
                         kh.data_ptr(), vh.data_ptr(), n,
                         kh.stride(-2), kh.stride(-1), vh.stride(-2), vh.stride(-1),
                     )
+                    layer_maps[h][frame_id] = (kh, vh)
+                    meta_maps[h][frame_id] = row7
+                    if bufs[h].set_segment(frame_id, row7):
+                        self._lh_needs_sort = True
                 changed = True
             else:
                 for h in range(num_heads):
                     if layer_maps[h].pop(frame_id, None) is not None:
                         meta_maps[h].pop(frame_id, None)
+                        bufs[h].remove_segment(frame_id)
                         changed = True
         else:
             self._lh_noncompact.discard(frame_id)
@@ -142,15 +274,19 @@ class EncodingPrefix:
                 if n > 0:
                     prev = layer_maps[h].get(frame_id)
                     if prev is None or prev[0] is not k or prev[1] is not v:
-                        layer_maps[h][frame_id] = (k, v)
-                        meta_maps[h][frame_id] = (
+                        row7 = (
                             k.data_ptr(), v.data_ptr(), n,
                             k.stride(-2), k.stride(-1), v.stride(-2), v.stride(-1),
                         )
+                        layer_maps[h][frame_id] = (k, v)
+                        meta_maps[h][frame_id] = row7
+                        if bufs[h].set_segment(frame_id, row7):
+                            self._lh_needs_sort = True
                         changed = True
                 else:
                     if layer_maps[h].pop(frame_id, None) is not None:
                         meta_maps[h].pop(frame_id, None)
+                        bufs[h].remove_segment(frame_id)
                         changed = True
         if changed:
             self._layer_seg_dirty[layer] = True
@@ -336,7 +472,7 @@ class EncodingPrefix:
             self._enc_anchor_pos = cursor
             return
 
-        tier2_headroom = min(8 * frame_tokens, max_hist // 4)
+        tier2_headroom = max_hist // 4
         target_cap = max(0, max_hist - tier2_headroom)
         num_layers = len(cache.sink)
         # Keep the newest resident frames whose surviving tokens fit within target_cap,
@@ -630,6 +766,7 @@ class EncodingPrefix:
     def _resort_lh_maps(self):
         for l_idx, layer_maps in enumerate(self._lh_maps):
             meta_maps = self._lh_meta[l_idx]
+            bufs = self._lh_bufs[l_idx]
             changed = False
             for h, hmap in enumerate(layer_maps):
                 if len(hmap) > 1:
@@ -637,65 +774,137 @@ class EncodingPrefix:
                     layer_maps[h] = {k: hmap[k] for k in keys}
                     mmap = meta_maps[h]
                     meta_maps[h] = {k: mmap[k] for k in keys}
+                    bufs[h].dirty_full = True
                     changed = True
             if changed:
                 self._layer_seg_dirty[l_idx] = True
         self._lh_needs_sort = False
+
+    def _ensure_seg_staging(self, need_hist, need_head):
+        if self._seg_stage_event is not None:
+            self._seg_stage_event.synchronize()
+        if self._seg_hist_stage is None or self._seg_hist_stage.shape[0] < need_hist:
+            cap = max(256, need_hist + need_hist // 2)
+            try:
+                self._seg_hist_stage = torch.empty((cap, 8), dtype=torch.int64, pin_memory=True)
+            except RuntimeError:
+                self._seg_hist_stage = torch.empty((cap, 8), dtype=torch.int64)
+        if self._seg_head_stage is None or self._seg_head_stage.shape[0] < need_head:
+            cap_h = max(32, need_head + need_head // 2)
+            try:
+                self._seg_head_stage = torch.empty((cap_h, 8), dtype=torch.int64, pin_memory=True)
+            except RuntimeError:
+                self._seg_head_stage = torch.empty((cap_h, 8), dtype=torch.int64)
+        return self._seg_hist_stage, self._seg_head_stage
+
+    def _build_layer_segments_batch(self, dirty_layers, sink, sink_heads_all, sink_meta_all, cur_frame_tokens):
+        """Assemble CachedLayerEncodingPlan for all dirty layers in one batched H2D copy per device."""
+        by_device: dict[torch.device, list[int]] = {}
+        for layer in dirty_layers:
+            by_device.setdefault(sink[layer][0].device, []).append(layer)
+        for device, layers in by_device.items():
+            total_hist = 0
+            total_head = 0
+            for layer in layers:
+                num_heads = sink[layer][0].shape[0]
+                bufs = self._lh_bufs[layer]
+                meta_maps = self._lh_meta[layer]
+                sink_meta_l = sink_meta_all[layer]
+                total_head += num_heads
+                for h in range(num_heads):
+                    buf = bufs[h]
+                    if buf.dirty_full:
+                        buf.rebuild_from(meta_maps[h])
+                    total_hist += buf.count + (1 if sink_meta_l[h][2] else 0)
+            hist_stage, head_stage = self._ensure_seg_staging(max(1, total_hist), max(1, total_head))
+            hist_np = hist_stage.numpy()
+            head_np = head_stage.numpy()
+            head_np[:total_head].fill(0)
+            hist_cur = 0
+            head_cur = 0
+            layer_meta = []
+            for layer in layers:
+                sink_k = sink[layer][0]
+                num_heads = sink_k.shape[0]
+                bufs = self._lh_bufs[layer]
+                sink_meta_l = sink_meta_all[layer]
+                l_hist_start = hist_cur
+                l_head_start = head_cur
+                offset = 0
+                longest = 0
+                for h in range(num_heads):
+                    start = offset
+                    kp, vp, sn, kt, kd, vt, vd = sink_meta_l[h]
+                    if sn:
+                        hist_np[hist_cur] = (kp, vp, sn, offset, kt, kd, vt, vd)
+                        hist_cur += 1
+                        offset += sn
+                        if sn > longest:
+                            longest = sn
+                    buf = bufs[h]
+                    c = buf.count
+                    if c:
+                        dst = hist_np[hist_cur:hist_cur + c]
+                        dst[:] = buf.arr[:c]
+                        if offset:
+                            dst[:, 3] += offset
+                        hist_cur += c
+                        offset += buf.total_tokens
+                        if buf.max_n > longest:
+                            longest = buf.max_n
+                    head_np[head_cur, 2] = offset - start
+                    head_np[head_cur, 3] = start
+                    head_cur += 1
+                    offset += cur_frame_tokens
+                layer_meta.append((
+                    layer, l_head_start, head_cur, l_hist_start, hist_cur,
+                    num_heads, offset, longest, sink_k.dtype, sink_k.shape[-1], int(sink_k.shape[1]),
+                ))
+            with torch.cuda.device(device):
+                head_gpu = head_stage[:total_head].to(device, non_blocking=True)
+                hist_gpu = (
+                    hist_stage[:total_hist].to(device, non_blocking=True)
+                    if total_hist else torch.empty((0, 8), dtype=torch.int64, device=device)
+                )
+                ev = torch.cuda.Event()
+                ev.record()
+                self._seg_stage_event = ev
+            for (layer, hs0, hs1, ss0, ss1, num_heads, total_tok, longest, dtype, dim, sink_tok) in layer_meta:
+                plan = CachedLayerEncodingPlan(
+                    head_desc=head_gpu[hs0:hs1],
+                    hist_desc=hist_gpu[ss0:ss1],
+                    num_hist=ss1 - ss0,
+                    num_kv_heads=num_heads,
+                    total_tokens=total_tok,
+                    longest=longest,
+                    frame_tokens=cur_frame_tokens,
+                    device=device,
+                    dtype=dtype,
+                    dim=dim,
+                    sink_tokens=sink_tok,
+                )
+                sink_h = sink_heads_all[layer]
+                layer_maps = self._lh_maps[layer]
+                past = HeadwiseRotaryCache(
+                    tuple(EncodingSegments((sink_h[h],) + tuple(layer_maps[h].values())) for h in range(num_heads)),
+                    encoding_plan=plan,
+                )
+                self._layer_seg_cache[layer] = (plan, past)
+                self._layer_seg_dirty[layer] = False
 
     def _get_layer_segments_cache(self, layer, sink_k, sink_h, sink_meta_l, cur_frame_tokens):
         cached = self._layer_seg_cache[layer]
         if (not self._layer_seg_dirty[layer] and cached is not None
                 and cached[0].frame_tokens == cur_frame_tokens):
             return cached[1]
-        num_heads = sink_k.shape[0]
-        layer_maps = self._lh_maps[layer]
-        meta_maps = self._lh_meta[layer]
-        head_descs = []
-        hist_descs = []
-        offset = 0
-        longest = 0
-        for h in range(num_heads):
-            start = offset
-            kp, vp, n, kt, kd, vt, vd = sink_meta_l[h]
-            if n:
-                hist_descs.append((kp, vp, n, offset, kt, kd, vt, vd))
-                offset += n
-                if n > longest:
-                    longest = n
-            for kp, vp, n, kt, kd, vt, vd in meta_maps[h].values():
-                if n:
-                    hist_descs.append((kp, vp, n, offset, kt, kd, vt, vd))
-                    offset += n
-                    if n > longest:
-                        longest = n
-            head_descs.append((0, 0, offset - start, start, 0, 0, 0, 0))
-            offset += cur_frame_tokens
-        device = sink_k.device
-        head_desc_t = torch.tensor(head_descs, dtype=torch.int64, device=device)
-        hist_desc_t = (
-            torch.tensor(hist_descs, dtype=torch.int64, device=device)
-            if hist_descs else torch.empty((0, 8), dtype=torch.int64, device=device)
-        )
-        plan = CachedLayerEncodingPlan(
-            head_desc=head_desc_t,
-            hist_desc=hist_desc_t,
-            num_hist=len(hist_descs),
-            num_kv_heads=num_heads,
-            total_tokens=offset,
-            longest=longest,
-            frame_tokens=cur_frame_tokens,
-            device=device,
-            dtype=sink_k.dtype,
-            dim=sink_k.shape[-1],
-            sink_tokens=int(sink_k.shape[1]),
-        )
-        past = HeadwiseRotaryCache(
-            tuple(EncodingSegments((sink_h[h],) + tuple(layer_maps[h].values())) for h in range(num_heads)),
-            encoding_plan=plan,
-        )
-        self._layer_seg_cache[layer] = (plan, past)
-        self._layer_seg_dirty[layer] = False
-        return past
+        sink_stub = [None] * (layer + 1)
+        sink_stub[layer] = (sink_k, sink_k)
+        sink_h_stub = [None] * (layer + 1)
+        sink_h_stub[layer] = sink_h
+        sink_m_stub = [None] * (layer + 1)
+        sink_m_stub[layer] = sink_meta_l
+        self._build_layer_segments_batch([layer], sink_stub, sink_h_stub, sink_m_stub, cur_frame_tokens)
+        return self._layer_seg_cache[layer][1]
 
     def contexts(self, cache, *, capture_scores, capture_frame_query, positions=None,
                  max_position_embeddings=None, position_bias=None,
@@ -732,6 +941,8 @@ class EncodingPrefix:
         contexts = []
         has_any_compact = bool(frames) and len(self._lh_noncompact) < len(frames)
         cur_frame_tokens = (int(positions.shape[-1]) if positions is not None else frame_tokens)
+        use_seg_flags = []
+        dirty_seg_layers = []
         for layer, (sink_k, sink_v) in enumerate(cache.sink):
             want_batched_surprise = (
                 capture_prefix_surprise
@@ -749,12 +960,22 @@ class EncodingPrefix:
                     or want_batched_surprise
                 )
             )
+            use_seg_flags.append(use_segments)
             if use_segments:
                 if want_batched_surprise:
                     self._lh_ensure_shape(layer, sink_k.shape[0])
                 if cur_frame_tokens is not None and cur_frame_tokens > 0:
-                    past = self._get_layer_segments_cache(
-                        layer, sink_k, sink_heads_all[layer], sink_meta_all[layer], cur_frame_tokens)
+                    cached = self._layer_seg_cache[layer]
+                    if (self._layer_seg_dirty[layer] or cached is None
+                            or cached[0].frame_tokens != cur_frame_tokens):
+                        dirty_seg_layers.append(layer)
+        if dirty_seg_layers:
+            self._build_layer_segments_batch(
+                dirty_seg_layers, cache.sink, sink_heads_all, sink_meta_all, cur_frame_tokens)
+        for layer, (sink_k, sink_v) in enumerate(cache.sink):
+            if use_seg_flags[layer]:
+                if cur_frame_tokens is not None and cur_frame_tokens > 0:
+                    past = self._layer_seg_cache[layer][1]
                 else:
                     sink_h = sink_heads_all[layer]
                     layer_maps = self._lh_maps[layer]
