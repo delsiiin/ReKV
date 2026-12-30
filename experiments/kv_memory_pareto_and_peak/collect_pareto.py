@@ -289,8 +289,8 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "qa_budget_tokens": 2048,
             "profile_id": "suprkv_2k",
             "result_candidates": [
-                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_2048/qa_budget_2048/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
-                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_2048/qa_budget_2048/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_2048/qa_budget_2048/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_2048/qa_budget_2048/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/results.json",
             ],
         },
         {
@@ -302,10 +302,10 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "budget_tokens": 4096,
             "qa_budget_tokens": 4096,
             "profile_id": "suprkv_4k",
-            "stats_jsonl": repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_4096/qa_budget_4096/compression_head/scoring_frame_mean_query/per_frame/batch_1/1_0.stats.jsonl",
+            "stats_jsonl": repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_4096/qa_budget_4096/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/1_0.stats.jsonl",
             "result_candidates": [
-                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_4096/qa_budget_4096/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
-                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_4096/qa_budget_4096/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_4096/qa_budget_4096/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_4096/qa_budget_4096/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/results.json",
             ],
         },
         {
@@ -317,9 +317,10 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "budget_tokens": 6144,
             "qa_budget_tokens": 6144,
             "profile_id": "suprkv_6k",
+            "stats_jsonl": repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_6144/qa_budget_6144/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/1_0.stats.jsonl",
             "result_candidates": [
-                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_6144/qa_budget_6144/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
-                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_6144/qa_budget_6144/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_6144/qa_budget_6144/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_6144/qa_budget_6144/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/results.json",
             ],
         },
         {
@@ -331,10 +332,10 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "budget_tokens": 8192,
             "qa_budget_tokens": 8192,
             "profile_id": "suprkv_8k",
-            "stats_jsonl": repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/qa_budget_8192/compression_head/scoring_frame_mean_query/per_frame/batch_1/1_0.stats.jsonl",
+            "stats_jsonl": repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/qa_budget_8192/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/1_0.stats.jsonl",
             "result_candidates": [
-                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/qa_budget_8192/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
-                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/qa_budget_8192/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/qa_budget_8192/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_8192/qa_budget_8192/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/results.json",
             ],
         },
         {
@@ -347,8 +348,8 @@ def collect(output_dir: Path, overrides_path: Path) -> Path:
             "qa_budget_tokens": 10240,
             "profile_id": "suprkv_10k",
             "result_candidates": [
-                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_10240/qa_budget_10240/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
-                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_10240/qa_budget_10240/compression_head/scoring_frame_mean_query/per_frame/batch_1/results.json",
+                local_runs / "results/suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_10240/qa_budget_10240/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/results.json",
+                repo_results / "suprkv/llava_ov_7b/rvs_ego/64-0.5/budget_10240/qa_budget_10240/compression_head/rate_info_bottleneck/scoring_frame_info_nucleus/per_frame/batch_1/results.json",
             ],
         },
         {

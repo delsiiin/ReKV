@@ -7,8 +7,8 @@
 - **统一模型与数据集**：固定为 `--model llava_ov_7b`、`--dataset rvs_ego`。
 - **方法配置**：
   - `rekv`、`streamkv`、`infinipot`、`streamingtom`、`livevlm`、`mukv`、`hermes` 完全遵循 `run_methods.sh` 中的默认参数（例如 `livevlm --cache_size 12000`、`infinipot --sample_fps 2 --block_size 31 --compress_frame_num 21 --max_frames_num 768`、`streamingtom` 默认无界 OQM、`mukv --granularities 49,196,784 --keep_ratio_{49,196,784} 0.1/0.1/0.8`、`hermes --kv_size 6000 --encode_chunk_size 16` 等）。
-  - `suprkv` 除 `budget_tokens` 与同步缩放的 `qa_budget_tokens`（扫描 `2048 / 4096 / 6144 / 8192 / 10240`，即 `2K / 4K / 6K / 8K / 10K`）外，其余参数完全遵循 `run_methods.sh` 中的 `suprkv_args`（包含渐进式金字塔压缩参数 `--distortion_exponent 1.25`、`--novelty_clamp 4.0`、`--novelty_power 1`、默认 `--qa_decay 0.9`、`--scoring_scope frame` 默认 `batch_1`）。
-  - 右子图测量全部方法随输入帧数增至 `3,000` 帧（`0.5 FPS`，含 `native` 全上下文推理基线至实测 OOM 点）的峰值显存与 CPU 卸载内存；其中右图 `SuPr-KV` 曲线默认展示 `budget_tokens = qa_budget_tokens = 4096`（`4K`，对齐 `run_methods.sh` 默认值）的实测数据（可通过 `--suprkv-peak-profile` 切换）。
+  - `suprkv` 除 `budget_tokens` 与同步缩放的 `qa_budget_tokens`（扫描 `2048 / 4096 / 6144 / 8192 / 10240`，即 `2K / 4K / 6K / 8K / 10K`）外，其余参数完全遵循当前默认模式及 `run_methods.sh` 中的 `suprkv_args`（`--scoring_strategy frame_info_nucleus`、`--scoring_scope frame` 默认 `batch_1`、`--rate_policy info_bottleneck`、`--qa_decay 0.9`、`--compression-granularity head`）。
+  - 右子图测量全部方法随输入帧数增至 `3,000` 帧（`0.5 FPS`，含 `native` 全上下文推理基线至实测 OOM 点）的峰值显存与 CPU 卸载内存；左右子图默认均展示 `SuPr-KV` `budget_tokens = qa_budget_tokens = 6144`（`6K`）档位的实测数据（可通过 `--suprkv-pareto-profiles` 与 `--suprkv-peak-profile` 切换）。
 - **单卡 / 多卡隔离实测**：`collect_peak_memory` 通过 `--gpus` 支持任意 1 张或多张 GPU，为每张 GPU 维护独立单进程任务队列（每卡同一时刻仅运行 1 个子进程），互不干扰显存峰值统计。
 
 ## 2. 复现命令与参数说明（在仓库根目录 `/home/zmw/ReKV` 执行）
@@ -74,7 +74,8 @@
     [--pareto-json <路径>] \
     [--peak-json <路径>] \
     [--out-base <输出前缀>] \
-    [--suprkv-peak-profile suprkv_4k] \
+    [--suprkv-pareto-profiles suprkv_6k] \
+    [--suprkv-peak-profile suprkv_6k] \
     [--show-pending-kv-guides | --hide-pending-kv-guides]
 ```
 
@@ -83,7 +84,8 @@
 | `--pareto-json` | `outputs/pareto_rvs_ego_kv_hour.json` | 左子图数据文件。 |
 | `--peak-json` | `outputs/peak_memory_vs_frames.json` | 右子图数据文件。 |
 | `--out-base` | `outputs/fig_pareto_and_peak_memory` | 输出文件前缀（自动生成 `.pdf` 与 `.png`）。 |
-| `--suprkv-peak-profile` | `suprkv_4k` | 右子图展示的 SuPr-KV 预算档位（如 `suprkv_2k`、`suprkv_4k`、`suprkv_6k`、`suprkv_8k`、`suprkv_10k`）。 |
+| `--suprkv-pareto-profiles` | `suprkv_6k` | 左子图展示的 SuPr-KV 预算档位（可传多个或 `all`）。 |
+| `--suprkv-peak-profile` | `suprkv_6k` | 右子图展示的 SuPr-KV 预算档位（如 `suprkv_2k`、`suprkv_4k`、`suprkv_6k`、`suprkv_8k`、`suprkv_10k`）。 |
 | `--show-pending-kv-guides` | 关闭 | 在左子图顶部标注尚缺 RVS-ego 准确率的实测 KV 位置刻度（`--hide-pending-kv-guides` 可显式关闭）。 |
 
 ### 2.4 补充评测缺失的 RVS-ego 准确率（`run_missing_rvs_ego`，可选）

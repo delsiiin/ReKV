@@ -121,13 +121,12 @@ PRESETS: dict[str, list[str]] = {
             "--qa_budget_tokens", str(budget),
             "--budget_tokens", str(budget),
             "--recent_frames", "2",
-            "--scoring_strategy", "frame_mean_query",
+            "--scoring_strategy", "frame_info_nucleus",
             "--scoring_scope", "frame",
+            "--rate_policy", "info_bottleneck",
             "--max_new_tokens", "256",
+            "--qa_decay", "0.9",
             "--compression-granularity", "head",
-            "--distortion_exponent", "1.25",
-            "--novelty_clamp", "4.0",
-            "--novelty_power", "1",
         ]
         for tag, budget in (("2k", 2048), ("4k", 4096), ("6k", 6144), ("8k", 8192), ("10k", 10240))
     },

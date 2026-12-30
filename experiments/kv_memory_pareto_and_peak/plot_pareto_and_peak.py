@@ -188,9 +188,18 @@ def _plot_pareto_panel(
     pareto_data: dict[str, Any],
     *,
     show_pending_kv_guides: bool = False,
+    suprkv_pareto_profiles: list[str] | None = None,
 ) -> None:
     """Plot Subplot (a) following the uploaded ThinKV scatter style."""
-    entries: list[dict[str, Any]] = pareto_data.get("entries") or []
+    raw_entries: list[dict[str, Any]] = pareto_data.get("entries") or []
+    if suprkv_pareto_profiles and "all" not in suprkv_pareto_profiles:
+        allowed_suprkv = set(suprkv_pareto_profiles)
+        entries = [
+            e for e in raw_entries
+            if e.get("method") != "suprkv" or e.get("id") in allowed_suprkv
+        ]
+    else:
+        entries = raw_entries
     measured = [
         e for e in entries
         if e.get("status") == "measured"
@@ -215,7 +224,7 @@ def _plot_pareto_panel(
         for e in (measured + oom_entries + (pending if show_pending_kv_guides else []))
         if e.get("kv_gib_per_hour")
     ]
-    xmin = min(min(all_x) * 0.42, 0.088) if all_x else 0.088
+    xmin = min(min(all_x) * 0.36, 0.075) if all_x else 0.075
     xmax = max(all_x) * 1.95 if all_x else 36.0
     ax.set_xlim(xmin, xmax)
 
@@ -264,12 +273,12 @@ def _plot_pareto_panel(
     }
     label_offsets_by_id: dict[str, tuple[float, float, str, str]] = {
         "infinipot": (36, -1, "center", "center"),
-        "livevlm": (8, 8, "center", "bottom"),
-        "streamingtom": (8, -10, "center", "top"),
+        "livevlm": (10, 8, "center", "bottom"),
+        "streamingtom": (12, -10, "center", "top"),
         "streamkv": (-34, 1, "center", "center"),
         "rekv": (-3, 8, "center", "bottom"),
         "mukv": (-34, -2, "center", "center"),
-        "hermes": (-6, 10, "center", "bottom"),
+        "hermes": (-6, 14, "right", "bottom"),
         "native": (-12, -10, "center", "top"),
     }
     supr_idx_map = {e["id"]: i for i, e in enumerate(supr_measured)}
@@ -296,7 +305,7 @@ def _plot_pareto_panel(
                 ax.annotate(
                     f"SuPr-KV (Ours)\n{kv_sub}",
                     xy=(x, y),
-                    xytext=(-10, -12),
+                    xytext=(4, -12),
                     textcoords="offset points",
                     ha="center",
                     va="top",
@@ -308,16 +317,33 @@ def _plot_pareto_panel(
                 )
             else:
                 s_idx = supr_idx_map[e["id"]]
-                is_anchor = s_idx == len(supr_measured) // 2
                 short_b = e.get("short_budget") or ""
-                dy_b = 8 if (s_idx % 2 == 0) else -10
-                va_b = "bottom" if dy_b > 0 else "top"
+                if len(supr_measured) == 2:
+                    if s_idx == 0:
+                        dx_b, dy_b, ha_b, va_b = (-14, 7, "center", "bottom")
+                    else:
+                        dx_b, dy_b, ha_b, va_b = (6, -11, "left", "top")
+                    is_anchor = s_idx == 0
+                elif len(supr_measured) == 3:
+                    if s_idx == 0:
+                        dx_b, dy_b, ha_b, va_b = (-8, 8, "center", "bottom")
+                    elif s_idx == 1:
+                        dx_b, dy_b, ha_b, va_b = (0, -11, "center", "top")
+                    else:
+                        dx_b, dy_b, ha_b, va_b = (7, -14, "left", "top")
+                    is_anchor = s_idx == 1
+                else:
+                    is_anchor = s_idx == len(supr_measured) // 2
+                    dx_b = 0
+                    dy_b = 8 if (s_idx % 2 == 0) else -10
+                    ha_b = "center"
+                    va_b = "bottom" if dy_b > 0 else "top"
                 ax.annotate(
                     f"{short_b}\n{kv_sub}",
                     xy=(x, y),
-                    xytext=(0, dy_b),
+                    xytext=(dx_b, dy_b),
                     textcoords="offset points",
-                    ha="center",
+                    ha=ha_b,
                     va=va_b,
                     fontsize=7.6,
                     fontweight="bold",
@@ -326,10 +352,16 @@ def _plot_pareto_panel(
                     zorder=11,
                 )
                 if is_anchor:
+                    if len(supr_measured) == 2:
+                        anchor_dx, anchor_dy = 6, -13
+                    elif len(supr_measured) == 3:
+                        anchor_dx, anchor_dy = 16, -32
+                    else:
+                        anchor_dx, anchor_dy = 0, (-28 if dy_b < 0 else -13)
                     ax.annotate(
                         "SuPr-KV (Ours)",
                         xy=(x, y),
-                        xytext=(0, -28 if dy_b < 0 else -13),
+                        xytext=(anchor_dx, anchor_dy),
                         textcoords="offset points",
                         ha="center",
                         va="top",
@@ -537,7 +569,7 @@ def _plot_peak_memory_panel(
     ax: plt.Axes,
     peak_data: dict[str, Any],
     *,
-    suprkv_peak_profile: str = "suprkv_4k",
+    suprkv_peak_profile: str = "suprkv_6k",
 ) -> list[Any]:
     """Plot Subplot (b) with partitioned Y-axis and CPU-offload RAM bands."""
     _style_box_grid(ax)
@@ -842,7 +874,8 @@ def render_figure(
     out_base: Path,
     *,
     show_pending_kv_guides: bool = False,
-    suprkv_peak_profile: str = "suprkv_4k",
+    suprkv_peak_profile: str = "suprkv_6k",
+    suprkv_pareto_profiles: list[str] | None = None,
 ) -> tuple[Path, Path]:
     configure_publication_style()
     pareto_data = json.loads(pareto_json.read_text(encoding="utf-8"))
@@ -855,7 +888,12 @@ def render_figure(
         gridspec_kw={"width_ratios": [1.0, 1.08], "wspace": 0.24},
     )
 
-    _plot_pareto_panel(ax_left, pareto_data, show_pending_kv_guides=show_pending_kv_guides)
+    _plot_pareto_panel(
+        ax_left,
+        pareto_data,
+        show_pending_kv_guides=show_pending_kv_guides,
+        suprkv_pareto_profiles=suprkv_pareto_profiles,
+    )
     legend_handles = _plot_peak_memory_panel(
         ax_right,
         peak_data,
@@ -936,8 +974,14 @@ def main() -> None:
     parser.add_argument("--hide-pending-kv-guides", action="store_true")
     parser.add_argument(
         "--suprkv-peak-profile",
-        default="suprkv_4k",
-        help="SuPr-KV budget profile plotted in Subplot (b) (default: suprkv_4k).",
+        default="suprkv_6k",
+        help="SuPr-KV budget profile plotted in Subplot (b) (default: suprkv_6k).",
+    )
+    parser.add_argument(
+        "--suprkv-pareto-profiles",
+        nargs="+",
+        default=["suprkv_6k"],
+        help="SuPr-KV budget profile(s) plotted in Subplot (a); pass 'all' for all budgets (default: suprkv_6k).",
     )
     args = parser.parse_args()
     render_figure(
@@ -946,6 +990,7 @@ def main() -> None:
         Path(args.out_base).resolve(),
         show_pending_kv_guides=bool(args.show_pending_kv_guides and not args.hide_pending_kv_guides),
         suprkv_peak_profile=args.suprkv_peak_profile,
+        suprkv_pareto_profiles=args.suprkv_pareto_profiles,
     )
 
 

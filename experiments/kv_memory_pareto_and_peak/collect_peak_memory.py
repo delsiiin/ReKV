@@ -65,15 +65,13 @@ def _suprkv_profile(budget_tokens: int, tag: str, *, in_subplot_b: bool) -> dict
             "budget_tokens": budget_tokens,
             "qa_budget_tokens": budget_tokens,
             "recent_frames": 2,
-            "scoring_strategy": "frame_mean_query",
+            "scoring_strategy": "frame_info_nucleus",
             "scoring_scope": "frame",
+            "rate_policy": "info_bottleneck",
             "frame_score_batch_size": 1,
             "max_new_tokens": 256,
             "compression_granularity": "head",
             "qa_decay": 0.9,
-            "distortion_exponent": 1.25,
-            "novelty_clamp": 4.0,
-            "novelty_power": 1.0,
         },
     }
 
@@ -232,10 +230,10 @@ PROFILES: dict[str, dict[str, Any]] = {
         "qa_max_new_tokens": 256,
         "params": {},
     },
-    # Additional SuPr-KV budget settings (2K, 4K, 6K, 8K, 10K; Subplot (b) uses 4K matching run_methods.sh)
+    # Additional SuPr-KV budget settings (2K, 4K, 6K, 8K, 10K; Subplot (b) defaults to 6K)
     "suprkv_2k": _suprkv_profile(2048, "2K", in_subplot_b=False),
-    "suprkv_4k": _suprkv_profile(4096, "4K", in_subplot_b=True),
-    "suprkv_6k": _suprkv_profile(6144, "6K", in_subplot_b=False),
+    "suprkv_4k": _suprkv_profile(4096, "4K", in_subplot_b=False),
+    "suprkv_6k": _suprkv_profile(6144, "6K", in_subplot_b=True),
     "suprkv_10k": _suprkv_profile(10240, "10K", in_subplot_b=False),
 }
 
@@ -304,13 +302,11 @@ def _load_runtime(profile: dict[str, Any], model_name: str):
             recent_frames=p["recent_frames"],
             scoring_strategy=p["scoring_strategy"],
             scoring_scope=p["scoring_scope"],
+            rate_policy=p["rate_policy"],
             frame_score_batch_size=p["frame_score_batch_size"],
             compression_granularity=p["compression_granularity"],
             max_new_tokens=p["max_new_tokens"],
             qa_decay=p["qa_decay"],
-            distortion_exponent=p["distortion_exponent"],
-            novelty_clamp=p["novelty_clamp"],
-            novelty_power=p["novelty_power"],
         )
         return StreamingRuntime(cfg)
 
