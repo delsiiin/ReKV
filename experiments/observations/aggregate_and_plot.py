@@ -42,18 +42,39 @@ DT_LABELS = ["0-30s", "30-60s", "60-120s", "120-300s", ">300s"]
 DK_BUCKETS = ["1", "2", "3", "4", "5", "6", "7"]
 DK_LABELS = ["1", "2", "3", "4", "5", "6", "7+"]
 
-# Refined publication color palette (colorblind-safe, cohesive across all 3 figures)
+# Unified Morandi color palette (cohesive, muted, publication-grade across all 3 figures)
 PALETTE = {
-    "vnorm": "#94A3B8",      # cool slate
-    "prior": "#E69F00",      # warm amber
-    "self_info": "#0072B2",  # deep publication blue
-    "accent": "#009E73",     # teal-green
-    "danger": "#D55E00",     # vermilion red-orange
-    "purple": "#7E57C2",     # muted violet
-    "dark": "#1E293B",       # charcoal
-    "light_bg": "#F8FAFC",   # soft neutral panel tint
-    "grid": "#CBD5E1",
+    "vnorm": "#A8A29E",       # Morandi warm taupe-gray
+    "prior": "#C9A77C",       # Morandi warm ochre / sand
+    "self_info": "#6B8BA4",   # Morandi slate blue (Ours / Primary)
+    "sage": "#7D9B84",        # Morandi sage green
+    "lavender": "#9286A6",    # Morandi dusty lavender
+    "terracotta": "#B8736A",  # Morandi dusty terracotta / rose
+    "mist_blue": "#AFC4D4",   # Morandi mist blue (protected recent)
+    "shared": "#4F5B66",      # Morandi deep slate (layer-shared)
+    "dark": "#3A3D42",        # Soft charcoal ink
+    "light_bg": "#F4F1EC",    # Warm Morandi alabaster
+    "future_bg": "#E3DFD8",   # Muted warm stone (future causal mask)
+    "grid": "#D8D3CC",        # Subtle warm hairline grid
+    "null_line": "#857F79",   # Muted stone gray (baselines)
 }
+
+MORANDI_CMAPS = {
+    "qa": LinearSegmentedColormap.from_list("morandi_qa", ["#F2ECE4", "#D8B48E", "#C07E6E", "#8A4D46"]),
+    "blue": LinearSegmentedColormap.from_list("morandi_blue", ["#EDF1F4", "#A4BACB", "#6B8BA4", "#425E74"]),
+    "ochre": LinearSegmentedColormap.from_list("morandi_ochre", ["#F4EEE4", "#DFC6A6", "#C9A77C", "#8F6E47"]),
+    "sage": LinearSegmentedColormap.from_list("morandi_sage", ["#ECF1ED", "#B2C7B7", "#7D9B84", "#4D6A54"]),
+    "lavender": LinearSegmentedColormap.from_list("morandi_lavender", ["#EFEBF4", "#BEB4CE", "#9286A6", "#5F5274"]),
+    "stone": LinearSegmentedColormap.from_list("morandi_stone", ["#F1EEE9", "#BEB9B2", "#7C7771"]),
+    "iou": LinearSegmentedColormap.from_list("morandi_iou", ["#F4F1EC", "#CEDAE2", "#8FA9BC", "#5E7E97", "#3D566A"]),
+}
+
+MORANDI_HEAD_BARS = [
+    PALETTE["self_info"],   # H0: slate blue
+    PALETTE["lavender"],    # H1: dusty lavender
+    PALETTE["sage"],        # H2: sage green
+    PALETTE["prior"],       # H3: warm ochre
+]
 
 
 def configure_publication_style() -> None:
@@ -63,7 +84,11 @@ def configure_publication_style() -> None:
         "mathtext.fontset": "stix",
         "pdf.fonttype": 42,
         "ps.fonttype": 42,
-        "axes.edgecolor": "#1E293B",
+        "text.color": PALETTE["dark"],
+        "axes.edgecolor": PALETTE["dark"],
+        "axes.labelcolor": PALETTE["dark"],
+        "xtick.color": PALETTE["dark"],
+        "ytick.color": PALETTE["dark"],
         "axes.linewidth": 0.9,
         "axes.labelsize": 9.5,
         "axes.titlesize": 10.0,
@@ -774,7 +799,7 @@ def _draw_patch_overlay(
     lo = float(np.percentile(s, 5.0))
     hi = float(np.percentile(s, 99.0))
     norm_s = np.clip((s - lo) / max(hi - lo, 1e-12), 0.0, 1.0)
-    cmap = plt.get_cmap(cmap_name)
+    cmap = MORANDI_CMAPS[cmap_name] if cmap_name in MORANDI_CMAPS else plt.get_cmap(cmap_name)
 
     for idx in range(len(boxes)):
         x0, y0, x1, y1 = boxes[idx]
@@ -786,7 +811,9 @@ def _draw_patch_overlay(
         is_pad = False if padded_mask is None else bool(padded_mask[idx])
 
         if is_pad:
-            ax.add_patch(Rectangle((rx, ry), rw, rh, facecolor="#EF4444", edgecolor="#FCA5A5", alpha=0.45, linewidth=0.35))
+            ax.add_patch(
+                Rectangle((rx, ry), rw, rh, facecolor=PALETTE["terracotta"], edgecolor="#DEC0BC", alpha=0.46, linewidth=0.35)
+            )
         elif kept:
             col = cmap(float(norm_s[idx]))
             ax.add_patch(
@@ -796,26 +823,26 @@ def _draw_patch_overlay(
                     rh,
                     facecolor=col,
                     edgecolor=border_color if border_color else (1, 1, 1, 0.25),
-                    alpha=alpha_heat * (0.35 + 0.65 * float(norm_s[idx])),
+                    alpha=alpha_heat * (0.38 + 0.62 * float(norm_s[idx])),
                     linewidth=0.35 if border_color is None else 0.55,
                 )
             )
             if border_color:
-                ax.add_patch(Rectangle((rx, ry), rw, rh, facecolor="none", edgecolor=border_color, alpha=0.75, linewidth=0.45))
+                ax.add_patch(Rectangle((rx, ry), rw, rh, facecolor="none", edgecolor=border_color, alpha=0.80, linewidth=0.50))
         elif dim_pruned:
-            ax.add_patch(Rectangle((rx, ry), rw, rh, facecolor="#0F172A", edgecolor="none", alpha=0.58))
+            ax.add_patch(Rectangle((rx, ry), rw, rh, facecolor="#2C3036", edgecolor="none", alpha=0.56))
 
         if is_drop:
-            # Crisp red 'x' marker on sparse-head tokens dropped by layer-shared averaging
+            # Crisp Morandi terracotta 'x' marker on sparse-head tokens dropped by layer-shared averaging
             cx, cy = rx + 0.5 * rw, ry + 0.5 * rh
-            ax.plot(cx, cy, marker="x", color="#FF2E2E", markersize=3.2, markeredgewidth=0.9)
+            ax.plot(cx, cy, marker="x", color="#D97C72", markersize=3.4, markeredgewidth=0.95)
 
     ax.set_xlim(0, w_img)
     ax.set_ylim(h_img, 0)
     ax.set_xticks([])
     ax.set_yticks([])
     for sp in ax.spines.values():
-        sp.set_edgecolor("#1E293B")
+        sp.set_edgecolor(PALETTE["dark"])
         sp.set_linewidth(0.85)
     if title:
         ax.set_title(title, fontsize=8.8, fontweight="bold", pad=3.5)
@@ -827,22 +854,31 @@ def _draw_patch_overlay(
             transform=ax.transAxes,
             fontsize=7.3,
             fontweight="bold",
-            color="white",
+            color="#F9F7F4",
             va="bottom",
             ha="left",
-            bbox=dict(boxstyle="round,pad=0.22", facecolor="#0F172A", edgecolor="none", alpha=0.78),
+            bbox=dict(boxstyle="round,pad=0.22", facecolor="#35383D", edgecolor="none", alpha=0.82),
         )
 
 
-def _cohort_tag(summary: dict[str, Any]) -> str:
+def _cohort_tag(summary: dict[str, Any], *, sample_label: str | None = None) -> str:
     m = summary["meta"]
+    if sample_label:
+        return f"{sample_label} · {m['n_frames_total']:,} frames, {m['n_questions_total']:,} Qs"
     nv = m["n_videos"]
     if nv["ego"] >= 10 and nv["movie"] >= 22:
         return f"RVS Full Split ({nv['total']} videos, {m['n_questions_total']:,} Qs)"
     return f"RVS ({nv['ego']} Ego + {nv['movie']} Movie · {m['n_frames_total']:,} frames, {m['n_questions_total']:,} Qs)"
 
 
-def plot_fig2a(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -> Path:
+def plot_fig2a(
+    out_dir: Path,
+    summary: dict[str, Any],
+    obs12_npz: Path | None,
+    *,
+    plots_dir: Path | None = None,
+    sample_label: str | None = None,
+) -> Path:
     """Render Figure 2(a): Intra-Frame Self-Information Suppresses Homogeneous Sinks."""
     configure_publication_style()
     fig = plt.figure(figsize=(9.0, 5.0))
@@ -871,18 +907,19 @@ def plot_fig2a(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -
         m_pi = np.zeros_like(m_self)
         m_pi[np.argsort(-pi, kind="stable")[:n_s]] = True
 
-        # Top-25% QA contour mask for crisp visualization
-        qa_top = qa_a >= np.percentile(qa_a, 75.0)
+        # Matched-budget oracle QA contour (exact same top-n_s budget across all 4 cards)
+        qa_top = np.zeros_like(m_self)
+        qa_top[np.argsort(-qa_a, kind="stable")[:n_s]] = True
         keep_pct = 100.0 * n_s / len(m_self)
 
         panels = [
-            (qa_a, qa_top, "magma", False, "#FDE047", r"Frame $f_t$ & Post-Hoc QA Target",
-             f"L{meta['layer']} H{h_vis} · t={meta['timestamp']:.0f}s"),
-            (vn, m_vn, "Blues", True, "#93C5FD", r"Value Norm $\|v_i\|_2$ Only",
+            (qa_a, qa_top, "qa", True, "#DFC2A0", r"Frame $f_t$ & Post-Hoc QA Target",
+             f"L{meta['layer']} H{h_vis} · top-{keep_pct:.0f}% (t={meta['timestamp']:.0f}s)"),
+            (vn, m_vn, "stone", True, "#C9C3BC", r"Value Norm $\|v_i\|_2$ Only",
              f"Recall {100*meta['obs1_rec_vnorm']:.1f}% · {keep_pct:.0f}% kept"),
-            (pi, m_pi, "YlOrBr", True, "#FBBF24", r"Self-Attn Prior $\pi_i$ Only",
+            (pi, m_pi, "ochre", True, "#DEC3A0", r"Self-Attn Prior $\pi_i$ Only",
              f"Sink Leak {100*meta['obs1_leak_prior']:.1f}% · {keep_pct:.0f}% kept"),
-            (psi, m_self, "viridis", True, "#34D399", r"Self-Info $\psi_i > \bar{\psi}$ (Ours)",
+            (psi, m_self, "blue", True, "#B3C9DA", r"Self-Info $\psi_i > \bar{\psi}$ (Ours)",
              f"Recall {100*meta['obs1_rec_self']:.1f}% · Leak {100*meta['obs1_leak_self']:.1f}%"),
         ]
         for col, (sc, mk, cm, dimp, bc, ttl, sub) in enumerate(panels):
@@ -914,10 +951,10 @@ def plot_fig2a(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -
             for p in proxies
         ],
     ]
-    bars_l = ax_l.bar(x, vals_rec, width=0.50, color=colors, edgecolor="#1E293B", linewidth=0.9, zorder=3)
-    ax_l.errorbar(x, vals_rec, yerr=err_rec, fmt="none", ecolor="#1E293B", elinewidth=1.1, capsize=3.5, zorder=4)
+    bars_l = ax_l.bar(x, vals_rec, width=0.50, color=colors, edgecolor=PALETTE["dark"], linewidth=0.9, zorder=3)
+    ax_l.errorbar(x, vals_rec, yerr=err_rec, fmt="none", ecolor=PALETTE["dark"], elinewidth=1.1, capsize=3.5, zorder=4)
     rnd_pct = 100.0 * (mb["random_null"]["qa_recall"] or 0.0)
-    ax_l.axhline(rnd_pct, color="#64748B", linestyle="--", linewidth=1.0, zorder=2, label=f"Random Null ({rnd_pct:.1f}%)")
+    ax_l.axhline(rnd_pct, color=PALETTE["null_line"], linestyle="--", linewidth=1.0, zorder=2, label=f"Random Null ({rnd_pct:.1f}%)")
     for b, v in zip(bars_l, vals_rec):
         ax_l.text(b.get_x() + b.get_width() / 2.0, v + 2.2, f"{v:.1f}%", ha="center", va="bottom", fontsize=8.4, fontweight="bold")
     ax_l.set_xticks(x, xlabels)
@@ -925,7 +962,7 @@ def plot_fig2a(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -
     ax_l.set_title("QA Evidence Recall (Matched Budget)", fontsize=9.3)
     ax_l.set_ylim(0, min(105, max(vals_rec) * 1.32 + 6))
     ax_l.grid(axis="y", linestyle="--", color=PALETTE["grid"], alpha=0.8, zorder=0)
-    ax_l.legend(loc="upper left", frameon=True, facecolor="white", framealpha=0.92, edgecolor="#CBD5E1", fontsize=7.6)
+    ax_l.legend(loc="upper left", frameon=True, facecolor="#FAF8F5", framealpha=0.94, edgecolor=PALETTE["grid"], fontsize=7.6)
     ax_l.spines["top"].set_visible(False)
     ax_l.spines["right"].set_visible(False)
 
@@ -942,8 +979,8 @@ def plot_fig2a(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -
             for p in proxies
         ],
     ]
-    bars_r = ax_r.bar(x, vals_lk, width=0.50, color=colors, edgecolor="#1E293B", linewidth=0.9, zorder=3)
-    ax_r.errorbar(x, vals_lk, yerr=err_lk, fmt="none", ecolor="#1E293B", elinewidth=1.1, capsize=3.5, zorder=4)
+    bars_r = ax_r.bar(x, vals_lk, width=0.50, color=colors, edgecolor=PALETTE["dark"], linewidth=0.9, zorder=3)
+    ax_r.errorbar(x, vals_lk, yerr=err_lk, fmt="none", ecolor=PALETTE["dark"], elinewidth=1.1, capsize=3.5, zorder=4)
     for b, v in zip(bars_r, vals_lk):
         ax_r.text(b.get_x() + b.get_width() / 2.0, v + 1.4, f"{v:.1f}%", ha="center", va="bottom", fontsize=8.4, fontweight="bold")
     ax_r.set_xticks(x, xlabels)
@@ -957,11 +994,11 @@ def plot_fig2a(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -
     prune_pct = summary["paper_tbd_fill"]["TBD_1b_pruned_low_innovation_tokens_pct"]["mean"]
     fig.suptitle(
         f"(a) Intra-Frame Self-Information Suppresses Homogeneous Sinks "
-        f"({_cohort_tag(summary)} · Prunes {prune_pct:.1f}%)",
+        f"({_cohort_tag(summary, sample_label=sample_label)} · Prunes {prune_pct:.1f}%)",
         fontsize=10.1, fontweight="bold", y=0.968,
     )
 
-    plots_dir = out_dir / "plots"
+    plots_dir = plots_dir if plots_dir is not None else (out_dir / "plots")
     plots_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = plots_dir / "fig2a_intra_frame_self_info.pdf"
     fig.savefig(pdf_path, bbox_inches="tight")
@@ -970,7 +1007,14 @@ def plot_fig2a(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -
     return pdf_path
 
 
-def plot_fig2b(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -> Path:
+def plot_fig2b(
+    out_dir: Path,
+    summary: dict[str, Any],
+    obs12_npz: Path | None,
+    *,
+    plots_dir: Path | None = None,
+    sample_label: str | None = None,
+) -> Path:
     """Render Figure 2(b): Visual Functional Specialization Across Intra-Layer KV Heads."""
     configure_publication_style()
     fig = plt.figure(figsize=(9.0, 5.1))
@@ -999,8 +1043,8 @@ def plot_fig2b(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -
         # Sort 4 heads from sparsest to broadest; display 3 most distinct (sparsest, middle, broadest) + Layer-Shared
         order_h = np.argsort(ratios)
         pick3 = [int(order_h[0]), int(order_h[1]), int(order_h[3])]
-        h_cmaps = ["winter", "plasma", "cividis"]
-        h_borders = ["#38BDF8", "#F472B6", "#FBBF24"]
+        h_cmaps = ["blue", "lavender", "ochre"]
+        h_borders = ["#B3C9DA", "#CCC3DB", "#E1C8A8"]
         h_roles = ["Compact Head", "Mid-Sparsity", "Broad Layout"]
 
         for col, (hi, cm, bc, role) in enumerate(zip(pick3, h_cmaps, h_borders, h_roles)):
@@ -1012,14 +1056,14 @@ def plot_fig2b(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -
                 subtitle=f"L{showcase_layer} · {100*ratios[hi]:.1f}% kept",
             )
 
-        # Card 4: Layer-Shared Avg. Mask highlighting dropped sparse-head tokens (red x) & padded tokens (red tint)
+        # Card 4: Layer-Shared Avg. Mask highlighting dropped sparse-head tokens (x) & padded tokens (terracotta tint)
         h_sparse = int(order_h[0])
         dropped = m_h[h_sparse] & (~m_sh)
         padded = m_sh & (~m_h[h_sparse])
         ax_sh = fig.add_subplot(gs_top[0, 3])
         _draw_patch_overlay(
             ax_sh, rgb, boxes, psi_sh, m_sh,
-            cmap_name="Greys", dim_pruned=True, alpha_heat=0.35,
+            cmap_name="stone", dim_pruned=True, alpha_heat=0.38,
             title="Layer-Shared Avg. Mask",
             subtitle=f"Drops {100*meta['drop_loss']:.0f}% H{h_sparse} mass",
             dropped_mask=dropped,
@@ -1036,11 +1080,11 @@ def plot_fig2b(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -
     # Bottom-Left: 4x4 Inter-Head Mask IoU Matrix (dataset-wide mean across all frames & layers)
     ax_iou = fig.add_subplot(gs_bot[0, 0])
     iou_mat = np.asarray(o2["iou_matrix_4x4_mean"], dtype=np.float64)
-    im = ax_iou.imshow(iou_mat, cmap="YlGnBu", vmin=0.0, vmax=1.0, aspect="auto")
+    im = ax_iou.imshow(iou_mat, cmap=MORANDI_CMAPS["iou"], vmin=0.0, vmax=1.0, aspect="auto")
     for r in range(4):
         for c in range(4):
             val = iou_mat[r, c]
-            txt_col = "white" if val > 0.58 else "#0F172A"
+            txt_col = "#F9F7F4" if val > 0.58 else PALETTE["dark"]
             ax_iou.text(c, r, f"{val:.2f}", ha="center", va="center", fontsize=8.4, fontweight="bold", color=txt_col)
     ax_iou.set_xticks(range(4), [f"H{i}" for i in range(4)])
     ax_iou.set_yticks(range(4), [f"H{i}" for i in range(4)])
@@ -1054,42 +1098,43 @@ def plot_fig2b(out_dir: Path, summary: dict[str, Any], obs12_npz: Path | None) -
     l_ref = showcase_layer if showcase_layer is not None else int(np.argmax(keep_28x4.max(axis=1) - keep_28x4.min(axis=1)))
     layer_means = 100.0 * keep_28x4[l_ref]
     x = np.arange(4)
-    bar_cols = ["#0EA5E9", "#6366F1", "#10B981", "#F59E0B"]
+    bar_cols = MORANDI_HEAD_BARS
     w = 0.35
-    b1 = ax_bar.bar(x - w / 2, layer_means, width=w, color=bar_cols, edgecolor="#1E293B", linewidth=0.85,
+    b1 = ax_bar.bar(x - w / 2, layer_means, width=w, color=bar_cols, edgecolor=PALETTE["dark"], linewidth=0.85,
                     label=f"Layer {l_ref} Mean", zorder=3)
     max_bar = float(layer_means.max())
     if showcase_ratios is not None:
         sc_vals = 100.0 * showcase_ratios
-        b2 = ax_bar.bar(x + w / 2, sc_vals, width=w, color=bar_cols, edgecolor="#1E293B", linewidth=0.85,
+        b2 = ax_bar.bar(x + w / 2, sc_vals, width=w, color=bar_cols, edgecolor=PALETTE["dark"], linewidth=0.85,
                         alpha=0.45, hatch="//", label=r"Showcase Frame $f_t$", zorder=3)
         max_bar = max(max_bar, float(sc_vals.max()))
         for bi, v in zip(b2, sc_vals):
-            ax_bar.text(bi.get_x() + bi.get_width() / 2.0, v + 1.2, f"{v:.0f}%", ha="center", va="bottom", fontsize=7.2, color="#334155")
+            ax_bar.text(bi.get_x() + bi.get_width() / 2.0, v + 1.2, f"{v:.0f}%", ha="center", va="bottom", fontsize=7.2, color="#5C5955")
     for bi, v in zip(b1, layer_means):
         ax_bar.text(bi.get_x() + bi.get_width() / 2.0, v + 1.2, f"{v:.1f}%", ha="center", va="bottom", fontsize=7.5, fontweight="bold")
 
     # Reference span band across all 112 heads
     span = summary["paper_tbd_fill"]["TBD_2b_per_head_retained_ratio_span_pct"]
-    ax_bar.axhspan(span["p05"], span["p95"], color="#CBD5E1", alpha=0.28, zorder=1,
+    ax_bar.axhspan(span["p05"], span["p95"], color=PALETTE["grid"], alpha=0.35, zorder=1,
                    label=f"112 Heads P5–P95 ({span['p05']:.0f}–{span['p95']:.0f}%)")
     ax_bar.set_xticks(x, [f"KV Head {i}" for i in range(4)])
     ax_bar.set_ylabel(r"Nucleus Size $|\mathcal{I}_s^+|/N$ (%)")
     ax_bar.set_title("Per-Head Spatial Sparsity Heterogeneity", fontsize=9.3)
     ax_bar.set_ylim(0, max(max_bar, span["max_head_mean"]) * 1.44 + 8)
     ax_bar.grid(axis="y", linestyle="--", color=PALETTE["grid"], alpha=0.8, zorder=0)
-    ax_bar.legend(loc="upper right", ncol=2, frameon=True, facecolor="white", framealpha=0.92, edgecolor="#CBD5E1", fontsize=6.8)
+    ax_bar.legend(loc="upper right", ncol=2, frameon=True, facecolor="#FAF8F5", framealpha=0.94, edgecolor=PALETTE["grid"], fontsize=6.8)
     ax_bar.spines["top"].set_visible(False)
     ax_bar.spines["right"].set_visible(False)
 
     mean_iou_pct = summary["paper_tbd_fill"]["TBD_2a_inter_head_mask_iou_pct"]["mean"]
+    prefix_b = f"[{sample_label}] " if sample_label else ""
     fig.suptitle(
-        f"(b) Intra-Layer KV Heads Specialize Spatially (Mean Pairwise IoU = {mean_iou_pct:.1f}%, "
+        f"(b) {prefix_b}Intra-Layer KV Heads Specialize Spatially (Mean Pairwise IoU = {mean_iou_pct:.1f}%, "
         f"Head Keep Ratios {span['min_head_mean']:.0f}%–{span['max_head_mean']:.0f}%)",
         fontsize=10.1, fontweight="bold", y=0.968,
     )
 
-    plots_dir = out_dir / "plots"
+    plots_dir = plots_dir if plots_dir is not None else (out_dir / "plots")
     plots_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = plots_dir / "fig2b_head_spatial_specialization.pdf"
     fig.savefig(pdf_path, bbox_inches="tight")
@@ -1103,6 +1148,9 @@ def plot_fig2c(
     summary: dict[str, Any],
     ret_json: Path | None,
     react_json: Path | None,
+    *,
+    plots_dir: Path | None = None,
+    sample_label: str | None = None,
 ) -> Path:
     """Render Figure 2(c): Head-Specific Temporal Retrieval & Local Re-Activation Locality."""
     configure_publication_style()
@@ -1136,12 +1184,18 @@ def plot_fig2c(
                     mat[1 + h, fid] = 2 if fid in shared_set else 3
         mat[:, f_alive:t_m] = 4
 
-        cmap_top = ListedColormap(["#F1F5F9", "#334155", "#0072B2", "#E69F00", "#93C5FD"])
+        cmap_top = ListedColormap([
+            PALETTE["light_bg"],
+            PALETTE["shared"],
+            PALETTE["self_info"],
+            PALETTE["prior"],
+            PALETTE["mist_blue"],
+        ])
         ax_top.imshow(mat, cmap=cmap_top, vmin=-0.5, vmax=4.5, aspect="auto", interpolation="nearest")
-        ax_top.axhline(0.5, color="#0F172A", linewidth=1.0)
+        ax_top.axhline(0.5, color=PALETTE["dark"], linewidth=1.0)
         for r_line in (1.5, 2.5, 3.5):
-            ax_top.axhline(r_line, color="white", linewidth=0.6)
-        ax_top.axvline(f_alive - 0.5, color="#1D4ED8", linestyle="--", linewidth=0.9)
+            ax_top.axhline(r_line, color="#FAF8F5", linewidth=0.6)
+        ax_top.axvline(f_alive - 0.5, color="#52728A", linestyle="--", linewidth=0.9)
 
         ax_top.set_yticks(range(5), ["Shared", "KV H0", "KV H1", "KV H2", "KV H3"])
         ax_top.set_xlabel(f"Causally Arrived Video Frames ($f_1 \\dots f_{{{t_m}}}$, Protected Recent $R={r_cnt}$)")
@@ -1154,7 +1208,7 @@ def plot_fig2c(
         base_hist = int(rdat["K"]) - r_cnt
         right_labels = [f"{base_hist} hist."] + [f"{c} hist." for c in packed_counts]
         for row_i, lbl in enumerate(right_labels):
-            col_txt = "#0F172A" if row_i == 0 else ("#0072B2" if packed_counts[row_i - 1] == max(packed_counts) else "#334155")
+            col_txt = PALETTE["dark"] if row_i == 0 else (PALETTE["self_info"] if packed_counts[row_i - 1] == max(packed_counts) else PALETTE["shared"])
             ax_top.text(
                 1.012, row_i, lbl,
                 transform=ax_top.get_yaxis_transform(),
@@ -1162,10 +1216,10 @@ def plot_fig2c(
             )
         ax_top.legend(
             handles=[
-                Patch(facecolor="#334155", label="Shared Top-K"),
-                Patch(facecolor="#0072B2", label="Head & Shared"),
-                Patch(facecolor="#E69F00", label="Head-Specific Packed"),
-                Patch(facecolor="#93C5FD", label="Recent Protected"),
+                Patch(facecolor=PALETTE["shared"], label="Shared Top-K"),
+                Patch(facecolor=PALETTE["self_info"], label="Head & Shared"),
+                Patch(facecolor=PALETTE["prior"], label="Head-Specific Packed"),
+                Patch(facecolor=PALETTE["mist_blue"], label="Recent Protected"),
             ],
             loc="upper center", bbox_to_anchor=(0.5, -0.25), ncol=4, frameon=False, fontsize=7.8,
         )
@@ -1192,9 +1246,15 @@ def plot_fig2c(
             if fa < t_show:
                 col_mat[r, fa:] = 4
 
-        cmap_bl = ListedColormap(["#F8FAFC", "#93C5FD", "#0072B2", "#D55E00", "#E2E8F0"])
+        cmap_bl = ListedColormap([
+            PALETTE["light_bg"],
+            PALETTE["mist_blue"],
+            PALETTE["self_info"],
+            PALETTE["terracotta"],
+            PALETTE["future_bg"],
+        ])
         ax_bl.imshow(col_mat, cmap=cmap_bl, vmin=-0.5, vmax=4.5, aspect="auto", interpolation="nearest")
-        ax_bl.axhline(2.5, color="#D55E00", linestyle="--", linewidth=1.1)
+        ax_bl.axhline(2.5, color=PALETTE["terracotta"], linestyle="--", linewidth=1.1)
         t0 = qs[0]["end_time"]
         ylabels = [
             f"$q_{i+1}$ (+{qs[i]['end_time'] - t0:.0f}s)" if i > 0 else "$q_1$ (0s)"
@@ -1209,11 +1269,11 @@ def plot_fig2c(
         )
         ax_bl.legend(
             handles=[
-                Patch(facecolor="#0072B2", label="Re-Activated"),
-                Patch(facecolor="#D55E00", label="New Topic ($q_4$)"),
-                Patch(facecolor="#E2E8F0", label="Future (Causal)"),
+                Patch(facecolor=PALETTE["self_info"], label="Re-Activated"),
+                Patch(facecolor=PALETTE["terracotta"], label="New Topic ($q_4$)"),
+                Patch(facecolor=PALETTE["future_bg"], label="Future (Causal)"),
             ],
-            loc="lower right", frameon=True, facecolor="white", framealpha=0.9, edgecolor="#CBD5E1", fontsize=6.7,
+            loc="lower right", frameon=True, facecolor="#FAF8F5", framealpha=0.94, edgecolor=PALETTE["grid"], fontsize=6.7,
         )
     else:
         ax_bl.text(0.5, 0.5, "No reactivation raster", ha="center", va="center")
@@ -1229,7 +1289,7 @@ def plot_fig2c(
     p_mem_mean = float(np.mean([100.0 * (r["p_mem"] or 0.0) for r in dk_rows]))
 
     # Empirical curve + 95% bootstrap CI band
-    ax_br.fill_between(xs, lo, hi, color=PALETTE["self_info"], alpha=0.18, zorder=2)
+    ax_br.fill_between(xs, lo, hi, color=PALETTE["self_info"], alpha=0.22, zorder=2)
     ax_br.plot(xs, ys, marker="o", markersize=4.5, linewidth=1.8, color=PALETTE["self_info"],
                label="Empirical Re-Act. (95% CI)", zorder=4)
 
@@ -1238,13 +1298,13 @@ def plot_fig2c(
     if dfit["gamma_hat"] is not None:
         x_smooth = np.linspace(1.0, 7.0, 120)
         y_fit = 100.0 * (dfit["p_inf"] + dfit["amplitude"] * np.power(dfit["gamma_hat"], x_smooth))
-        ax_br.plot(x_smooth, y_fit, linestyle="-.", linewidth=1.5, color=PALETTE["danger"],
+        ax_br.plot(x_smooth, y_fit, linestyle="-.", linewidth=1.5, color=PALETTE["terracotta"],
                    label=rf"Decay $\propto \gamma^{{\Delta k}}$ ($\hat{{\gamma}}={dfit['gamma_hat']:.2f}$)", zorder=3)
 
     # Baselines: Memoryless null & No-Decay Lock
-    ax_br.axhline(p_mem_mean, color="#64748B", linestyle="--", linewidth=1.1,
+    ax_br.axhline(p_mem_mean, color=PALETTE["null_line"], linestyle="--", linewidth=1.1,
                   label=f"Memoryless Null ({p_mem_mean:.1f}%)", zorder=2)
-    ax_br.axhline(ys[0], color="#94A3B8", linestyle=":", linewidth=1.0, label="No Decay (Lock)", zorder=1)
+    ax_br.axhline(ys[0], color=PALETTE["vnorm"], linestyle=":", linewidth=1.0, label="No Decay (Lock)", zorder=1)
 
     ax_br.set_xticks(xs, DK_LABELS)
     ax_br.set_xlabel(r"Query Step Lag $\Delta k$")
@@ -1253,18 +1313,19 @@ def plot_fig2c(
     ax_br.set_title(f"Short-Term Locality & Decay (Lift {lift_x:.1f}× at $\\Delta t \\leq 60$s)", fontsize=8.8)
     ax_br.set_ylim(0, max(float(hi.max()), ys[0]) * 1.15 + 6)
     ax_br.grid(True, linestyle="--", color=PALETTE["grid"], alpha=0.8, zorder=0)
-    ax_br.legend(loc="lower left", bbox_to_anchor=(0.01, 0.14), frameon=True, facecolor="white", framealpha=0.92, edgecolor="#CBD5E1", fontsize=6.9)
+    ax_br.legend(loc="lower left", bbox_to_anchor=(0.01, 0.14), frameon=True, facecolor="#FAF8F5", framealpha=0.94, edgecolor=PALETTE["grid"], fontsize=6.9)
     ax_br.spines["top"].set_visible(False)
     ax_br.spines["right"].set_visible(False)
 
     ov16 = summary["paper_tbd_fill"]["TBD_3a_inter_head_topk_overlap_pct"]["mean"]
+    prefix_c = f"[{sample_label}] " if sample_label else ""
     fig.suptitle(
-        f"(c) Head Specialization Extends Temporally (Top-16 Overlap = {ov16:.1f}%) "
+        f"(c) {prefix_c}Head Specialization Extends Temporally (Top-16 Overlap = {ov16:.1f}%) "
         f"with Smooth Re-Activation Decay",
-        fontsize=10.3, fontweight="bold", y=0.975,
+        fontsize=10.1, fontweight="bold", y=0.975,
     )
 
-    plots_dir = out_dir / "plots"
+    plots_dir = plots_dir if plots_dir is not None else (out_dir / "plots")
     plots_dir.mkdir(parents=True, exist_ok=True)
     pdf_path = plots_dir / "fig2c_head_temporal_retrieval.pdf"
     fig.savefig(pdf_path, bbox_inches="tight")
@@ -1280,7 +1341,56 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--obs12-rank", type=int, default=1, help="1-based rank of obs12 showcase candidate to plot")
     p.add_argument("--obs3-ret-rank", type=int, default=1, help="1-based rank of obs3 retrieval candidate to plot")
     p.add_argument("--obs3-react-rank", type=int, default=1, help="1-based rank of obs3 reactivation candidate to plot")
+    p.add_argument(
+        "--per-sample",
+        action="store_true",
+        help="Also export standalone 3 PDFs for every individual video under plots/per_sample/<sample>/",
+    )
+    p.add_argument(
+        "--sample-ids",
+        nargs="+",
+        default=None,
+        help="Optional subset of sample tags (e.g. ego_0 movie_0 or ego:0) when exporting per-sample PDFs",
+    )
     return p.parse_args()
+
+
+def export_per_sample_plots(
+    out_dir: Path,
+    videos: list[dict[str, Any]],
+    filter_ids: list[str] | None = None,
+) -> dict[str, list[str]]:
+    """Export standalone (fig2a, fig2b, fig2c) PDFs for each individual video using its own data & showcases."""
+    allowed = None
+    if filter_ids:
+        allowed = {s.replace(":", "_") for s in filter_ids}
+    exported: dict[str, list[str]] = {}
+    for v in videos:
+        sid = str(v["sample_id"])
+        tag = sid.replace(":", "_")
+        if allowed is not None and tag not in allowed:
+            continue
+        s_summary = aggregate_videos([v])
+        refs = v.get("showcase_refs") or {}
+        obs12_p = (out_dir / refs["obs12"]["path"]) if refs.get("obs12") else None
+        ret_p = (out_dir / refs["obs3_retrieval"]["path"]) if refs.get("obs3_retrieval") else None
+        react_p = (out_dir / refs["obs3_reactivation"]["path"]) if refs.get("obs3_reactivation") else None
+        if obs12_p is not None and not obs12_p.is_file():
+            obs12_p = None
+        if ret_p is not None and not ret_p.is_file():
+            ret_p = None
+        if react_p is not None and not react_p.is_file():
+            react_p = None
+
+        p_dir = out_dir / "plots" / "per_sample" / tag
+        p_dir.mkdir(parents=True, exist_ok=True)
+        (p_dir / "summary_metrics.json").write_text(json.dumps(s_summary, indent=2), encoding="utf-8")
+        lbl = f"{sid} ({str(v.get('video_id', ''))[:10]})"
+        pa = plot_fig2a(out_dir, s_summary, obs12_p, plots_dir=p_dir, sample_label=lbl)
+        pb = plot_fig2b(out_dir, s_summary, obs12_p, plots_dir=p_dir, sample_label=lbl)
+        pc = plot_fig2c(out_dir, s_summary, ret_p, react_p, plots_dir=p_dir, sample_label=lbl)
+        exported[sid] = [str(pa), str(pb), str(pc)]
+    return exported
 
 
 def main() -> None:
@@ -1326,9 +1436,15 @@ def main() -> None:
         ret_p if ret_p.is_file() else None,
         react_p if react_p.is_file() else None,
     )
-    print("Exported PDFs:")
+    print("Exported Aggregated PDFs:")
     for p in (pdf_a, pdf_b, pdf_c):
         print(f"  - {p}")
+
+    if args.per_sample:
+        per_s = export_per_sample_plots(out_dir, videos, args.sample_ids)
+        print(f"Exported per-sample PDFs for {len(per_s)} samples:")
+        for sid, paths in per_s.items():
+            print(f"  [{sid}] -> {Path(paths[0]).parent}")
 
 
 if __name__ == "__main__":

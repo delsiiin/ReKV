@@ -1099,8 +1099,9 @@ class PaperObservationRunner:
             need_fids = sorted(set(gt_set).union(top8_fids.reshape(-1).tolist()))
             if need_fids:
                 fid_tensor = torch.tensor(need_fids, device=self.device, dtype=torch.long)
+                fid_arch = fid_tensor.to(k_archive.device)
                 if use_native_rope:
-                    kb_need = k_archive[l_idx, fid_tensor].to(self.device)  # [nf, H_kv, N, d]
+                    kb_need = k_archive[l_idx, fid_arch].to(self.device)  # [nf, H_kv, N, d]
                     pos_need = (sink_len + fid_tensor[:, None] * N) + torch.arange(N, device=self.device)[None, :]
                     kb_need_r = apply_rope_positions(
                         kb_need, pos_need.unsqueeze(1), self.inv_freq, self.attn_scaling
@@ -1109,7 +1110,7 @@ class PaperObservationRunner:
                     if k_aligned is not None and max(need_fids) < recent_start:
                         kb_need_r = k_aligned[l_idx, fid_tensor]
                     else:
-                        kb_need = k_archive[l_idx, fid_tensor].to(self.device)
+                        kb_need = k_archive[l_idx, fid_arch].to(self.device)
                         pos_rows = []
                         for fid in need_fids:
                             if fid >= recent_start:
@@ -1440,11 +1441,12 @@ class PaperObservationRunner:
             # Primary: GT evidence interval frames (if any inside causal prefix)
             if audit["gt_fids"]:
                 gt_t = torch.tensor(audit["gt_fids"], device=self.device, dtype=torch.long)
+                gt_arch = gt_t.to(state["v_archive"].device)
                 n_gt = len(audit["gt_fids"])
                 rgb_gt = rgb_unif_t[gt_t].unsqueeze(1).expand(n_gt, H_kv, N).reshape(-1, N)
                 for l_idx in range(L):
                     a_l = token_attn_gt[l_idx].reshape(-1, N)  # [n_gt * H_kv, N]
-                    v_l = state["v_archive"][l_idx, gt_t].to(self.device).float().reshape(-1, N, self.head_dim)
+                    v_l = state["v_archive"][l_idx, gt_arch].to(self.device).float().reshape(-1, N, self.head_dim)
                     self._accumulate_obs1_on_frames(
                         obs1_gt,
                         a_l,
@@ -1465,7 +1467,10 @@ class PaperObservationRunner:
                 k8 = fids_8.shape[1]
                 h_idx_grid = torch.arange(H_kv, device=self.device).unsqueeze(1).expand(H_kv, k8)
                 a_l = attn_8.reshape(-1, N)
-                v_l = state["v_archive"][l_idx, fids_8.reshape(-1), h_idx_grid.reshape(-1)].to(self.device).float()
+                v_dev_arch = state["v_archive"].device
+                v_l = state["v_archive"][
+                    l_idx, fids_8.reshape(-1).to(v_dev_arch), h_idx_grid.reshape(-1).to(v_dev_arch)
+                ].to(self.device).float()
                 self._accumulate_obs1_on_frames(
                     obs1_top8,
                     a_l,
@@ -2172,8 +2177,9 @@ def main() -> None:
             cmd.append("--no-showcases")
         if args.allow_download:
             cmd.append("--allow-download")
+        worker_env = dict(os.environ, CUDA_VISIBLE_DEVICES=gpu_id)
         print(f"Launching GPU {gpu_id} worker with {len(shard)} videos: {shard[:4]}...", flush=True)
-        procs.append((gpu_id, subprocess.Popen(cmd)))
+        procs.append((gpu_id, subprocess.Popen(cmd, env=worker_env)))
 
     failed = []
     for gpu_id, proc in procs:
