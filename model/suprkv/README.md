@@ -12,7 +12,7 @@ Video-LLaVA 通过 `--model video_llava_7b` 选择，复用现有的视觉特征
 Qwen2.5-VL 使用 `--model qwen2_5_vl_3b`、`qwen2_5_vl_7b` 或 `qwen2_5_vl_72b`；
 `--model_path` 可覆盖为本地同类模型。Python 入口需设置
 `StreamingConfig(model_path='Qwen/Qwen2.5-VL-7B-Instruct', model_family='qwen2_5_vl')`。
-SuPr-KV 原生适配 Qwen2.5-VL：视觉编码直接调用 checkpoint 默认的 `Qwen2_5_VLProcessor`，保留原图宽高比与相邻 2 帧时间 patch 合并（`temporal_patch_size=2`，流式奇数尾帧在问答或段提交时自动单帧 pad，不前瞻未来帧），CUDA 默认按 checkpoint 原生 `bfloat16` 加载；视频编码、缓存检索、问答与主模型摘要均使用原生 3D M-RoPE（按真实时间戳保留绝对 `t` 轴与 `(h, w)` 空间坐标，仅当超出 `max_position_embeddings` 时对检索帧的 `t` 轴做紧凑重排，同时保持空间坐标不变），并兼容 `summary`/`frame_mean_query`、`layer`/`head`、逐 KV head `budget_tokens` 检索、`offload` 以及 CUDA ragged/packed 加速路径。
+SuPr-KV 原生适配 Qwen2.5-VL：视觉编码直接调用 checkpoint 默认的 `Qwen2_5_VLProcessor`，保留原图宽高比与相邻 2 帧时间 patch 合并（`temporal_patch_size=2`，流式奇数尾帧在问答或段提交时自动单帧 pad，不前瞻未来帧），并为单个时间 patch 施加默认 `512` 视觉 token（`512 * (patch_size * spatial_merge_size)^2` 像素，约 `401,408` 像素）的分辨率上限，避免高分辨率视频（如 1080p/2.5K/4K）按 2 帧编码时未降采样撑爆保护区预算；CUDA 默认按 checkpoint 原生 `bfloat16` 加载；视频编码、缓存检索、问答与主模型摘要均使用原生 3D M-RoPE（按真实时间戳保留绝对 `t` 轴与 `(h, w)` 空间坐标，仅当超出 `max_position_embeddings` 时对检索帧的 `t` 轴做紧凑重排，同时保持空间坐标不变），并兼容 `summary`/`frame_mean_query`/`frame_info_nucleus`、`layer`/`head`、`info_bottleneck`、逐 KV head `budget_tokens` 检索、`offload` 以及 CUDA ragged/packed 加速路径。
 独立摘要模型仍为 OneVision。完整语义与运行示例见 [主文档](../../README.md#qwen25-vl-with-all-inference-methods)。
 
 ## 逐帧编码与字节预算触发

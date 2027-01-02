@@ -12,6 +12,13 @@ from .rotary import build_video_mrope_positions
 from .summarizer import OneVisionSummarizer
 
 
+# Per-temporal-patch visual token cap for short (2-frame) Qwen2.5-VL clips.
+# Checkpoint preprocessor_config.json sets max_pixels (~12.8M) for whole videos;
+# without a per-patch cap, 1080p/2.5K 2-frame clips stay unscaled (~2691/5187
+# tokens/patch), exceeding protected recent-frame budgets and Triton fast paths.
+DEFAULT_MAX_PATCH_TOKENS = 512
+
+
 def resolve_mrope_section(decoder, model_config=None) -> tuple[int, int, int]:
     """Read (s_t, s_h, s_w) from the checkpoint config; fallback to Qwen2.5-VL default."""
     candidates = [getattr(decoder, 'config', None), model_config, getattr(model_config, 'text_config', None)]
@@ -135,6 +142,25 @@ class Qwen2_5_VLEngine(OneVisionEngine):
         vision = self.model.config.vision_config
         self.temporal_patch_size = max(1, int(getattr(vision, 'temporal_patch_size', 2)))
         self.tokens_per_second = float(getattr(vision, 'tokens_per_second', 2))
+        patch_size = max(1, int(getattr(vision, 'patch_size', 14)))
+        spatial_merge = max(1, int(getattr(vision, 'spatial_merge_size', 2)))
+        token_pixels = (patch_size * spatial_merge) ** 2
+        max_patch_tokens = self.config.get('qwen_max_patch_tokens', DEFAULT_MAX_PATCH_TOKENS)
+        self._video_processor_size = self._resolve_video_processor_size(max_patch_tokens, token_pixels)
+
+    def _resolve_video_processor_size(self, max_patch_tokens: int | None, token_pixels: int) -> dict | None:
+        if max_patch_tokens is None:
+            return None
+        if isinstance(max_patch_tokens, bool) or not isinstance(max_patch_tokens, int) or max_patch_tokens < 1:
+            raise ValueError('qwen_max_patch_tokens must be a positive integer or null')
+        cap_pixels = max_patch_tokens * token_pixels
+        size = getattr(getattr(self.processor, 'video_processor', None), 'size', None)
+        longest = size.get('longest_edge') if isinstance(size, dict) else getattr(size, 'longest_edge', None)
+        shortest = size.get('shortest_edge') if isinstance(size, dict) else getattr(size, 'shortest_edge', None)
+        if longest is not None and int(longest) <= cap_pixels:
+            return None
+        min_pixels = min(int(shortest), cap_pixels) if shortest is not None else min(4 * token_pixels, cap_pixels)
+        return {'shortest_edge': min_pixels, 'longest_edge': cap_pixels}
 
     def reset(self):
         self._pending_frames = []
@@ -145,12 +171,15 @@ class Qwen2_5_VLEngine(OneVisionEngine):
 
     def _encode_clip_features(self, frames):
         clip = torch.stack(frames)
-        batch = self.processor.video_processor(
+        processor_kwargs = dict(
             videos=[clip],
             input_data_format='channels_last',
             do_sample_frames=False,
             return_tensors='pt',
         )
+        if self._video_processor_size is not None:
+            processor_kwargs['size'] = self._video_processor_size
+        batch = self.processor.video_processor(**processor_kwargs)
         grid = batch.video_grid_thw
         if grid.shape != (1, 3) or int(grid[0, 0]) != 1:
             raise ValueError(f'Expected single temporal patch from Qwen2.5-VL video processor; got grid {grid.tolist()}')

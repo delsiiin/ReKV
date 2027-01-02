@@ -522,6 +522,56 @@ class QwenSupportTests(unittest.TestCase):
         engine.reset()
         self.assertIsNone(engine._last_t_pos)
 
+    @torch.inference_mode()
+    def test_suprkv_qwen2_5_vl_caps_high_res_patch_tokens_and_runs_default_ib_mode(self):
+        # Simulate checkpoint's whole-video max_pixels (huge longest_edge) on a high-res clip.
+        # Tiny vision_config has patch_size=2, spatial_merge_size=2 -> factor=4 (16 px/token).
+        # With qwen_max_patch_tokens=16 -> cap=256 px; a 40x64 frame (2560 px = 160 tokens uncapped)
+        # must be downscaled to <=16 tokens/patch while preserving aspect ratio and fitting a tight budget.
+        model = Qwen2_5_VLForConditionalGeneration(tiny_config()).eval()
+        high_cap_proc = SimpleNamespace(
+            tokenizer=Tokenizer(),
+            video_processor=Qwen2VLVideoProcessor(
+                patch_size=2, temporal_patch_size=2, merge_size=2,
+                size=dict(shortest_edge=16, longest_edge=12_845_056),
+            ),
+        )
+        config = StreamingConfig(
+            model_family='qwen2_5_vl', device='cpu',
+            budget_tokens=1200, recent_frames=2, topk=4, group_size=8,
+            scoring_strategy='frame_info_nucleus', scoring_scope='frame',
+            rate_policy='info_bottleneck', compression_granularity='head',
+            max_new_tokens=2,
+        )
+        raw_cfg = asdict(config)
+        raw_cfg['qwen_max_patch_tokens'] = 16
+        engine = Qwen2_5_VLEngine(raw_cfg, model=model, processor=high_cap_proc)
+        self.assertEqual(engine._video_processor_size, {'shortest_edge': 16, 'longest_edge': 256})
+
+        frames = torch.randint(0, 256, (5, 40, 64, 3), dtype=torch.uint8)
+        # Without the cap, the same 40x64 clip produces 160 tokens/patch (exceeding the cap 10x).
+        uncapped_cfg = asdict(config)
+        uncapped_cfg['qwen_max_patch_tokens'] = None
+        uncapped_engine = Qwen2_5_VLEngine(uncapped_cfg, model=model, processor=high_cap_proc)
+        self.assertIsNone(uncapped_engine._video_processor_size)
+        _, _, uncapped_hw = uncapped_engine._encode_clip_features([frames[0], frames[1]])
+        self.assertEqual(uncapped_hw[0] * uncapped_hw[1], 160)
+
+        with StreamingRuntime(config, lambda _: engine) as runtime:
+            for idx in range(5):
+                runtime.append_frame(frames[idx].numpy(), float(idx * 2))
+            ans = runtime.ask('what happens?')
+            self.assertEqual(ans['answer'], 'a person walks')
+            self.assertEqual(engine.cache.next_id, 3)
+            for frame in engine.cache.frames.values():
+                self.assertLessEqual(frame.token_count, 16)
+                self.assertLess(frame.grid_hw[0], frame.grid_hw[1])
+            self.assertLessEqual(engine.cache.persistent_bytes(), engine.cache.budget)
+
+        # When processor longest_edge is already tighter than the cap, leave processor defaults untouched.
+        tight_engine = Qwen2_5_VLEngine(asdict(config), model=model, processor=processor())
+        self.assertIsNone(tight_engine._video_processor_size)
+
 
 if __name__ == '__main__':
     unittest.main()
