@@ -34,3 +34,5 @@ results/*
 !results/.gitkeep
 PM-KVQ/datasets/*
 ccfa-workfiles/*
+*.pdf
+*.npz
